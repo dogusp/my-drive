@@ -2,8 +2,7 @@
 
 The owner's own cloud drive client: **Rust core, Qt Quick interface, the same product on every
 platform** (any Linux distribution and desktop, Windows, macOS). OneDrive first, then Google Drive,
-then more. A sister project, `my-mail` (a mail client), is built the same way in its own repository,
-and `my-kde` is the owner's KDE theme.
+then more. It stands on its own: no code is shared with the owner's other projects.
 
 Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the plan.
 
@@ -26,25 +25,54 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
 - **The repository is public** (github.com/dogusp/my-drive). Nothing private goes in: no real files,
   account names, tenant ids of real organisations, host names, IPs or credentials. Check the diff
   before every commit. The commit email is the GitHub noreply address (set in this repo's config).
-- **Visual decisions belong to the owner**: propose options (a design canvas), never settle the look
-  alone. Record each decision with its date below.
+- **Decisions are recorded**: each one with its date in the list below and its reasoning in the
+  docs (see "How to work").
 - **Verification is real.** Something works only after it ran; say which platforms it ran on. Never
   test sync against a real account holding real files.
+
+## How to work (the owner's standing instructions, 2026-12-14)
+
+- **Do not ask; decide and continue.** Every decision, technical or visual, is taken by industry
+  standards and by what is easiest for the user, written down with its reason (`docs/DESIGN.md` for
+  the interface, ARCHITECTURE or this file for the rest) and the work goes on. The owner reviews
+  afterwards. Only what truly needs the owner's own hands (an account in their name, a payment, a
+  registration in their Microsoft or Google account) is listed under "Things the owner has to do by
+  hand" in ROADMAP; everything else continues meanwhile, with fixtures and fakes where needed.
+- **End to end, industry standard.** A milestone is built through every layer (core, bridge,
+  interface, tests, docs, CI) to production quality, not as a prototype: typed errors, no panics in
+  library code, documented public APIs, accessible and keyboard-operable interface, light and dark.
+- **Tests always run.** Unit, integration (recorded fixtures), property and fuzz tests, live tests
+  against the test accounts when they exist, and running the app on Linux and Windows. Before every
+  commit: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace`. The `testing` skill has the details. Report real results only.
+- **Work as a team of agents.** Plan the milestone, then hand independent parts to the agents in
+  `.claude/agents/` in parallel: `rust-core`, `provider-api`, `sync-engine`, `platform-integration`
+  for the core, `qml-ui` for the interface after `ux-designer` has decided how it works,
+  `test-engineer` after every change, `code-reviewer` and `security-reviewer` on every diff before
+  it is committed, `release-engineer` for CI and packages. Fix what the reviewers find before
+  committing.
+- **Skills** in `.claude/skills/`: `cxx-qt-bridge`, `qml-controls`, `testing`, `release`,
+  `graph-drive`, `sync-safety`. Read the relevant one before working in its area.
+- **Commit and push to `main` without asking**: the owner's standing approval for this repository
+  (2026-12-14). Small commits, each passing the checks above; no AI attribution trailers in commit
+  messages. CI must stay green; a red CI is fixed first.
 
 ## Working conventions
 
 - Development happens on Windows; Linux is tested in a Fedora VM. Build and run on both.
 - Small, tested steps that follow the roadmap's milestones; mark a milestone done in ROADMAP.md in
   the change that finishes it.
-- Code shared with `my-mail` (sign-in, the Graph client, the controls and the theme) is written to
-  be extracted into a shared crate and QML module later: no drive-specific names in it.
+- **Self-contained.** This project shares no code with the owner's other projects (`my-mail`,
+  `my-kde`): its backend and its interface are its own. No shared crates or QML modules; what looks
+  similar elsewhere is written here again, the way this project needs it.
 
 ## Design decisions
 
-- **Rust + Qt Quick, `cxx-qt` bridge** (2026-12-14), the same stack as `my-mail`.
-- **Name: `my-drive`** (2026-12-14), a technical name in the family of `my-kde` and `my-mail`.
+- **Rust + Qt Quick, `cxx-qt` bridge** (2026-12-14): a native look that is identical everywhere.
+- **Name: `my-drive`** (2026-12-14), a technical name.
 - **OneDrive first, as a synced folder** (2026-12-14); files on demand in phase 3, through each
   platform's own mechanism.
 - **Packaging** (2026-12-14): Flatpak for sync-folder mode, native Linux packages for files on demand
   (FUSE is not allowed in Flatpak's sandbox), an installer on Windows, an app bundle on macOS.
-- **The look**: not drawn yet.
+- **The look**: to be decided by `ux-designer` by industry standards and ease of use, before the
+  first screen is built.

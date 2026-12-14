@@ -55,7 +55,7 @@ docs/
 
 ## 4. Threads and data flow
 
-As in `my-mail`: Qt's main thread draws; a Tokio runtime does all I/O; commands go in, events come
+Qt's main thread draws; a Tokio runtime does all I/O; commands go in, events come
 out over a channel, delivered to the Qt thread with `qt_thread().queue`. The engine runs whether or
 not a window is open; closing the window does not stop syncing.
 
@@ -66,7 +66,9 @@ Every provider implements one `Remote` trait: list a folder, get changes since a
 and quota. The engine knows nothing provider-specific.
 
 **OneDrive (phase 1), through Microsoft Graph**
-- Sign-in as in `my-mail`: authority `common`, PKCE, public client, loopback redirect.
+- Sign-in: Microsoft identity platform v2, authority `common` (personal, work and school accounts),
+  authorisation code with PKCE as a public client (no client secret), the system browser and a
+  loopback redirect (`http://localhost:<random port>`); the refresh token in the OS credential store.
   Scopes: `offline_access`, `User.Read`, `Files.ReadWrite.All` (own files and files shared with
   you). SharePoint document libraries need `Sites.ReadWrite.All`, which many organisations reserve
   for administrator approval, so they come later and only when asked for.
@@ -133,7 +135,7 @@ The sync engine stays the same; only how files appear locally changes:
 
 ## 9. The interface
 
-Same foundations as `my-mail` (shared later): our own controls on Qt Quick's Basic style, one
+Our own controls on Qt Quick's Basic style, one
 `Theme` singleton with light and dark tokens, bundled fonts, keyboard-first, accessible. Screens:
 accounts, status (up to date / syncing / paused / needs attention), recent activity, conflicts,
 selective sync, settings. A notification when something needs the user; silence otherwise.

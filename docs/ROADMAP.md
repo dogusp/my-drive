@@ -31,9 +31,13 @@ FUSE on Linux (native packages), the Cloud Files API on Windows, a File Provider
 OneDrive shared folders and SharePoint libraries, Dropbox, Box, Nextcloud/WebDAV; sharing links from
 the app.
 
-## Open decisions (the owner's)
+## Decisions still to make
 
-- **The look** of the app's windows: not drawn yet. Nothing visual is built before the owner picks.
+Taken in the project by industry standards and ease of use, recorded in `docs/DESIGN.md`, without
+waiting for the owner (CLAUDE.md, "How to work"), except where money or the owner's accounts are
+involved.
+
+- **The look** of the app's windows (before M1's first screen).
 - **Google's scope** (phase 2): full `drive` (restricted: verification and a yearly security
   assessment) or `drive.file` (no assessment, but the app only sees files it created or the user
   picked).
@@ -42,6 +46,6 @@ the app.
 
 ## Things the owner has to do by hand
 
-- Register the Entra app (the same registration as `my-mail` can serve both, or one each) and put
-  its client id in the source.
+- Register this app's own Entra app registration (multi-tenant and personal accounts, public client,
+  redirect `http://localhost`) and put its client id in the source.
 - Create OneDrive test accounts (one personal, one work or school) for the integration tests.
