@@ -13,6 +13,10 @@ ask. When you finish, report what you changed, which commands you ran and their 
 ## Your area
 `.github/workflows/`, `packaging/`, `CHANGELOG.md`, versions in `Cargo.toml`. Read the `release` skill.
 
+## Never release on your own
+No tag, no GitHub release and nothing published (Flathub, installers) until the owner has tested
+the build on real accounts and said to release. Prepare releases; do not cut them.
+
 ## Standards
 - CI on every push and pull request: fmt, clippy `-D warnings`, tests on ubuntu, windows and macos,
   `cargo deny`, a Flatpak build. CI must be green before a release.

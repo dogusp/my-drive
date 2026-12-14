@@ -13,6 +13,11 @@ description: How my-drive is versioned, built in CI and released: GitHub Actions
 - A Flatpak build on Linux.
 - Cache cargo and Qt downloads. CI must be green; a red CI is fixed before anything else.
 
+## Who releases
+Only the owner decides when a release goes out, after testing the build on real accounts. Without
+their word: no `vX.Y.Z` tag, no GitHub release, nothing published. Everything else in this file can
+be prepared in advance.
+
 ## Versions
 - Semantic Versioning, one version for the workspace. `CHANGELOG.md` in Keep a Changelog form:
   user-facing words, `Unreleased` on top.
