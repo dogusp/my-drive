@@ -127,3 +127,9 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   excluded folders and waits 8 seconds with Undo before removing local copies; conflicts default
   to keeping both; the safety limit can be changed but never turned off.
 - **English only** (2026-12-15, the owner): no translations, no language setting (ARCHITECTURE §10).
+- **The M1 window** (2026-12-15, `docs/DESIGN.md` §15): the add-account flow ends at sign-in and an
+  account reads "Not syncing yet" until the folder step exists; signing out asks first, deletes the
+  key at once (or queues it when the store is unreachable) and revokes nothing at Microsoft;
+  storage in OneDrive's 1024-based units, used and free rounded down; single instance through
+  `org.freedesktop.Application` with the activation token passed on; size, maximised state and
+  last account in `$XDG_STATE_HOME/my-drive/window.toml`.

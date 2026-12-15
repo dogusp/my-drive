@@ -199,6 +199,64 @@ Flows
   names the limit actually reached with a value above the current one; the Flatpak command is built
   only for paths it can quote safely. A command the user pastes into a root shell must be exact.
 
+### Decided by ux-designer for M1 (2026-12-15)
+
+What the window shows while it can sign in but not sync (§15), and the rules M1 adds to the full
+design.
+
+- **M1 shows only what works**: the add-account flow ends at sign-in, the account page has no
+  Folder card, activity or sync state, and the daemon's "Setup not finished" reads **Not syncing
+  yet** until the folder step exists. A button that leads nowhere, or a sentence that promises
+  syncing, would be a lie the owner tests against.
+- **The step label shows only when a flow has two steps or more**: "Step 1 of 1" says nothing.
+- **The account page names the account's address and type above its status**: the sidebar shows
+  only the name, and two personal accounts ("Personal", "Personal 2") are told apart by address.
+- **An account without a folder has no Folder card and no activity; its Storage card spans the
+  page**: nothing can have synced, and an empty card would only say so.
+- **Storage figures: used and free space are rounded down, totals to the nearest, "over the
+  limit" up; one decimal below 10, whole numbers from 10**: "used" never reads full before it is,
+  free space is never promised, and plans read as sold ("1 TB", "5 GB").
+- **Storage says its state in words, not only in the bar's colour**: almost full (90 %), full,
+  over the limit, no limit reported, not checked yet (WCAG 1.4.1).
+- **"Last updated" shows only when the last check failed or cannot run**: a fresh figure needs no
+  timestamp, a stale one must say how old it is. The daemon refreshes at start, every 30 minutes,
+  when the window shows a figure older than 5 minutes, and on F5.
+- **A missing password store is an account state of its own** ("Needs attention", **Try again**):
+  a store that disappears after sign-in must not look like a sign-out, which would send the user
+  to the browser for nothing.
+- **Signing out keeps its confirmation dialog, without Undo**: it deletes the sign-in from the
+  password store at once and getting it back takes the browser; OneDrive's "Unlink this PC",
+  Dropbox and GNOME Online Accounts all ask first. Undo stays the rule for settings values.
+- **Signing out never revokes anything at Microsoft**: Microsoft has no per-app revocation for a
+  public client, and revoking sign-in sessions would sign the user out on every device. The key
+  is deleted here and the copy in memory zeroised.
+- **When the password store can't be reached at sign-out, "Remove anyway" removes the account now
+  and the daemon deletes the key the next time the store answers**: no dead end, and no key left
+  behind without a note to delete it.
+- **Signing out from Settings stays in Settings**: the user is managing accounts there; jumping to
+  another account's page loses their place. The welcome page shows when no account is left.
+- **The password store item is labelled "my-drive: OneDrive sign-in for {email}"**: what users see
+  in Seahorse or KWalletManager says what it is and whose.
+- **A work account without a OneDrive is refused at sign-in with its own message**: Microsoft
+  creates a work OneDrive only on its first visit, and "Sign-in didn't work" would hide the fix.
+- **Single instance through `org.freedesktop.Application.Activate`**, passing on the launcher's
+  activation token: the freedesktop standard GNOME and Plasma apps use; on Wayland only a token
+  brings an existing window to the front.
+- **The window remembers its normal size, maximised state and the account shown last** in
+  `$XDG_STATE_HOME/my-drive/window.toml`, written on close; a stored size larger than the screen
+  is shrunk to fit. Window state is the window's, not the daemon's.
+- **A daemon that fails the owner check gets its own connection page**, "my-drive can't trust its
+  background service", with the reason, and the window sends it nothing: the check is pointless if
+  the window goes on talking.
+- **After a sign-in in the browser the window asks for the desktop's attention**
+  (`QWindow::alert`): the user is in the browser; GNOME shows "my-drive is ready", Plasma
+  highlights the task. The window cannot take focus by itself on Wayland, and should not.
+- **The browser's reply page is static, our colours, no logo**, and says to go back to my-drive.
+- **Numbers are written the English way whatever the system locale** ("1,204", "5.3 GB"): the
+  interface is English only, and a German "5,3 GB" inside an English sentence reads wrong.
+- **Settings shows only the tabs whose settings exist**: M1 has Accounts and About; General and
+  Sync come with what they set.
+
 ## 3. Tokens
 
 All live in `Theme`. Views never write a colour, size or duration inline.
@@ -347,7 +405,36 @@ daemon's upper limit for a held change, §4.5).
 - The frame and title ("my-drive") are the desktop's. The window title does not change per page.
 - Default 820×600; minimum 640×480; remembers size and maximised state (kept by the window's Rust
   side under `$XDG_STATE_HOME/my-drive/`, never in the daemon's database).
-- Single instance: starting the app again raises the open window (ARCHITECTURE §4).
+- **What is remembered, and how** (2026-12-15). The window's Rust side keeps
+  `$XDG_STATE_HOME/my-drive/window.toml` (in the Flatpak, the sandbox's own state folder): `width`
+  and `height`, the last *normal* (not maximised) size in logical pixels, so a change of display
+  scale does not change it; `maximized`; and `account`, the id of the account shown last (an
+  opaque id, never an address). The folder is created 0700 and the file 0600, written whole to a
+  temporary file in the same folder and renamed over the old one. It is written when the window
+  closes (Ctrl+W, Ctrl+Q, the frame's close button, the daemon's `Quitting`), not on every resize;
+  a failed write is logged and nothing else happens.
+- **Restoring** (before the window is first shown). A missing or unreadable file, or one larger
+  than 4 KiB, gives the defaults; a key that is missing, of the wrong type or out of range (a width
+  or height below the minimum or above 32,768) gives that key's default; unknown keys are
+  ignored. The size is then shrunk to the available area of the screen Qt places the window on
+  (the primary screen until the window is mapped, since Wayland tells no position), never below
+  the minimum: on a screen smaller than 640×480 the minimum wins and the desktop handles the rest.
+  `maximized = true` opens the window maximised; un-maximising returns to the stored size. The
+  account shown first is `account` when it still exists, otherwise the first in the sidebar.
+- **Single instance** (2026-12-15): starting the app again raises the open window (ARCHITECTURE
+  §4). The window asks for `io.github.dogusp.MyDrive` on the session bus without queueing and serves
+  `org.freedesktop.Application` at `/io/github/dogusp/MyDrive`. A second start that finds the name
+  taken calls `Activate(platform_data)` on it, with `activation-token` set to its own
+  `XDG_ACTIVATION_TOKEN` and `desktop-startup-id` to its `DESKTOP_STARTUP_ID`, each only when present
+  and at most 512 bytes of printable ASCII, and then exits with status 0 without showing anything.
+  The running window, on `Activate`: shows itself if minimised, keeps the page it shows, and asks
+  for focus with the token it received (xdg-activation on Wayland, the startup id on X11). Without a
+  usable token the desktop decides, as it does for every app: GNOME shows "my-drive is ready",
+  Plasma highlights the task. Tokens longer than the limit or with other characters are dropped,
+  never passed on. `Open` and `ActivateAction` answer with an error (the window opens no files
+  and has no actions). If `Activate` gets no answer within 5 seconds, or an error, the second start
+  opens its own window and logs that the name is held by a program that doesn't answer; without a
+  session bus it opens its own window too (which shows the No session bus page).
 - **Wide layout** (760 px and wider): as described per page. **Narrow layout** (below 760 px): the
   folder and storage cards stack; the header's buttons wrap to a row under the title; the safety
   page's two choices stack; the conflict columns stack.
@@ -494,6 +581,7 @@ These rules apply to every "What the daemon provides" table below. Names there a
   | my-drive stopped | my-drive stopped | The part of my-drive that syncs in the background isn't running, so nothing is syncing. | **Start again** (reads "Starting…" while it starts) |
   | my-drive isn't answering | my-drive isn't answering | The part of my-drive that syncs in the background is running but doesn't answer. | **Try again** (asks again, never starts anything; the page leaves by itself on an answer or when the daemon changes) |
   | No session bus | my-drive can't be reached | The window talks to the part of my-drive that syncs over your session's message bus, and the bus can't be reached. | **Try again** |
+  | Not our service (2026-12-15) | my-drive can't trust its background service | The program answering in its place isn't the my-drive service installed on this system, so this window sends it nothing: no sign-in, no settings. | **Try again** (checks the owner again; never starts anything) |
 
   Under the body, one detail line says why, in plain text, with any text from the bus escaped
   (§14): "It isn't installed for this session, so it can't be started from here.", "It couldn't be
@@ -505,8 +593,22 @@ These rules apply to every "What the daemon provides" table below. Names there a
   user actions, so they may start a daemon the user had quit. Text from the bus is cut to 512
   characters before it is escaped, and the version is shown only when it looks like a version
   (letters, digits, `.`, `+`, `-`, at most 64 characters); anything else counts as no answer.
-  Until the account pages exist (M1), the page shown while the daemon runs is "my-drive is
-  running", with the window's and the background service's versions in a card.
+  M0's page "my-drive is running" is gone from M1 on: when the daemon answers, the window shows
+  the accounts (§15.2), and both versions are in Settings › About (§9.5).
+- **The owner check** (ARCHITECTURE §4, 2026-12-15). Before its first call, and again whenever
+  `NameOwnerChanged` names a new owner, the window checks that the owner of the daemon's name is
+  our daemon. Until the check passes the Connecting page shows; when it fails, the Not our service
+  page above, whose detail line is one of: "It wasn't started by your session's systemd as
+  my-drived.service.", "Its service file isn't one your system installed: {path}." (the first
+  unit file or drop-in that failed, escaped), "This session has no systemd user manager, so
+  my-drive can't check it.", "Your systemd is older than version 253, so my-drive can't check
+  it.", "It didn't prove it belongs to my-drive." (the Flatpak handshake), "my-drive couldn't check
+  it: {error}". The page leaves by itself when the name gets an owner that passes.
+- **A call the daemon refuses as not ours** (`io.github.dogusp.MyDrive.Error.NotAllowed`, which
+  our installed window never gets): a dialog **my-drive's background service refused this** —
+  "It accepts this only from the my-drive installed on this system. If you started this window
+  another way, start my-drive from your applications menu instead." — with **Close**. Nothing
+  else changes.
 - **One keyring prompt at a time.** The daemon keeps at most one Secret Service unlock prompt open;
   a second request while one is showing waits for it.
 
@@ -514,11 +616,16 @@ These rules apply to every "What the daemon provides" table below. Names there a
 
 ### 5.1 Layout
 
-From top to bottom, `space6` between blocks:
+From top to bottom, `space6` between blocks (`space3` between the identity line and the header):
 
+0. **Identity line** (2026-12-15): "{email} · {personal account | work or school account}"
+   (`caption`, `muted`, plain text, selectable with the mouse so the address can be copied, not a
+   tab stop; elided at the end, the full text as tooltip). The sidebar names the account only;
+   this line says which Microsoft account it is.
 1. **Status header** (one row in the wide layout): the `statusCircle` (the state's tint, §5.2) with
    an `iconStatus` icon in the state's colour; `space4`; the title (`title`, `text`) over the
    detail (`body`, `muted`); then the state's buttons, `space4` apart, secondary first, primary last.
+   A state may have no buttons.
 2. **A banner**, when something needs a look but sync goes on (§5.3).
 3. **Cards** (two equal columns, `space4` apart; stacked in the narrow layout), each `radiusCard`,
    1 px `line`, padding `space4`:
@@ -541,6 +648,10 @@ From top to bottom, `space6` between blocks:
    **Show all** opens the Activity page: the same list, all of it, newest first, loaded as it
    scrolls. Empty: "Nothing yet. Changes appear here as they sync."
 
+**An account without a folder** (setup not finished, and every account in M1; 2026-12-15) has no
+Folder card, no Transfers card, no banners and no Recent activity: nothing can have synced. Its
+Storage card spans both columns. The page is then: identity line, status header, Storage card.
+
 ### 5.2 States
 
 | State | Circle / dot | Title | Detail | Buttons (secondary…, primary) |
@@ -557,15 +668,30 @@ From top to bottom, `space6` between blocks:
 | Folder missing | warning | Your OneDrive folder is missing | {path} isn't there. If it's on a disk that isn't connected, connect it. Nothing was deleted on OneDrive. | Download again, **Locate folder…** |
 | Disk full | warning | The disk is full | Free up space on this disk, or choose fewer folders. | Open folder, **Choose folders…** |
 | Setup not finished | muted | Finish setting up | Choose where your files go. | **Continue setup** |
+| Password store missing (2026-12-15) | warning | my-drive can't reach your password store | my-drive keeps your sign-in in your system's password store, and none is running. Start it, or log out and back in. | **Try again** |
+| Signed out, no folder yet (2026-12-15) | warning | You're signed out | Microsoft ended the sign-in for {email}. Sign in to continue. | **Sign in** |
+| Keyring locked, no folder yet (2026-12-15) | muted | Waiting for your keyring | Your sign-in is kept in your keyring, and it's locked. Unlock it to continue. | **Unlock** |
 
 The circle's fill is the matching tint (`successTint`, `accentTint`, `warningTint`; `subtle` for
 muted states).
 
+**Which state shows** (2026-12-15) when several hold: password store missing, then keyring
+locked, then signed out, before every other state but the two safety stops (Safety stop, OneDrive
+looks empty), which stay on screen until the user answers them: without the sign-in nothing else
+can be checked, but a stop that says what was not deleted is never hidden. **Try again** on "Password store missing" calls `CheckNow`; the daemon also retries by
+itself when a Secret Service appears on the bus. The rows "no folder yet" replace "Signed out" and
+"Keyring locked" for an account without a folder, whose wording would otherwise promise syncing
+and offer a folder that does not exist.
+
+Icons (Lucide, 2026-12-15, for the states M1 shows): `cloud` (not syncing yet, setup not
+finished), `log-in` (signed out), `key-round` (keyring locked, password store missing).
+
 **Sidebar state line** (`caption`, `muted`, never coloured): "OneDrive · up to date",
 "OneDrive · syncing 3 files", "OneDrive · paused", "OneDrive · waiting for network",
 "OneDrive · offline", "Needs attention" (safety stop, OneDrive looks empty, signed out, folder
-missing, disk full), "OneDrive · waiting for keyring", "Setup not finished". The dot takes the
-state's colour from the table. The row's accessible name is "{name}, {provider}, {state}".
+missing, disk full, password store missing), "OneDrive · waiting for keyring", "Setup not
+finished". The dot takes the state's colour from the table. The row's accessible name is "{name},
+{provider}, {state}".
 
 **Sign in** opens a dialog (`dialogWidthWide`) titled **Sign in to {account}** with the Waiting,
 keyring and error states of §7.3, plus one more: if Microsoft returns a different account, the
@@ -574,6 +700,15 @@ continue." — with **Try again**; the stored sign-in stays as it was and the ot
 are discarded without being stored. On success the dialog closes and syncing resumes; toast
 "Signed in". The same word, **Sign in**, is used on the account page, in this dialog and in the
 notification (§11.1).
+
+The dialog (2026-12-15) starts the sign-in as it opens, in its Waiting state: pressing **Sign in**
+was the decision, so there is no second button to press. It uses the account's own client ID
+(built-in or its own; changed only in Settings › Accounts, §9.4) and has no Advanced section.
+**Cancel** (left; Esc) stops the attempt and closes the dialog; the error states have **Cancel**
+and their own action. Closing the window while the dialog waits cancels the attempt too (the
+sign-in id belongs to the window's connection). On success the account's storage is checked again
+at once. If the window is not the active window when the sign-in succeeds, it asks for the
+desktop's attention (`QWindow::alert`), as after adding an account (§7.3).
 
 **Locate folder…** opens the desktop's folder chooser; the daemon checks the folder with the rules
 of §7.4 and returns a check token bound to the folder's identity, then:
@@ -612,9 +747,10 @@ is the recommended action.
 | Kind | Name | Caller | Carries |
 | --- | --- | --- | --- |
 | property | `AccountStatus(account)` | any | `{state, detail_values, last_checked, transfers: [{name, done, size, queued}], more_transfers}` |
+| property | `AccountStorage(account)` | any | `{used?, total?, level: normal\|nearly_full\|full\|over\|no_limit, updated_at?, checking, last_error?: offline\|throttled\|provider\|needs_sign_in\|keyring_locked\|no_secret_store}` (§5.5); `used` and `total` in bytes, `updated_at` the time of the last successful check; absent `used` means never checked |
 | method | `Pause(account)`, `Resume(account)` | any | |
 | method | `SyncAnyway(account)` | any | lets large transfers run on the metered network until the queue is empty |
-| method | `CheckNow(account)` | any | F5 and "Check again" |
+| method | `CheckNow(account)` | any | F5, "Check again" and the storage card's "Try again": checks the sign-in and the storage too; ignored while a check runs and within 30 seconds of the last one |
 | method | `UnlockKeyring()` | any | asks the Secret Service to unlock (its own prompt shows; one prompt at a time) |
 | method | `ReauthenticateAccount(account)` | own | starts a sign-in as in §7.8; `Failed{DifferentAccount{other_email}}` when the canonical identity (Graph `/me` id, plus the tenant id for work or school, plus the `/me/drive` id and drive type) differs from the stored one; the other account's tokens are discarded, never stored |
 | method | `LocateSyncRoot(account, path)` | own | `SameFolder` (resumes), `OtherFolder{file_count, check_token}`, or `Refused{reason}` |
@@ -623,7 +759,65 @@ is the recommended action.
 | method | `Activity(account, offset, limit ≤ 500)` | any | `[{kind, name, folder, time, page?}]`; signal `ActivityAdded(account)` |
 | method | `WatchLimitCommand()` | any | the command of §5.3, integers filled in by the daemon |
 | method | `OpenSyncRoot(account)` | any | opens the folder through the OpenURI portal's `OpenFile` with the folder's fd; without the portal, `xdg-open` on the sync folder |
-| signal | `AccountChanged(account)` | | |
+| signal | `AccountChanged(account)` | | ids only; status, storage or details of that account changed |
+
+### 5.5 The Storage card (2026-12-15)
+
+What OneDrive reports for the account's drive (`quota` of `/me/drive`), refreshed by the daemon
+when it starts, every 30 minutes, when the window starts showing the account (`ReportView`, §4.5)
+and its figure is older than 5 minutes, after a sign-in, and on `CheckNow`. Microsoft's
+`Retry-After` is obeyed.
+
+**Layout**, top to bottom, `space2` apart: the label "Storage" (`caption` 600, `muted`); the
+figure (`heading` at 600, tabular figures); the progress bar (§12.9) for the share used; the state
+line, when there is one (`small`, `text`, with an `iconSmall` icon in the state's colour); the
+freshness line, when there is one (`caption`, `muted`, with a quiet **Try again** at its right when
+the cause is one a retry can fix).
+
+**Levels** (decided by the daemon from Microsoft's `quota.state` and the figures; the window only
+draws them):
+
+| Level | When | Figure | Bar | State line |
+| --- | --- | --- | --- | --- |
+| Normal | under 90 % used | {used} of {total} used | `accent` | none |
+| Almost full | 90 % or more used, or Microsoft says `nearing` or `critical` | {used} of {total} used | `warning` | `triangle-alert`: "Your OneDrive is almost full: {free} left." |
+| Full | nothing left and not over, or Microsoft says `exceeded` while used is at most the total | {used} of {total} used | `danger`, full | `circle-alert`: "Your OneDrive is full. Free up space or get more storage from Microsoft to add files to it." |
+| Over the limit | used is more than the total (after a smaller plan, for example) | {used} of {total} used | `danger`, full | `circle-alert`: "Your OneDrive is {over} over its limit. Free up space or get more storage from Microsoft to add files to it." |
+| No limit reported | Microsoft gives no total, or 0 | {used} used | none | none; caption "Microsoft doesn't report a storage limit for this account." |
+
+`{free}` is total minus used; `{over}` is used minus total. Sizes follow §14: used and `{free}`
+are rounded down, the total to the nearest, `{over}` up, so "used" never reads as full before it
+is, free space is never promised, and the amount to free up is never understated. No percentage is
+written: the bar shows it, and OneDrive's own figure is the size.
+
+**Not known yet, or not fresh:**
+
+| Case | What shows |
+| --- | --- |
+| Never checked, checking | "Checking storage…" (`body`, `muted`) with a `spinnerSmall`, no bar |
+| Never checked, the check failed | "Couldn't check your storage." (`body`, `text`), then the freshness line without its first sentence |
+| Checked, the last check succeeded | the figure; no freshness line |
+| Checked, the last check failed or cannot run | the last figure, and the freshness line "Last updated {when}. {reason}" |
+
+Reasons (`last_error`): `offline` "You're offline." · `provider` "Microsoft didn't answer." ·
+`throttled` "Microsoft asked my-drive to wait; it tries again by itself." · `needs_sign_in`,
+`keyring_locked`, `no_secret_store`: no reason (the status header says it and offers the action),
+so the line is "Last updated {when}." alone. **Try again** shows for `offline` and `provider` only,
+calls `CheckNow`, and reads "Checking…" (disabled) while `checking` is true. A routine refresh with
+a figure on screen changes nothing visible until it ends.
+
+`{when}` (§14): "just now" (under a minute), "{n} minutes ago", "{n} hours ago" (under a day),
+"yesterday at {time}", then "on {d MMM} at {time}" ("on 12 Dec at 10:24"), with the year when it
+is not this year. It is refreshed every minute while shown.
+
+**Accessibility.** The card is a group named "Storage". The bar has the role `ProgressBar`,
+accessible name "Storage used", value text "{percent} percent" (rounded down; "less than 1
+percent" above 0 and under 1; "full" for Full; "over the limit" for Over the limit), and the
+figure and state line as its description. Changes of the figure are not announced; a change of
+level to Almost full, Full or Over the limit is announced politely once.
+
+The same figure, bar and lines appear in the Storage row of Settings › Accounts (§9.4), with the
+figure in `body` 600.
 
 ## 6. The safety stop
 
@@ -716,7 +910,8 @@ centred vertically (a status page, as both HIGs do for empty states).
 
 Steps: **Sign in → Folder → Choose folders**. A provider step appears before "Sign in" only when
 more than one provider is supported (§7.8); then it is a list of providers by name, each a
-`rowHeight` row with a neutral cloud icon.
+`rowHeight` row with a neutral cloud icon. The step label ("Step {n} of {total}") shows only when
+the flow has two steps or more (2026-12-15): M1's flow is Sign in alone (§15.3), so it has none.
 
 | Page | Bottom bar left | Bottom bar right | Esc |
 | --- | --- | --- | --- |
@@ -775,7 +970,24 @@ system's password store, and it is locked. Unlock it in the window your desktop 
 "my-drive can't save your sign-in until it is unlocked.", **Try again** (primary), **Cancel**.
 
 **Success.** No page of its own: the flow moves to the folder step, whose first line reads "Signed
-in as {email} · {personal account | work or school account}".
+in as {email} · {personal account | work or school account}". If the window is not the active
+window at that moment (the user is still in the browser), it asks for the desktop's attention with
+`QWindow::alert` (2026-12-15): GNOME shows "my-drive is ready", Plasma highlights the task. It
+never tries to take focus by itself.
+
+**The browser's reply page** (2026-12-15), served by the daemon's loopback listener once Microsoft
+sends the browser back. A static page: no script, no image, no font or style from anywhere else
+(headers `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'`,
+`Cache-Control: no-store`, `Referrer-Policy: no-referrer`), `<meta name="color-scheme"
+content="light dark">`, the system's sans-serif font, a centred column 480 px wide, our `text`,
+`muted` and `surface` colours for light and dark (`prefers-color-scheme`), HTML title "my-drive".
+
+| Case | Heading | Text |
+| --- | --- | --- |
+| Signed in | You're signed in | You can close this tab and go back to my-drive. |
+| Microsoft sent an error | Sign-in didn't finish | Go back to my-drive to see what happened and try again. Then, in `muted`: "Microsoft said: {error}: {error_description}" (HTML-escaped, cut to 1,000 characters) |
+
+The page says nothing about the account: the window does, once the daemon has checked it.
 
 **Errors.** Same layout: a `statusCircle` with the state's icon (warning or danger tint), a title,
 a body, actions. A quiet **Show details** expander holds Microsoft's message and error code, in
@@ -791,6 +1003,7 @@ plain text, selectable, with **Copy details**.
 | Offline | Can't reach Microsoft | Check your internet connection, then try again. | **Try again** |
 | Already added | This account is already added | {email} already syncs to {path}. | **Show account** |
 | Already added, setup not finished | This account is already added | {email} is already added; its setup isn't finished. | **Continue setup** |
+| No OneDrive (work or school, 2026-12-15) | This account has no OneDrive yet | Microsoft creates a work or school OneDrive the first time it is opened. Open OneDrive on the web once with {email}, then try again. If your organisation doesn't give you OneDrive, your IT administrator can tell you. | **Try again** |
 | Different account (signing in again only) | That's a different account | You signed in as {other}. Sign in as {email} to continue. | **Try again** |
 | Any other | Sign-in didn't work | Microsoft answered with an error. The details below say what it was. | Copy details, **Try again** |
 
@@ -895,7 +1108,8 @@ portal may show the desktop's own question.
 
 ### 7.7 Accessibility and focus
 
-Each step's page has the accessible name "Step {n} of 3: {title}". Focus lands on the primary
+Each step's page has the accessible name "Step {n} of 3: {title}", or only "{title}" when the
+flow has a single step (§7.1). Focus lands on the primary
 button on Sign in, on the folder field on Folder, on the first tree row on Choose folders. Refusal
 and merge lines are linked to the field as its accessible description and announced when they
 change (a polite live region).
@@ -904,14 +1118,14 @@ change (a polite live region).
 
 | Kind | Name | Caller | Carries |
 | --- | --- | --- | --- |
-| property | `Accounts` | any | `[{id, name, provider, kind: personal\|work, email, state, setup_finished}]`; empty means first run |
+| property | `Accounts` | any | `[{id, name, provider, kind: personal\|work, email, state, setup_finished}]` in the order the accounts were added (the sidebar's order); empty means first run; announced by invalidation only, since it carries e-mail addresses (§4.5) |
 | property | `Providers` | any | `[{id, display_name}]`; the provider step shows only with two or more |
 | method | `CheckSecretStore()` | any | `Available \| Locked \| Missing` |
 | method | `BeginSignIn(provider, client_id?)` | own | a sign-in id; refuses a malformed client id; the client id is stored with the new account |
 | method | `CancelSignIn(id)` | own | |
 | signal | `SignInProgress(id, step)` | | `CheckingStore`, `WaitingForKeyring`, `BrowserOpened{host}`, `BrowserFailed`, `Succeeded{account_id}`, `Failed{error}` |
 | method | `SignInAddress(id)` | own | the authorisation address for Copy (it holds the client id, PKCE challenge and state only; nothing pre-authenticated) |
-| enum | `SignInError` | | `NoSecretStore`, `KeyringStillLocked`, `AdminConsentRequired{organisation?, admin_consent_address?}` (address built from fixed parts, §7.3), `BlockedByPolicy`, `CancelledByUser`, `TimedOut`, `Offline`, `AlreadyAdded{account_id, path?}` (no path while setup isn't finished), `DifferentAccount{other_email}`, `Provider{code, message}` (message shown as plain text) |
+| enum | `SignInError` | | `NoSecretStore`, `KeyringStillLocked`, `AdminConsentRequired{organisation?, admin_consent_address?}` (address built from fixed parts, §7.3), `BlockedByPolicy`, `CancelledByUser`, `TimedOut`, `Offline`, `AlreadyAdded{account_id, path?}` (no path while setup isn't finished), `DifferentAccount{other_email}`, `NoDrive{email}` (a work or school account whose `/me/drive` does not exist yet; its tokens are discarded, never stored), `Provider{code, message}` (message shown as plain text) |
 | method | `ProposedSyncRoot(account)` | own | the default path (§7.4) |
 | method | `CheckSyncRoot(account, path)` | own | `New{check_token}`, `Empty{check_token}`, `HoldsFiles{count, check_token}`, `Link{target, then}`, `Refused{reason, detail, command?}`; `detail` is the other account's name or the file system type, `command` the Flatpak command |
 | method | `FinishSetup(account, check_token, excluded_folder_ids)` | own | repeats every check, creates the folder (0700) if needed, stores the selection, starts the sync; `Changed{result}` when the folder no longer matches the token |
@@ -1048,6 +1262,9 @@ each row is at least `settingsRowMin` high: label (`body` 600) and description (
 on the left, the control on the right, padding `space4`, `divider` between rows. Esc goes back to
 the account that was showing. Every change applies at once; the daemon stores settings.
 
+Only the tabs whose settings exist are shown (2026-12-15), in this order; Settings opens on the
+first one shown. M1 shows **Accounts · About** (§15.6).
+
 ### 9.2 General
 
 | Row | Control | Description |
@@ -1132,6 +1349,10 @@ One card per account, in sidebar order. Card header: avatar, name (`heading`), "
 | Advanced (expander) → Client ID | "Built-in" or this account's own ID, secondary **Change…** | per account |
 | | danger quiet button **Sign out** at the card's foot | |
 
+An account without a folder (2026-12-15) has no Folder and Folders on this computer rows; its
+card holds Name, Storage, Advanced and Sign out. The Storage row shows what the Storage card does
+(§5.5).
+
 **Move…** opens the folder chooser to pick *where* the folder goes; the new path is the chosen
 place plus the folder's current name ("Move ~/OneDrive into ~/Cloud" gives `~/Cloud/OneDrive`),
 shown under the chooser's result before anything happens. The daemon checks it with the rules of
@@ -1152,26 +1373,60 @@ accounts in any organizational directory and personal Microsoft accounts" · "Pl
 desktop applications, redirect URI {redirect}" (the value the daemon uses, copyable) · "Allow
 public client flows: Yes" · "API permissions (delegated): Files.ReadWrite.All, User.Read,
 offline_access". Field **Application (client) ID** with the validation of §7.3. Caption: "You'll
-sign in again with the new ID, as {email}. Until that works, the current sign-in keeps syncing."
+sign in again with the new ID, as {email}. Until that works, my-drive keeps using the current
+sign-in." (2026-12-15: the earlier "keeps syncing" promised syncing to accounts that have no folder.)
 Buttons: quiet **Use the built-in ID** (left, shown when an own ID is set), **Cancel**, primary
 **Save and sign in**. The sign-in then runs inside the dialog with the states of §7.3, including
 "That's a different account"; the stored sign-in and ID are replaced only when the new sign-in
 succeeds as the same account.
 
 **Sign out** (dialog): title **Sign out of {account}?** Body: "my-drive stops syncing {path}. The
-files stay on this computer and on OneDrive; nothing is deleted." When changes are waiting to
+files stay on this computer and on OneDrive; nothing is deleted." For an account without a folder
+(2026-12-15): "my-drive forgets this account and deletes its sign-in from your password store.
+Nothing on OneDrive changes." When changes are waiting to
 upload, a warning line: "{n} changes haven't been uploaded yet. They stay in the folder but won't
 reach OneDrive." Buttons **Cancel** (focused), **Sign out** (danger). Signing out cancels the
-account's pending changes (§4.5) and deletes its key from the password store. The only files it
+account's pending changes (§4.5), stops any sign-in running for it, and deletes its key from the
+password store. The only files it
 removes are the engine's own unfinished temporary downloads: those recorded in its database whose
-identity still matches the record. Nothing else in the folder is touched. Afterwards the next
-account shows, or the welcome page when none is left; toast "Signed out of {account}".
+identity still matches the record. Nothing else in the folder is touched.
+
+**Why a dialog and not Undo** (2026-12-15): settings values are undone from a toast, but signing
+out deletes the sign-in from the password store at once, and getting it back takes the browser;
+holding a deleted sign-in alive for an Undo window would keep a key the user asked to remove.
+Nothing at Microsoft is revoked: Microsoft offers no per-app revocation for a public client, and
+revoking sign-in sessions would sign the user out on every device. The key is deleted and the copy
+in the daemon's memory zeroised.
+
+**While it runs** the action button reads "Signing out…" and both buttons are disabled. When the
+keyring is locked, the daemon asks the Secret Service to unlock it (one prompt at a time, §4.5) and
+the dialog shows title **Unlock your keyring**, body "my-drive needs your keyring unlocked to delete
+the sign-in. Unlock it in the window your desktop opened.", a spinner (accessible name "Waiting for
+your keyring") and **Cancel**, which leaves the account as it was. When the keyring stays locked or
+no password store is running, the dialog shows title **The sign-in couldn't be deleted**, body
+"{Your keyring is still locked. | No password store is running.} Try again, or remove {account}
+now: my-drive deletes its sign-in from the password store the next time it can reach it." Buttons
+**Cancel**, **Remove anyway** (quiet, danger), **Try again** (primary, focused). **Remove anyway**
+removes the account at once and the daemon keeps the account's id on a list of sign-ins to delete,
+which it works through whenever the store answers (at start, when a collection unlocks, when a
+Secret Service appears); the key is never left without that entry.
+
+**Afterwards** Settings › Accounts stays open: the card leaves, and focus moves to the next card's
+Name field (the previous card's when it was the last). When no account is left, the welcome page
+shows (§7.2), with focus on **Add account**. Toast "Signed out of {account}" in both cases.
+
+The password store item of an account is labelled "my-drive: OneDrive sign-in for {email}"
+(2026-12-15), so the user can tell it apart in Seahorse or KWalletManager; its attributes are the
+core's choice (ARCHITECTURE §8).
 
 **Empty**: no accounts: "No accounts yet." with primary **Add account**.
 
 ### 9.5 About
 
-- my-drive {version}, "{Installed as a Flatpak | Installed from a package}" (`caption`).
+- my-drive {version}, "{Installed as a Flatpak | Installed from a package}" (`caption`). When the
+  background service reports another version (an update while it kept running), one more
+  `caption` line (2026-12-15): "The background service is version {version}. It updates when you
+  log out and back in." Both versions follow the shape rule of §4.5.
 - "Free software under the GNU GPL, version 3 or later. No ads, no tracking, no server of ours."
 - Links: **Source code**, **Report a problem** (open the project's fixed addresses through the
   OpenURI portal; the address is the link's tooltip and accessible description), **Third-party
@@ -1225,8 +1480,8 @@ where the Qt version has one, otherwise check box. The tab row has role `PageTab
 | method | `CheckMoveTarget(account, parent_path)` | own | the results of `CheckSyncRoot` plus `TargetExists`, `IntoItself`; `Ok{target, check_token}` |
 | method | `MoveSyncRoot(account, check_token)` | own | repeats every check; `Changed`, `OtherDisk` (`EXDEV`), `Ok` |
 | method | `SetClientId(account, id?)` | own | starts a sign-in for that account; `DifferentAccount` as in §5.4 |
-| method | `SignOut(account)` | own | cancels pending changes, deletes the key, removes only the engine's recorded temporary downloads whose identity matches |
-| property | `AccountDetails(account)` | any | `{path, kept_folders, total_folders, used, total, client_id: builtin\|own(id), unuploaded_changes}` |
+| method | `SignOut(account, when_store_unreachable: refuse\|defer)` | own | cancels pending changes and any running sign-in for the account, deletes the key, removes only the engine's recorded temporary downloads whose identity matches. The account is marked "signing out" before the key is deleted and its record removed after, so a sign-out cut short finishes at the next start. With `refuse`: `Ok`, `KeyringStillLocked` or `NoSecretStore` (nothing changed). With `defer` (**Remove anyway**): `Ok` once the account is gone, its key deleted or queued for deletion (§9.4) |
+| property | `AccountDetails(account)` | any | `{path?, kept_folders?, total_folders?, client_id: builtin\|own(id), unuploaded_changes?}`; the folder fields are absent while the account has no folder; storage is `AccountStorage` (§5.4) |
 | property | `RedirectUri` | any | for the client ID help |
 | method | `PrepareDiagnostics(include_names)` | own | a preview `{id, files: [{name, size, text}]}` |
 | method | `SaveDiagnostics(preview_id, fd)` | own | the window passes the file the save dialog returned |
@@ -1409,7 +1664,7 @@ the control's own fill; minimum target `pointerTarget`; text is plain text.
 | 12.6 | **CheckBox** | `checkBox`, `radiusCheck` | unchecked: `checkBoxBorder` `control` border on `field`; checked: `accent` fill, `textOnAccent` check mark; partly: `accent` fill, `textOnAccent` dash; the label and its row are the target; Space toggles |
 | 12.7 | **TextField** | `controlHeight`, `field` fill, 1 px `control` border, `radiusControl`, padding 0 `space3`, placeholder `muted` | focused: 2 px `accent` border (the ring); error: `danger` border and a message line under it linked as the accessible description; read-only: `subtle` fill, no border; keeps its own Ctrl+Z |
 | 12.8 | **ComboBox** | as TextField with a chevron at the right | popup: `surface`, `shadow`, `radiusControl`, rows `treeRowHeight`, selected row `selected` with a check mark; Up/Down change the value without opening, Alt+Down or Space opens |
-| 12.9 | **ProgressBar** | `progressHeight` track `line`, `radiusProgress`, fill `accent` | indeterminate: a 30 % segment sliding (still with reduced motion); storage bar turns `warning` above 90 %, `danger` at 100 % |
+| 12.9 | **ProgressBar** | `progressHeight` track `line`, `radiusProgress`, fill `accent` | indeterminate: a 30 % segment sliding (still with reduced motion); the storage bar takes its colour from the level of §5.5: `warning` from 90 %, `danger` when full or over the limit (then drawn full) |
 | 12.10 | **Toast** | inverted: fill `text`, text `surface`, the action in the other theme's `link`; `radiusDialog`, `shadow`, padding `space3` × `space4`, width `min(toastMaxWidth, pane − 2×space4)`, bottom centre, `space4` above the edge | shows for `undoGrace`; hovered or focused, the window holds the pending change (§4.5); one at a time (a newer toast commits the older one's change); reachable by F6 and last in Tab order; Undo also on Ctrl+Z; announced politely to screen readers; **while a screen reader is active, an Undo toast stays until dismissed** (the daemon still applies the change at `undoHoldLimit`, and the toast then says "Done" without Undo) |
 | 12.11 | **Banner** | inside the page, full width, `radiusCard`, 1 px tint line, tint fill, `icon` in the state colour, `body` `text`, action as quiet button at the right | info (accent), warning, error (danger), success; not dismissible while the condition holds |
 | 12.12 | **Card** | `surface`, 1 px `line`, `radiusCard`, padding `space4` | a card that is a recommended choice (safety stop) takes `successTint` / `successLine` |
@@ -1459,17 +1714,279 @@ only, at `fast`; indeterminate progress and spinners stand still.
 - **Paths** show the home folder as `~`.
 - **Sizes**: 1024-based, labelled bytes, KB, MB, GB, TB; at most one decimal, and a trailing ".0" is
   dropped ("512 bytes", "12 KB", "1.2 MB", "312 GB", "1 TB"); tabular figures. Speeds use the same
-  KB (1024 bytes per second).
+  KB (1024 bytes per second). This is what OneDrive shows: a 1 TB plan is 1,099,511,627,776 bytes
+  and the free plan 5,368,709,120, which OneDrive calls "1 TB" and "5 GB"; decimal units would
+  read "1.1 TB" and "5.4 GB" and contradict the plan, and IEC labels (GiB) would match neither
+  OneDrive nor what users read elsewhere. Exactly (2026-12-15):
+  - under 1024 bytes: "{n} bytes" ("1 byte"), with thousands separators;
+  - otherwise the largest of KB (2¹⁰), MB (2²⁰), GB (2³⁰), TB (2⁴⁰), PB (2⁵⁰) that is at most the
+    value; the value in that unit is written with one decimal below 10 and as a whole number from
+    10, then a trailing ".0" is dropped;
+  - rounding depends on what the figure means: space **used** and space **free** are rounded down,
+    totals (a plan's size, a file's size) to the nearest (half away from zero), and an amount
+    **over** a limit up; when rounding reaches 1024 in a unit, the next unit is used ("1 TB", not
+    "1,024 GB"); rounding down never leaves a unit (1,023.9 GB used reads "1,023 GB");
+  - the unit is chosen once per figure, so "{used} of {total}" may mix units ("312 MB of 5 GB").
+- **Numbers are written the English way whatever the system locale** (2026-12-15): "." for
+  decimals and "," for thousands, like the rest of the English text.
 - **Counts**: with thousands separators ("1,204 files"); singular and plural written out ("1 file",
   "2 files").
 - **Times**: in lists relative ("now", "2 min", "1 h", "Yesterday", then "12 Dec"); in conflicts and
   details absolute ("15 Dec 2026, 10:24", in the system's 12 or 24 hour clock). "Checked 2 minutes
-  ago" in the status header.
+  ago" in the status header. In "Last updated {when}" (§5.5): "just now", "1 minute ago", "{n}
+  minutes ago", "1 hour ago", "{n} hours ago", "yesterday at 10:24", "on 12 Dec at 10:24", "on 12
+  Dec 2025 at 10:24".
 - **Conflict copies** are named "{name} (conflict, {device}, {YYYY-MM-DD}){.ext}" (ARCHITECTURE §6),
   where {device} is the "Name of this computer in conflict copies" of Settings › General (by default
   the first label of the host name).
 
-## 15. Open points
+## 15. What M1 shows
+
+Decided by ux-designer, 2026-12-15. M1 (ROADMAP) adds and removes OneDrive accounts, keeps each
+sign-in in the Secret Service and shows each account's storage. Nothing syncs yet: the folder step,
+selective sync and every sync state come with M2–M5. This section says exactly what the window
+holds in M1 and points to the sections that define each part. Everything here belongs to the full
+design and stays, except the items marked **M1 only**; §15.10 says which milestone replaces each.
+
+### 15.1 What is in the window
+
+| Part | In M1 | Defined in |
+| --- | --- | --- |
+| Connection pages, including "Not our service" | yes | §4.5 |
+| Welcome | yes, with one M1-only line | §7.2, §15.3 |
+| Sign in page: Ready, Waiting, keyring states and every error | yes, without a step label | §7.3, §15.3 |
+| Folder and Choose folders steps | no (M3, M5) | |
+| Sidebar | yes | §4.2, §15.4 |
+| Account page: identity line, status header, Storage card | yes | §5.1, §5.2, §5.5, §15.5 |
+| Folder and Transfers cards, banners, Recent activity, Activity, Conflicts, safety stop, Choose folders | no | |
+| Sign in dialog | yes | §5.2 |
+| Settings: Accounts and About tabs | yes | §9, §15.6 |
+| Settings: General and Sync tabs, Quit my-drive | no (M4–M6, with what they set) | |
+| Dialogs Sign out and Use your own client ID | yes | §9.4 |
+| Keyboard shortcuts dialog (Ctrl+?) | yes, with M1's shortcuts | §15.7 |
+| Toasts | yes; none has Undo, as nothing in M1 is a pending change | §12.10 |
+| Notifications and the tray | no (M6); a signed-out account shows in the sidebar and on its page | §11 |
+
+**Icons M1 uses** (Lucide): the bundled `cloud-check`, `cloud-exclamation-point`, `cloud-off` and
+`unplug`, plus `cloud`, `log-in`, `key-round`, `shield-alert`, `triangle-alert`, `circle-alert`,
+`plus`, `settings`, `copy` and `chevron-right`.
+
+**Sign-in error pages** (§7.3 says "the state's icon (warning or danger tint)"; exactly):
+
+| Error | Circle | Icon |
+| --- | --- | --- |
+| No password store, keyring still locked | `warningTint` | `key-round` |
+| Organisation must approve, blocked by policy | `warningTint` | `shield-alert` |
+| Different account | `warningTint` | `triangle-alert` |
+| No OneDrive | `warningTint` | `cloud-exclamation-point` |
+| Cancelled in the browser, took too long | `subtle` | `log-in` |
+| Offline | `subtle` | `cloud-off` |
+| Already added | `subtle` | `cloud-check` |
+| Any other | `dangerTint` | `circle-alert` |
+
+**Light and dark**: M1 adds no colour. The storage bar's fills (`accent`, `warning`, `danger`) are
+5.1:1 or more against `surface` in both themes, above WCAG's 3:1 for graphics; the state words are
+in `text` and `muted` (§2).
+
+### 15.2 Starting the window
+
+1. Connecting (§4.5); the owner check (§4.5) runs before the first call.
+2. The window reads `Accounts`. None: the welcome page, without the sidebar. Otherwise: the
+   sidebar and the page of the account stored in `window.toml` (§4.1), or of the first account.
+3. Whenever a connection page interrupts (§4.5) and the daemon answers again, the window returns to
+   the page and account it showed, if the account still exists.
+
+Accounts added or removed from elsewhere (the CLI) appear and leave in the sidebar as `Accounts`
+changes. If the account on screen leaves, the next one shows (the previous one when it was the
+last; the welcome page when none is left), with no toast: this window did not do it.
+
+### 15.3 Adding an account
+
+**Welcome** (first run): §7.2, plus one line under the body, `space3` below it (`small`, `muted`),
+**M1 only**: "This early version signs in and shows your storage. It doesn't sync files yet."
+
+**Starting**: **Add account** on the welcome page; on later runs **Add account** in the sidebar or
+Ctrl+N (anywhere a dialog isn't open). The Sign in page fills the main pane; when accounts exist
+the sidebar stays, with the Add account row drawn selected.
+
+**Sign in**: §7.3 exactly, with no step label (the flow has one step, §7.1); accessible name "Sign
+in to OneDrive". The bottom bar holds **Cancel setup** at the left and nothing at the right. Esc is
+Cancel setup on Ready and on the error pages, and on Waiting or a keyring state stops this attempt
+and returns to Ready (§7.1's table).
+
+**Cancel setup** stops any attempt and leaves the flow: to the welcome page on the first run,
+otherwise to the page shown before (the account page or Settings). No toast: nothing was added.
+Choosing an account in the sidebar, Ctrl+1…9 or Ctrl+, while the flow shows leaves it the same way.
+
+**Success**: M1 has no folder step, so the flow ends here. The daemon has created the account (in
+its state "Setup not finished", §2); the window selects it in the sidebar, shows its page and the
+toast "Signed in as {email}", and asks for attention if it is not the active window (§7.3).
+
+**Errors**: §7.3's table, with the icons of §15.1. **M1 only**: both "Already added" rows read
+title **This account is already added**, body "{email} is already added.", action **Show
+account**, which leaves the flow and shows that account. The new sign-in's tokens were discarded by
+the daemon; the existing account is untouched.
+
+**Closing the window** while the flow shows cancels a running attempt (the sign-in id belongs to
+the window's connection); nothing is stored. An account whose sign-in already succeeded is
+complete as far as M1 goes.
+
+### 15.4 The sidebar
+
+As §4.2: "ACCOUNTS", one row per account in the order added, **Add account**, a spacer,
+**Settings**. It shows with one account too (it holds Add account and Settings) and is hidden on the
+welcome page and the connection pages. Long names are elided at the end, with the full name as
+tooltip.
+
+| Account state | Dot | Second line |
+| --- | --- | --- |
+| Setup not finished | `muted` | **M1 only**: "OneDrive · not syncing yet" |
+| Signed out | `warning` | "Needs attention" |
+| Keyring locked | `muted` | "OneDrive · waiting for keyring" |
+| Password store missing | `warning` | "Needs attention" |
+
+Accessible name of a row: "{name}, OneDrive, {second line}", for example "Personal, OneDrive, not
+syncing yet". The selected row follows the page.
+
+### 15.5 The account page
+
+Identity line, status header, Storage card across both columns (§5.1, an account without a
+folder). The header shows one of:
+
+| Account state | Circle, icon | Title | Detail | Buttons |
+| --- | --- | --- | --- | --- |
+| Setup not finished | `subtle`, `cloud` in `muted` | **M1 only**: Not syncing yet | This version of my-drive signs in and shows your storage; syncing comes later. Nothing on OneDrive is changed. | none |
+| Signed out | `warningTint`, `log-in` | You're signed out | Microsoft ended the sign-in for {email}. Sign in to continue. | **Sign in** (the dialog of §5.2) |
+| Keyring locked | `subtle`, `key-round` | Waiting for your keyring | Your sign-in is kept in your keyring, and it's locked. Unlock it to continue. | **Unlock** |
+| Password store missing | `warningTint`, `key-round` | my-drive can't reach your password store | my-drive keeps your sign-in in your system's password store, and none is running. Start it, or log out and back in. | **Try again** |
+
+The Storage card shows every level and case of §5.5. F5 calls `CheckNow`. Ctrl+O does nothing
+(there is no folder) and is not listed. The page's accessible name is "{account}: {title}", for
+example "Personal: Not syncing yet".
+
+### 15.6 Settings
+
+Tabs **Accounts · About**; Settings opens on Accounts (§9.1). It is reached from the sidebar's
+Settings row, Ctrl+, and Ctrl+Shift+,; not from the welcome page or the first run's flow, where
+there is nothing to set and no page for Esc to return to (so §9.4's "No accounts yet" does not show
+in M1). Esc returns to the page shown before.
+
+- **Accounts**: one card per account (§9.4) with Name, Storage (§5.5), Advanced → Client ID with
+  **Change…** (the dialog **Use your own client ID**, including **Use the built-in ID**), and
+  **Sign out** (the dialog with the body for an account without a folder, its keyring and
+  password-store states, and what follows, §9.4). Renaming applies on Enter or when focus leaves;
+  the sidebar follows; no toast.
+- **About**: §9.5 without Third-party licences (before R1) and Diagnostics (M6): "my-drive
+  {version}", the install kind, the background service's line when its version differs, the
+  free-software sentence, and the links **Source code** and **Report a problem**.
+
+### 15.7 Keyboard, focus and announcements
+
+**Keys that work in M1**: Tab and Shift+Tab, F6, Up and Down in the sidebar, Ctrl+1…9, Ctrl+, and
+Ctrl+Shift+,, Ctrl+N, F5, Esc and Alt+Left, Ctrl+?, Ctrl+W and Ctrl+Q, Ctrl+PageUp and
+Ctrl+PageDown in Settings, and Ctrl+Z inside text fields. Not in M1: Ctrl+O, and Ctrl+Z outside a
+text field (nothing to undo).
+
+**Keyboard shortcuts** (dialog, `dialogWidth`, opened by Ctrl+? anywhere): title **Keyboard
+shortcuts**; groups with a `heading` each; one `rowHeightCompact` row per shortcut, the action in
+`body` at the left and the keys in `small`, `textSoft`, tabular, at the right; one primary
+**Close** (Esc closes too). It lists only what works in the running build. In M1:
+
+| Group | Action | Keys |
+| --- | --- | --- |
+| General | Settings | Ctrl+, |
+| | Keyboard shortcuts | Ctrl+? |
+| | Move between the sidebar and the page | F6 |
+| | Back | Esc |
+| | Close the window | Ctrl+W |
+| Accounts | Add account | Ctrl+N |
+| | Show account 1 to 9 | Ctrl+1 … Ctrl+9 |
+| | Check again | F5 |
+| Settings | Next tab, previous tab | Ctrl+Page Down, Ctrl+Page Up |
+
+**Tab order** (the sidebar, when shown, always comes first: its list as one stop, then Add account,
+then Settings; a toast, when shown, always last):
+
+| Page | Order after the sidebar |
+| --- | --- |
+| Welcome | Add account |
+| Sign in, Ready | Sign in with browser → Advanced → (open) Your own client ID → How to create one → Cancel setup |
+| Sign in, Waiting | Copy sign-in address → Cancel → Cancel setup |
+| Sign in, keyring states | the page's buttons in visual order (Cancel, then Try again when shown) → Cancel setup |
+| Sign in, errors | the actions in reading order → Show details → (open) Copy details → Cancel setup |
+| Account page | the header's buttons → the Storage card's Try again (when shown) |
+| Settings › Accounts | the tab row → per card: Name → the Storage row's Try again (when shown) → Advanced → (open) Change… → Sign out |
+| Settings › About | the tab row → Source code → Report a problem |
+
+**Where focus lands**:
+- At start: the selected account's row in the sidebar, or **Add account** on the welcome page.
+- On an account page: its first control in tab order (the header's primary button, else the
+  Storage card's Try again). A page with no control (Not syncing yet, with no Try again showing)
+  leaves focus on the account's row in the sidebar; the page's name is still announced.
+- After adding an account: as on its page, so usually its row in the sidebar.
+- After Cancel setup: where it was before the flow started (the Add account row, or **Add
+  account** on the welcome page).
+- After the Sign in dialog succeeds: the account page's first control, else its sidebar row.
+- Dialogs as §12.14; after signing out as §9.4.
+
+**Announcements** (polite): a page's accessible name when it opens (§4.3); the Sign in page's new
+title when its state changes, and an error page's title and body; "{title}. {detail}" when the
+shown account's status changes; the storage level as §5.5; toasts. The connection pages announce
+their title.
+
+### 15.8 What the daemon provides for M1
+
+Collected from the sections above, so `rust-core` and `provider-api` can build the interface in one
+pass. The rules of §4.5 apply (callers, broadcasts, bounds).
+
+| Kind | Name | Caller | Carries | Defined in |
+| --- | --- | --- | --- | --- |
+| method | `Hello(nonce)`, `Prove(mac)` | any | the handshake that marks a Flatpak connection as ours | ARCHITECTURE §4 |
+| property | `Version` | any | the daemon's version (M0) | §9.5 |
+| property | `Providers` | any | one entry, OneDrive | §7.8 |
+| property | `Accounts` | any | `[{id, name, provider, kind, email, state, setup_finished}]`, order added; M1's states: `setup_not_finished`, `signed_out`, `keyring_locked`, `secret_store_missing`; invalidation only | §7.8 |
+| property | `AccountStatus(account)` | any | `{state, detail_values: {email}}`; no transfers in M1 | §5.4 |
+| property | `AccountStorage(account)` | any | figures, level, freshness | §5.4, §5.5 |
+| property | `AccountDetails(account)` | any | `{client_id: builtin\|own(id)}`; no folder fields in M1 | §9.7 |
+| signal | `AccountChanged(account)` | | ids only | §5.4 |
+| method | `CheckNow(account)` | any | checks the sign-in and the storage | §5.4 |
+| method | `CheckSecretStore()` | any | `Available \| Locked \| Missing` | §7.8 |
+| method | `UnlockKeyring()` | any | one prompt at a time | §5.4 |
+| method | `BeginSignIn(provider, client_id?)` | own | a sign-in id bound to the connection | §7.8 |
+| method | `CancelSignIn(id)` | own | | §7.8 |
+| method | `SignInAddress(id)` | own | for **Copy sign-in address** | §7.8 |
+| signal | `SignInProgress(id, step)` | unicast to own | `CheckingStore`, `WaitingForKeyring`, `BrowserOpened{host}`, `BrowserFailed`, `Succeeded{account_id}`, `Failed{SignInError}` (with `NoDrive`) | §7.8 |
+| method | `ReauthenticateAccount(account)` | own | a sign-in id; `Failed{DifferentAccount{other_email}}` | §5.4 |
+| method | `SetClientId(account, id?)` | own | a sign-in id; the ID is replaced only when it succeeds as the same account | §9.7 |
+| property | `RedirectUri` | any | for the client ID dialogs | §9.7 |
+| method | `RenameAccount(account, name)` | own | `Invalid{reason}` | §9.7 |
+| method | `SignOut(account, when_store_unreachable: refuse\|defer)` | own | `Ok`, `KeyringStillLocked`, `NoSecretStore` | §9.7 |
+| method | `ReportView(account?, page, focused)` | own | M1's pages: `welcome`, `add_account`, `account`, `settings`; drives the storage refresh of §5.5 | §4.5 |
+| signal | `Quitting` | | the window closes (§4.5) | §4.5 |
+
+The daemon also keeps, for M1: the Secret Service item per account labelled "my-drive: OneDrive
+sign-in for {email}" (§9.4); the list of sign-ins to delete when the store answers again (§9.4);
+the account's canonical identity from its first sign-in (§2); and its name ("Personal", the
+organisation's name, "Work", with " 2" when taken, §2).
+
+### 15.9 What the window serves
+
+| Kind | Name | Carries |
+| --- | --- | --- |
+| bus name | `io.github.dogusp.MyDrive` | owned without queueing; the single-instance lock (§4.1) |
+| method | `org.freedesktop.Application.Activate(platform_data)` at `/io/github/dogusp/MyDrive` | raises the window with `activation-token` or `desktop-startup-id` (§4.1) |
+| method | `org.freedesktop.Application.Open`, `ActivateAction` | answer with an error |
+
+### 15.10 When the M1-only items go
+
+| Item | Replaced in | By |
+| --- | --- | --- |
+| The welcome page's "This early version…" line | reworded in M3 for download-only sync, removed in M4 | nothing: §7.2's body is then true |
+| "Not syncing yet" (header and sidebar line) | M3, with the folder step | §5.2's "Setup not finished" (**Continue setup**) and the sidebar's "Setup not finished" |
+| "Already added" with **Show account** | M3 | §7.3's rows with their paths and **Continue setup** |
+| The flow ending at sign-in | M3 (Folder), M5 (Choose folders) | §7.4, §7.5, with the step label |
+
+## 16. Open points
 
 - **A session bus that accepts but never answers**: Qt's own Wayland platform plugin waits on the
   session bus inside `QGuiApplication`'s constructor, with no timeout, before any of our code runs,
@@ -1493,6 +2010,14 @@ only, at `fast`; indeterminate progress and spinners stand still.
   starts the portal first, so it never shows there. No workaround: the only one in our hands is
   starting the portal before Qt, a blocking call at every start for a warning. Upstream: Qt
   should not register again while a registration is pending.
+- **Passing the activation token to Qt** (§4.1, found while designing M1): Qt's Wayland plugin
+  reads the token from the `XDG_ACTIVATION_TOKEN` environment variable when `requestActivate()` is
+  called, and setting an environment variable while other threads (Tokio's) may read the
+  environment is undefined behaviour. The implementation must find a way without that race (a Qt
+  API for the token where the Qt version has one, or a proven-safe sequence), checked when it is
+  built. On X11 the startup id of a running instance is handed to the xcb plugin the way KDE's
+  own apps do; if Qt 6.8 offers no way, the window is raised without it and the window manager
+  may only flash the task.
 - **Work accounts' recycle bin retention** (§6): the daemon may not be able to read the
   organisation's figure; the wording without a number is the fallback.
 - **The 10 MB metered threshold** (§9.3) is a design default; `sync-engine` confirms it is a
