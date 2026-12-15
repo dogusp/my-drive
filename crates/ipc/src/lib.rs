@@ -2,10 +2,31 @@
 //! (`my-drive`) and the command-line tool (`my-drive-cli`).
 //!
 //! This crate owns the names on the bus ([`BUS_NAME`], [`OBJECT_PATH`], [`INTERFACE`]), the
-//! client side ([`DaemonClient`], [`connect`], [`connect_with`], [`watch_owner`],
-//! [`DaemonProxy`]) and the server side ([`DaemonInterface`],
-//! [`serve`]) of the interface, so both ends are always built from one definition
-//! (ARCHITECTURE §4).
+//! client side ([`start_daemon`], [`OwnerCheck`], [`DaemonClient`], [`connect`],
+//! [`watch_owner`], [`DaemonProxy`]) and the server side ([`DaemonInterface`], [`serve`]) of the
+//! interface, so both ends are always built from one definition (ARCHITECTURE §4).
+//!
+//! # Trusting the name's owner
+//!
+//! A client sends the daemon nothing before it knows the owner of [`BUS_NAME`] is our daemon:
+//! [`OwnerCheck::check`] asks the user's systemd manager, vouched for by the system's, which unit
+//! the owner's process runs in (see [`OwnerCheck`]), and [`DaemonClient`], the way the window and
+//! the CLI call the daemon, is made only from the [`CheckedOwner`] it returns, on the bus it was
+//! checked on, and sends every call to that owner's unique name. A [`DaemonProxy`] made by hand
+//! calls whoever owns the well-known name: the workspace's `clippy.toml` refuses
+//! `DaemonProxy::new` and `DaemonProxy::builder` outside [`DaemonClient::proxy`], and the tests of
+//! the interface itself mark each use they make. Starting the daemon goes to the bus alone
+//! ([`start_daemon`], `StartServiceByName`), never to the owner.
+//!
+//! # Features
+//!
+//! - `test-support`: the constructors tests use to trust their own unit folders and a fake
+//!   system bus (`OwnerCheck::systemd_trusting`, `OwnerCheck::with_timeout`,
+//!   `UnitFiles::trusting`, `SystemBus::at`). Enabled only from dev-dependencies.
+//! - `dev-unchecked-daemon`: together with debug assertions (both are needed, since packagers can
+//!   turn debug assertions on in a release build), lets [`OwnerCheck::for_this_program`] skip the
+//!   check when [`DEVELOPMENT_VARIABLE`] is `1`. Not a default feature; a shipped program's
+//!   normal build never enables it (a CI check).
 //!
 //! # The interface, `io.github.dogusp.MyDrive.Daemon1`
 //!
@@ -34,16 +55,26 @@
 
 mod client;
 mod error;
+mod owner;
 mod server;
 
 pub use client::{
-    Activation, DaemonClient, DaemonProxy, OwnerStream, connect, connect_with, watch_owner,
+    Activation, CONNECT_TIMEOUT, DaemonClient, DaemonProxy, OwnerStream, Started, connect,
+    connect_on, start_daemon, watch_owner,
 };
 pub use error::Error;
+pub use owner::{
+    CheckedOwner, DEVELOPMENT_VARIABLE, FileDistrust, OwnerCheck, OwnerError, SYSTEM_UNIT_FOLDERS,
+    SystemBus, UNIT, UnitFiles, Verification,
+};
 pub use server::{DaemonInterface, Registration, serve};
 
 /// The prefix of the names of the daemon's own D-Bus errors; see "Error names" above.
 pub const ERROR_PREFIX: &str = "io.github.dogusp.MyDrive.Error.";
+
+/// The daemon's answer to a call only our own window and CLI may make, from a caller it does not
+/// take for ours (DESIGN §4.5): [`Error::NotAllowed`] on the client side.
+pub const NOT_ALLOWED: &str = "io.github.dogusp.MyDrive.Error.NotAllowed";
 
 /// The well-known bus name the daemon owns on the session bus.
 ///

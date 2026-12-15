@@ -14,7 +14,7 @@ Nothing is "done" until it ran. Report real results, with output when something 
 | Integration | provider clients against recorded responses (`wiremock`), crates together | `cargo test --workspace` |
 | Property | invariants with random input (`proptest`) | part of `cargo test`; more cases with `PROPTEST_CASES=10000` |
 | Fuzz | parsers of untrusted input (`cargo fuzz`) | `cargo +nightly fuzz run <target> -- -max_total_time=120` |
-| Live | real provider, test accounts only | `MY_DRIVE_LIVE=1 cargo test --workspace -- --ignored` |
+| Live | real provider, test accounts only | `MY_DRIVE_LIVE=1 MY_DRIVE_LIVE_ACCOUNT=personal cargo test --workspace -- --ignored --skip live_browser_sign_in --test-threads=1`, then the same with `work` (below) |
 | App | the daemon and the window, run and used | `cargo run -p my-drived`, `cargo run -p my-drive` on GNOME and KDE Plasma |
 
 Before every commit: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
@@ -28,8 +28,18 @@ accounts the work is "waiting for live tests", never "done".
 
 - Marked `#[ignore]` and gated on `MY_DRIVE_LIVE=1`, so public CI and contributors without accounts
   skip them. That is the only skipping there is: for a change that needs them they always run.
-- They use **test accounts only**, signed in once through the app; the refresh token is read from
-  the Secret Service. Account details are never written in the repository.
+- They use **test accounts only**; the refresh token is read from the Secret Service. Account
+  details are never written in the repository.
+- `MY_DRIVE_LIVE_ACCOUNT` (`personal` or `work`) names the test account; with `MY_DRIVE_LIVE=1`
+  and without it every live test fails saying so. Run them once per account.
+- `--test-threads=1`: the tests of one account share its stored refresh token, and every refresh
+  rotates it.
+- The first time for each account, sign in interactively: `MY_DRIVE_LIVE=1
+  MY_DRIVE_LIVE_ACCOUNT=personal cargo test -p my-drive-onedrive --test live -- --ignored --exact
+  live_browser_sign_in` prints the sign-in address and waits up to 10 minutes for the browser; it
+  stores the refresh token and the identity in the Secret Service (`secret-tool`, attributes
+  `application=my-drive-live-tests account=… item=…`). The other runs skip it
+  (`--skip live_browser_sign_in`). `crates/onedrive/tests/live.rs` has the details.
 - They clean up what they create (folders and files) and tolerate leftovers from a crashed run.
 - When no test account is available yet, say so in the report and keep going with fixtures.
 

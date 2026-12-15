@@ -2,10 +2,14 @@
 //! `Version` answers as the test says, which the real daemon never would: never, with any
 //! text, with an error of its own carrying any message, or with an error named as the bus's.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 
+use futures_util::StreamExt as _;
 use my_drive_ipc::{BUS_NAME, OBJECT_PATH};
-use zbus::{Connection, fdo, interface};
+use zbus::{Connection, MessageStream, fdo, interface, message::Type};
 
 /// How `Version` answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +32,17 @@ pub enum Answer {
 pub struct FakeDaemon {
     connection: Connection,
     answer: Arc<Mutex<Answer>>,
+    /// Every method call that reached the fake's connection, whatever its interface or
+    /// object: counted from the connection's own stream of incoming messages, set up before the
+    /// fake takes the daemon's name.
+    calls: Arc<AtomicUsize>,
+    counter: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for FakeDaemon {
+    fn drop(&mut self) {
+        self.counter.abort();
+    }
 }
 
 struct Daemon {
@@ -52,9 +67,11 @@ impl Daemon {
 }
 
 impl FakeDaemon {
-    /// Connects to the bus at `address`, serves the daemon's object and takes its name.
+    /// Connects to the bus at `address`, serves the daemon's object, starts counting every
+    /// method call the connection receives, and then takes the daemon's name.
     pub async fn start(address: &str, answer: Answer) -> zbus::Result<Self> {
         let answer = Arc::new(Mutex::new(answer));
+        let calls = Arc::new(AtomicUsize::new(0));
         let connection = zbus::connection::Builder::address(address)
             .serve_at(
                 OBJECT_PATH,
@@ -62,10 +79,32 @@ impl FakeDaemon {
                     answer: Arc::clone(&answer),
                 },
             )
-            .name(BUS_NAME)
             .build()
             .await?;
-        Ok(Self { connection, answer })
+        let mut incoming = MessageStream::from(&connection);
+        let counter = tokio::spawn({
+            let calls = Arc::clone(&calls);
+            async move {
+                while let Some(message) = incoming.next().await {
+                    if message.is_ok_and(|message| message.message_type() == Type::MethodCall) {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+        connection.request_name(BUS_NAME).await?;
+        Ok(Self {
+            connection,
+            answer,
+            calls,
+            counter,
+        })
+    }
+
+    /// How many method calls reached the fake's connection, to any object or interface: a
+    /// window that sends an unchecked owner nothing leaves this at 0.
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
     }
 
     /// Changes how `Version` answers from now on.
@@ -77,6 +116,6 @@ impl FakeDaemon {
 
     /// Closes the connection, which releases the name, and waits until it is closed.
     pub async fn stop(self) {
-        let _ = self.connection.close().await;
+        let _ = self.connection.clone().close().await;
     }
 }

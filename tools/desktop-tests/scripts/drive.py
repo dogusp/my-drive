@@ -56,6 +56,11 @@ from PIL import Image, ImageChops  # noqa: E402
 WINDOW = "/opt/my-drive/bin/my-drive"
 DAEMON = "/opt/my-drive/bin/my-drived"
 DAEMON_NAME = "io.github.dogusp.MyDrive.Daemon"
+# This session has no systemd user manager (entrypoint.sh), so the window's owner check
+# (ARCHITECTURE §4) refuses every owner here (it fails closed): the windows of the scenarios run
+# with the development opt-in, which only a debug build made with the `dev-unchecked-daemon`
+# feature honours; `not_our_service` runs one without it.
+DEVELOPMENT_VARIABLE = "MY_DRIVE_DEV_UNCHECKED_DAEMON"
 APP_ID = "io.github.dogusp.MyDrive"
 
 # Theme.qml: the window's surface and accent colours.
@@ -747,11 +752,17 @@ class Run:
         """Lets the page's fade-in (DESIGN §13, `slow`) and the frame finish."""
         time.sleep(1.0)
 
-    def start_window(self, extra_env: dict | None = None) -> Window:
+    def start_window(self, extra_env: dict | None = None, checked: bool = False) -> Window:
+        """Starts a window; with `checked`, without the development opt-in, so its owner check
+        runs."""
         self.windows += 1
         log = self.out / f"window-{self.windows:02d}.log"
         env = dict(os.environ)
         env.update({"QT_QPA_PLATFORM": "wayland", "MY_DRIVE_LOG": "info,my_drive=debug"})
+        if checked:
+            env.pop(DEVELOPMENT_VARIABLE, None)
+        else:
+            env[DEVELOPMENT_VARIABLE] = "1"
         if self.decoration:
             env["QT_WAYLAND_DECORATION"] = self.decoration
         if self.qt_logging:
@@ -958,6 +969,41 @@ class Run:
         self.settle()
         self.shot(f"{tag}-running-after-start-by-hand")
 
+        self.desktop.keys("ctrl+q")
+        window.process.wait(TIMEOUT)
+        self.stop_daemon()
+        by_hand.wait(TIMEOUT)
+        self.not_our_service(tag, scheme)
+
+    def not_our_service(self, tag: str, scheme: str) -> None:
+        """DESIGN §4.5's "Not our service" page, drawn on this desktop: a window that checks the
+        daemon's owner, in a session without a systemd user manager, refuses it; **Try again**
+        (Tab, Space) checks again and starts nothing."""
+        with open(self.out / f"daemon-unchecked-{tag}.log", "w") as log:
+            by_hand = subprocess.Popen([DAEMON], stdout=log, stderr=subprocess.STDOUT)
+        self.hand_started.append(by_hand)
+        wait_for(lambda: self.daemon_pid() == by_hand.pid, "the daemon started by hand")
+        window = self.start_window(checked=True)
+        window.wait_phase("NotOurService")
+        refusals = re.findall(r"Err\(NotOurs\((.*?)\)\) \}", window.log.read_text())
+        # NoSystemd; or, on a bus that gives no process fd, the check could not be made at all.
+        self.check(f"[{tag}] without systemd the window refuses the daemon: 'Not our service'",
+                   bool(refusals) and (refusals[-1] == "NoSystemd"
+                                       or refusals[-1].startswith("CouldNotCheck(")),
+                   f"refused: {refusals}")
+        self.focus_check(window)
+        self.desktop.park_pointer()
+        self.settle()
+        before = self.shot(f"{tag}-not-our-service")
+        self.surface_check(before, scheme, f"[{tag}] not our service page")
+        # Try again: the state machine reports retrying, then the new refusal.
+        self.desktop.keys("tab", "space")
+        window.wait_phase("NotOurService")
+        window.wait_phase("NotOurService")
+        self.check(f"[{tag}] Try again checks again and starts nothing",
+                   len(re.findall(r"Err\(NotOurs\(", window.log.read_text())) == 2
+                   and self.daemon_pid() == by_hand.pid,
+                   f"daemon pid {self.daemon_pid()}")
         self.desktop.keys("ctrl+q")
         window.process.wait(TIMEOUT)
         self.stop_daemon()

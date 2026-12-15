@@ -9,7 +9,7 @@
 
 use std::time::{Duration, Instant};
 
-use my_drive_ipc::{Activation, BUS_NAME, DaemonClient, Error as IpcError};
+use my_drive_ipc::{BUS_NAME, DaemonProxy, Error as IpcError};
 use my_drive_test_bus::{SilentListener, TestBus, wait_for_owner, wait_until_unowned};
 use my_drived::{
     exit::Status,
@@ -42,7 +42,13 @@ async fn it_serves_until_stopped_and_then_frees_the_name() {
 
     let client = bus.connect().await.unwrap();
     wait_for_owner(&client, BUS_NAME, TIMEOUT).await.unwrap();
-    let daemon = DaemonClient::new(&client, Activation::Never).await.unwrap();
+    // The daemon's own test addresses the well-known name: the window and the CLI check the
+    // owner first (crates/ipc's tests).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tests the daemon's own interface, on a private bus"
+    )]
+    let daemon = DaemonProxy::new(&client, BUS_NAME).await.unwrap();
     assert_eq!(daemon.version().await.unwrap(), my_drived::VERSION);
 
     stop.send(()).unwrap();

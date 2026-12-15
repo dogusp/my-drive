@@ -1,0 +1,8 @@
+{
+  "user_code": "FAKE1234",
+  "device_code": "fake-device-code-BBBB",
+  "verification_uri": "https://microsoft.com.devicelogin.example/",
+  "expires_in": 900,
+  "interval": 5,
+  "message": "To sign in, open https://microsoft.com.devicelogin.example/ and enter the code FAKE1234."
+}

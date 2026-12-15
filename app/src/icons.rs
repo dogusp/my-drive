@@ -26,6 +26,10 @@ pub const ICONS: &[(&str, &str)] = &[
         "cloud-off",
         include_str!("../resources/icons/cloud-off.svg"),
     ),
+    (
+        "shield-exclamation-point",
+        include_str!("../resources/icons/shield-exclamation-point.svg"),
+    ),
     ("unplug", include_str!("../resources/icons/unplug.svg")),
 ];
 

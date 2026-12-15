@@ -3,7 +3,9 @@
 # - debian-13: Debian 13 with its own Qt 6.8, the oldest Qt we support (ARCHITECTURE §9, §11),
 #              plus a check with the oldest Rust the workspace declares (`rust-version`).
 # - fedora:    the current Fedora release with its own Qt, the newest we build against.
-# - deny:      cargo-deny (advisories, licences, bans, sources), policy in deny.toml.
+# - deny:      cargo-deny (advisories, licences, bans, sources), policy in deny.toml; and no
+#              test-only code (features of crates/onedrive and crates/ipc, the test-bus crate)
+#              in a normal build of a shipped program.
 # - licenses:  THIRD-PARTY-LICENSES matches Cargo.lock (cargo-about, about.toml,
 #              packaging/licenses/generate.py), and the generator's own tests.
 # - packaging: the files in packaging/ that packages install (desktop entry, icons, systemd user
@@ -17,7 +19,9 @@
 # Both build jobs install packages as root, then build and test as an unprivileged user `ci`:
 # tests that check process and file ownership (PR_SET_DUMPABLE, /proc) prove nothing as root, and
 # nobody runs my-drive as root. The bus tests start a private dbus-daemon and fail, not skip,
-# without it, so both jobs install it.
+# without it, so both jobs install it; the Secret Service tests (crates/secrets) do the same with
+# GNOME Keyring, so both jobs install `gnome-keyring` too (Debian 13 ships 48.0, Fedora 45 ships
+# 51.1: both sides of the 51.0 fix for dismissed prompts, see crates/secrets/src/store.rs).
 #
 # The Flatpak build joins this workflow together with its manifest (packaging/flatpak, M6/R1).
 #
@@ -73,7 +77,7 @@ jobs:
           apt-get update
           apt-get install --yes --no-install-recommends \
             ca-certificates curl git tar zstd util-linux passwd \
-            g++ lld pkgconf dbus-daemon \
+            g++ lld pkgconf dbus-daemon gnome-keyring \
             qt6-base-dev qt6-declarative-dev \
             qml6-module-qtquick qml6-module-qtquick-controls \
             qml6-module-qtquick-templates qml6-module-qtquick-window \
@@ -159,7 +163,7 @@ jobs:
         run: |
           dnf install --assumeyes --setopt=install_weak_deps=False \
             ca-certificates git-core tar zstd util-linux shadow-utils \
-            gcc-c++ lld pkgconf dbus-daemon \
+            gcc-c++ lld pkgconf dbus-daemon gnome-keyring \
             qt6-qtbase-devel qt6-qtdeclarative-devel
           useradd --create-home --user-group ci
 
@@ -207,6 +211,12 @@ jobs:
       - name: Test
         run: cargo test --locked --workspace
 
+      # The development bypass of the owner check exists only with debug assertions and the
+      # `dev-unchecked-daemon` feature together (ARCHITECTURE §4). Built in release with the
+      # feature on (the crate's dev-dependency on itself enables it), the check must still run.
+      - name: Owner check without debug assertions
+        run: cargo test --locked --release -p my-drive-ipc --lib owner
+
   deny:
     name: cargo-deny
     runs-on: ubuntu-24.04
@@ -242,6 +252,29 @@ jobs:
 
       - name: Check advisories, licences, bans and sources
         run: cargo deny --locked check --show-stats
+
+      # Test-only code must never reach a shipped program (ARCHITECTURE §4, §5): crates/onedrive's
+      # `test-endpoints` (Microsoft's addresses replaced by a fake server's) and `fuzzing`,
+      # my-drive-ipc's `test-support` (constructors that trust test folders and buses) and
+      # `dev-unchecked-daemon` (the development bypass of the owner check), and the test-bus crate
+      # itself. `{f}` is the feature set a build without dev-dependencies resolves, the program's
+      # own default features included; `cargo test --workspace` may enable them, since test builds
+      # unify the members' dev-dependency features.
+      - name: No test-only code in the shipped programs
+        run: |
+          for package in my-drived my-drive; do
+            graph="$(cargo tree --locked --package "$package" --target all --edges no-dev \
+              --format '{p} [{f}]' --prefix none | sort -u)"
+            printf '%s: %s\n' "$package" "$(printf '%s\n' "$graph" | grep '^my-drive-')"
+            if ! printf '%s\n' "$graph" | grep -q '^my-drive-ipc '; then
+              echo "::error::$package: my-drive-ipc missing from the tree, the check proves nothing"
+              exit 1
+            fi
+            if printf '%s\n' "$graph" | grep -E '^my-drive-test-bus |^my-drive-(onedrive|ipc) .*(test-endpoints|fuzzing|test-support|dev-unchecked-daemon)'; then
+              echo "::error::$package enables test-only code"
+              exit 1
+            fi
+          done
 
   licenses:
     name: Third-party licences

@@ -17,6 +17,12 @@ path = "src/lib.rs"
 name = "my-drive"
 path = "src/main.rs"
 
+[features]
+# A development build that may use a daemon started by hand: with this feature, in a debug build
+# only, MY_DRIVE_DEV_UNCHECKED_DAEMON=1 skips the owner check (docs/DEVELOPMENT.md). Not a
+# default feature; no package enables it.
+dev-unchecked-daemon = ["my-drive-ipc/dev-unchecked-daemon"]
+
 [dependencies]
 cxx.workspace = true
 cxx-qt.workspace = true
@@ -36,6 +42,9 @@ cxx-qt-build.workspace = true
 [dev-dependencies]
 # The daemon's library, for its version; the tests run its binary (built by the tests).
 my-drived.workspace = true
+# The owner check's test constructors (a trusted unit folder, a fake system bus) and its
+# development bypass, for the tests only.
+my-drive-ipc = { workspace = true, features = ["test-support", "dev-unchecked-daemon"] }
 my-drive-test-bus.workspace = true
 proptest.workspace = true
 rustix = { workspace = true, features = ["process"] }

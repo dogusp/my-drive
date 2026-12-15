@@ -1,0 +1,13 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#drives(quota)/$entity",
+  "quota": {
+    "deleted": 1048576,
+    "remaining": 5258194944,
+    "state": "normal",
+    "total": 5368709120,
+    "used": 110514176,
+    "storagePlanInformation": {
+      "upgradeAvailable": true
+    }
+  }
+}

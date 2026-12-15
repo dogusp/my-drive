@@ -9,13 +9,22 @@
 //! [`SilentListener`] is the opposite: a socket that accepts connections and never answers, for
 //! testing what a program does when its bus hangs.
 //!
+//! [`keyring`] runs a real Secret Service (GNOME Keyring) on a [`TestBus`], with a throw-away
+//! home folder and a fake password dialog, [`keyring::FakePrompter`].
+//!
+//! [`FakeSystemd`] plays the user's systemd manager on a [`TestBus`], for the check of who owns
+//! the daemon's name, and [`UnitFolder`] holds the unit files it names.
+//!
 //! Tests are never skipped (CLAUDE.md, "No shortcuts"): when `dbus-daemon` is not installed,
 //! [`Builder::start_or_fail`] fails the test with a message naming the package to install.
 
 mod escape;
+pub mod keyring;
 mod silent;
+mod systemd;
 
 pub use silent::SilentListener;
+pub use systemd::{Answer, FakeSystemd, FakeUnit, SYSTEMD_NAME, UnitFolder};
 
 use std::{
     ffi::{OsStr, OsString},
@@ -59,6 +68,11 @@ pub enum Error {
     /// The temporary folder, the configuration or a service file could not be written.
     #[error("cannot write the test bus's files")]
     Files(#[source] io::Error),
+
+    /// A [`UnitFolder`] would sit below a folder others may write to, where the owner check
+    /// refuses every file; the text names the folder and says what to do.
+    #[error("{0}")]
+    UntrustedUnitFolder(String),
 
     /// `dbus-daemon` could not be started.
     #[error("cannot start `dbus-daemon`")]

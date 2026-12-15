@@ -22,6 +22,7 @@ const QML: &[&str] = &[
     "qml/Pages/ConnectingPage.qml",
     "qml/Pages/NoBusPage.qml",
     "qml/Pages/NotAnsweringPage.qml",
+    "qml/Pages/NotOurServicePage.qml",
     "qml/Pages/RunningPage.qml",
     "qml/Pages/StatusPage.qml",
     "qml/Pages/StoppedPage.qml",

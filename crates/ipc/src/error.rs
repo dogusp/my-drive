@@ -36,21 +36,33 @@ pub enum Error {
     #[error("the daemon's bus name was not owned by this connection when it was released")]
     NotOwner,
 
-    /// No daemon runs and the bus did not start one. With [`crate::Activation::Never`] the bus
-    /// answered that nobody owns [`crate::BUS_NAME`]; with [`crate::Activation::Allow`] it
-    /// answered `org.freedesktop.DBus.Error.ServiceUnknown`: no daemon is installed as a D-Bus
-    /// service (the bus has no service file for the name).
+    /// No daemon runs and the bus did not start one: nobody owns [`crate::BUS_NAME`] (or the
+    /// checked owner is gone), or [`crate::start_daemon`] was answered
+    /// `org.freedesktop.DBus.Error.ServiceUnknown`: no daemon is installed as a D-Bus service
+    /// (the bus has no service file for the name).
     #[error("the my-drive daemon is not running")]
     NotRunning,
 
-    /// With [`crate::Activation::Allow`], the bus tried to start the daemon and the start
-    /// failed: the program could not be executed, or it exited or crashed before taking its
-    /// name. The source is the bus's answer, with its message: dbus-daemon's
+    /// [`crate::start_daemon`] asked the bus to start the daemon and the start failed: the
+    /// program could not be executed, or it exited or crashed before taking its name. The
+    /// source is the bus's answer, with its message: dbus-daemon's
     /// `org.freedesktop.DBus.Error.Spawn.*`, a `org.freedesktop.systemd1.*` error when systemd
     /// starts the service, or dbus-broker's `org.freedesktop.DBus.Error.NameHasNoOwner`
     /// ("Could not activate remote peer …"), which is how it reports every failed activation.
     #[error("the bus could not start the my-drive daemon")]
     ActivationFailed(#[source] zbus::Error),
+
+    /// The daemon refused a call that only our own window and CLI may make
+    /// ([`crate::NOT_ALLOWED`]): it did not take the caller for ours (ARCHITECTURE §4, "Who may
+    /// call"). The window says so in a dialog (DESIGN §4.5); the source carries the daemon's
+    /// message.
+    #[error("the my-drive daemon accepts this call only from its own window and CLI")]
+    NotAllowed(#[source] zbus::Error),
+
+    /// The owner of [`crate::BUS_NAME`] did not pass the [`crate::OwnerCheck`]: nothing is
+    /// sent to it.
+    #[error("the program that owns the daemon's name is not taken for the my-drive daemon")]
+    NotOurs(#[source] crate::OwnerError),
 
     /// The bus refused or failed the call before the daemon saw it: an
     /// `org.freedesktop.DBus.Error.*` answer such as `AccessDenied` (its policy),
@@ -69,6 +81,11 @@ pub enum Error {
     /// the connection's method timeout, or the connection closing.
     #[error("a call to the my-drive daemon failed")]
     Call(#[source] zbus::Error),
+
+    /// [`crate::connect`] or [`crate::connect_on`] did not finish within their 25 seconds: the
+    /// bus or the daemon did not answer.
+    #[error("connecting to the my-drive daemon took too long")]
+    TimedOut,
 
     /// Watching who owns [`crate::BUS_NAME`] could not be set up.
     #[error("cannot watch the daemon's bus name")]

@@ -1,6 +1,6 @@
 //! The interface end to end: the clients against the served object, over a direct connection
-//! and over a private session bus, activation allowed and refused, the watch on the name, and
-//! the name as the one-daemon lock.
+//! and over a private session bus, activation asked for and not, the watch on the name, and the
+//! name as the one-daemon lock. The checks of the name's owner are in `owner.rs`.
 
 #![allow(
     clippy::unwrap_used,
@@ -14,12 +14,15 @@ use std::{
     time::Duration,
 };
 
+mod support;
+
 use futures_util::StreamExt;
 use my_drive_ipc::{
-    Activation, BUS_NAME, DaemonClient, DaemonInterface, DaemonProxy, Error, INTERFACE,
-    OBJECT_PATH, serve, watch_owner,
+    Activation, BUS_NAME, DaemonInterface, DaemonProxy, Error, INTERFACE, OBJECT_PATH, Started,
+    SystemBus, UnitFiles, Verification, connect_on, serve, start_daemon, watch_owner,
 };
 use my_drive_test_bus::{TestBus, wait_for_owner, wait_until_unowned};
+use support::Systemd;
 use zbus::{Guid, connection::Builder, fdo::IntrospectableProxy};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -43,7 +46,11 @@ async fn the_proxy_reads_the_version_the_object_serves() {
         .await
         .unwrap();
 
-    let proxy = DaemonProxy::new(&client).await.unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tests the daemon's own interface, on a private bus"
+    )]
+    let proxy = DaemonProxy::new(&client, BUS_NAME).await.unwrap();
     assert_eq!(proxy.version().await.unwrap(), "7.8.9-test");
 }
 
@@ -84,7 +91,11 @@ async fn the_daemon_owns_its_name_on_the_bus() {
     let client = bus.connect().await.unwrap();
     let owner = wait_for_owner(&client, BUS_NAME, TIMEOUT).await.unwrap();
     assert_eq!(Some(&owner), daemon.unique_name());
-    let proxy = DaemonProxy::new(&client).await.unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tests the daemon's own interface, on a private bus"
+    )]
+    let proxy = DaemonProxy::new(&client, BUS_NAME).await.unwrap();
     assert_eq!(proxy.version().await.unwrap(), "1.2.3");
 }
 
@@ -110,7 +121,11 @@ async fn a_second_daemon_is_refused_and_the_first_keeps_the_name() {
     let client = bus.connect().await.unwrap();
     let owner = wait_for_owner(&client, BUS_NAME, TIMEOUT).await.unwrap();
     assert_eq!(Some(&owner), first.unique_name());
-    let proxy = DaemonProxy::new(&client).await.unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tests the daemon's own interface, on a private bus"
+    )]
+    let proxy = DaemonProxy::new(&client, BUS_NAME).await.unwrap();
     assert_eq!(proxy.version().await.unwrap(), "first");
 }
 
@@ -145,7 +160,11 @@ async fn releasing_frees_the_name_for_a_new_daemon() {
     // The old connection is still open, and the new daemon takes over at once.
     let new = bus.connect().await.unwrap();
     let _registration = serve(&new, DaemonInterface::new("new")).await.unwrap();
-    let proxy = DaemonProxy::new(&client).await.unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tests the daemon's own interface, on a private bus"
+    )]
+    let proxy = DaemonProxy::new(&client, BUS_NAME).await.unwrap();
     assert_eq!(proxy.version().await.unwrap(), "new");
     assert!(!old.is_closed());
 }
@@ -176,35 +195,72 @@ fn run_as_child(mut command: std::process::Command, name: &str) {
     );
 }
 
+/// The unit folder the parent made, for the child of `connect_reaches_the_daemon_on_the_session_bus`.
+const FOLDER: &str = "MY_DRIVE_IPC_TEST_FOLDER";
+/// The owners to trust for it, comma-separated.
+const OWNERS: &str = "MY_DRIVE_IPC_TEST_OWNERS";
+/// The address of the bus standing in for the system bus.
+const SYSTEM: &str = "MY_DRIVE_IPC_TEST_SYSTEM_BUS";
+
 #[tokio::test]
 async fn connect_reaches_the_daemon_on_the_session_bus() {
     const NAME: &str = "connect_reaches_the_daemon_on_the_session_bus";
     if std::env::var_os(CHILD).is_some_and(|name| name == NAME) {
-        let client = my_drive_ipc::connect().await.unwrap();
-        assert_eq!(client.activation(), Activation::Allow);
-        assert_eq!(client.version().await.unwrap(), "via-connect");
-        let client = my_drive_ipc::connect_with(Activation::Never).await.unwrap();
-        assert_eq!(client.activation(), Activation::Never);
-        assert_eq!(client.version().await.unwrap(), "via-connect");
+        let folder = PathBuf::from(std::env::var_os(FOLDER).unwrap());
+        let owners: Vec<u32> = std::env::var(OWNERS)
+            .unwrap()
+            .split(',')
+            .map(|owner| owner.parse().unwrap())
+            .collect();
+        let system = SystemBus::at(
+            std::env::var(SYSTEM).unwrap(),
+            [rustix::process::geteuid().as_raw()],
+        );
+        let check = my_drive_ipc::OwnerCheck::systemd_trusting(
+            UnitFiles::trusting([folder], owners),
+            system,
+        );
+        for activation in [Activation::Allow, Activation::Never] {
+            let client = my_drive_ipc::connect(&check, activation).await.unwrap();
+            assert_eq!(client.owner().verification(), Verification::SystemdUnit);
+            assert_eq!(client.version().await.unwrap(), "via-connect");
+        }
         return;
     }
 
     let bus = TestBus::builder().start_or_fail();
+    let systemd = Systemd::serve(&bus).await;
     let daemon = bus.connect().await.unwrap();
     let _registration = serve(&daemon, DaemonInterface::new("via-connect"))
         .await
         .unwrap();
-    let command = bus.command(std::env::current_exe().unwrap());
+    let mut command = bus.command(std::env::current_exe().unwrap());
+    let owners: Vec<String> = systemd
+        .folder
+        .owners()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    command
+        .env(FOLDER, systemd.folder.path())
+        .env(OWNERS, owners.join(","))
+        .env(SYSTEM, systemd.system_bus.address());
     tokio::task::spawn_blocking(move || run_as_child(command, NAME))
         .await
         .unwrap();
+    // The daemon runs in this test process: systemd was asked about it, twice.
+    assert_eq!(
+        systemd.fake.asked(),
+        [i32::try_from(std::process::id()).unwrap(); 2]
+    );
 }
 
 #[tokio::test]
 async fn connect_without_a_session_bus_is_a_session_bus_error() {
     const NAME: &str = "connect_without_a_session_bus_is_a_session_bus_error";
     if std::env::var_os(CHILD).is_some_and(|name| name == NAME) {
-        let result = my_drive_ipc::connect().await;
+        let check = my_drive_ipc::OwnerCheck::systemd();
+        let result = my_drive_ipc::connect(&check, Activation::Never).await;
         assert!(matches!(result, Err(Error::SessionBus(_))), "{result:?}");
         return;
     }
@@ -266,24 +322,18 @@ async fn activation_never_does_not_start_an_activatable_daemon() {
             &[marker_script(dir.path(), &marker).to_str().unwrap()],
         )
         .start_or_fail();
+    let systemd = Systemd::serve(&bus).await;
     let connection = bus.connect().await.unwrap();
 
-    let client = DaemonClient::new(&connection, Activation::Never)
-        .await
-        .unwrap();
-    assert_eq!(client.activation(), Activation::Never);
-    let result = client.version().await;
+    let result = connect_on(&connection, &systemd.check(), Activation::Never).await;
     assert!(matches!(result, Err(Error::NotRunning)), "{result:?}");
     // Give a wrongly started program time to run, then check it never did.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!marker.exists(), "the bus started the daemon");
 
-    // The same call allowing activation does start the program, which proves the service file
-    // works and that only the flag kept it from running above.
-    let client = DaemonClient::new(&connection, Activation::Allow)
-        .await
-        .unwrap();
-    let result = tokio::time::timeout(TIMEOUT, client.version())
+    // Asking the bus to start it does start the program, which proves the service file works
+    // and that nothing above asked for it.
+    let result = tokio::time::timeout(TIMEOUT, start_daemon(&connection))
         .await
         .unwrap();
     // The program exits 1 without taking the name: a failed start, not a missing daemon.
@@ -292,6 +342,18 @@ async fn activation_never_does_not_start_an_activatable_daemon() {
         "{result:?}"
     );
     assert!(marker.exists(), "the bus did not start the program");
+    let result = tokio::time::timeout(
+        TIMEOUT,
+        connect_on(&connection, &systemd.check(), Activation::Allow),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(result, Err(Error::ActivationFailed(_))),
+        "{result:?}"
+    );
+    // Nothing owned the name, so nothing was checked.
+    assert_eq!(systemd.fake.asked(), []);
 }
 
 #[tokio::test]
@@ -302,10 +364,7 @@ async fn a_daemon_that_cannot_be_executed_is_an_activation_failure() {
         .activatable(BUS_NAME, &missing)
         .start_or_fail();
     let connection = bus.connect().await.unwrap();
-    let client = DaemonClient::new(&connection, Activation::Allow)
-        .await
-        .unwrap();
-    let result = tokio::time::timeout(TIMEOUT, client.version())
+    let result = tokio::time::timeout(TIMEOUT, start_daemon(&connection))
         .await
         .unwrap();
     assert!(
@@ -314,31 +373,46 @@ async fn a_daemon_that_cannot_be_executed_is_an_activation_failure() {
     );
 }
 
+/// Starting a daemon that already runs sends it nothing: the bus answers by itself.
 #[tokio::test]
-async fn activation_never_reads_from_a_running_daemon() {
+async fn starting_a_running_daemon_says_so_and_reading_needs_the_check() {
     let bus = TestBus::builder().start_or_fail();
+    let systemd = Systemd::serve(&bus).await;
     let daemon = bus.connect().await.unwrap();
-    let _registration = serve(&daemon, DaemonInterface::new("never-but-running"))
+    let _registration = serve(&daemon, DaemonInterface::new("already-running"))
         .await
         .unwrap();
 
-    let client = DaemonClient::new(&bus.connect().await.unwrap(), Activation::Never)
-        .await
-        .unwrap();
-    assert_eq!(client.version().await.unwrap(), "never-but-running");
-    let client = DaemonClient::new(client.connection(), Activation::Allow)
-        .await
-        .unwrap();
-    assert_eq!(client.version().await.unwrap(), "never-but-running");
+    let connection = bus.connect().await.unwrap();
+    assert_eq!(
+        start_daemon(&connection).await.unwrap(),
+        Started::AlreadyRunning
+    );
+    for activation in [Activation::Never, Activation::Allow] {
+        let client = connect_on(&connection, &systemd.check(), activation)
+            .await
+            .unwrap();
+        assert_eq!(client.owner().unique_name(), daemon.unique_name().unwrap());
+        assert_eq!(client.version().await.unwrap(), "already-running");
+        // The proxy is pinned to the same owner.
+        let proxy = client.proxy().await.unwrap();
+        assert_eq!(
+            proxy.inner().destination().to_string(),
+            daemon.unique_name().unwrap().to_string()
+        );
+        assert_eq!(proxy.version().await.unwrap(), "already-running");
+    }
 }
 
 #[tokio::test]
-async fn activation_never_without_an_activatable_daemon_is_not_running() {
+async fn without_an_activatable_daemon_nothing_runs() {
     let bus = TestBus::builder().start_or_fail();
+    let systemd = Systemd::serve(&bus).await;
     let connection = bus.connect().await.unwrap();
+    let result = start_daemon(&connection).await;
+    assert!(matches!(result, Err(Error::NotRunning)), "{result:?}");
     for activation in [Activation::Never, Activation::Allow] {
-        let client = DaemonClient::new(&connection, activation).await.unwrap();
-        let result = client.version().await;
+        let result = connect_on(&connection, &systemd.check(), activation).await;
         assert!(
             matches!(result, Err(Error::NotRunning)),
             "{activation:?}: {result:?}"

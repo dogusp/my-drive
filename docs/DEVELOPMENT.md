@@ -8,6 +8,7 @@ my-drive is built and run on Linux only. The owner develops on Fedora.
 | --- | --- | --- | --- |
 | Rust | latest stable, edition 2024; 1.89 at least (`rust-version`, set by zbus 6.6) | `rustup` (https://rustup.rs) | the same |
 | D-Bus daemon | for the tests: each D-Bus test runs its own private bus | `dbus-daemon` | `dbus-daemon` |
+| GNOME Keyring | for the tests: the Secret Service tests run their own `gnome-keyring-daemon` on a private bus | `gnome-keyring` | `gnome-keyring` |
 | Qt | 6.8 or newer: Qt Network (for the window's network guard), Qt Quick, its Templates, Layouts and Shapes; Qt Quick Test for the QML tests | `qt6-qtbase-devel qt6-qtdeclarative-devel` (every QML module below is in `qt6-qtdeclarative`) | `qt6-base-dev qt6-declarative-dev`, and the QML modules the window loads at run time: `qml6-module-qtquick`, `qml6-module-qtquick-templates`, `qml6-module-qtquick-layouts`, `qml6-module-qtquick-shapes`, `qml6-module-qtquick-window`, `qml6-module-qtqml-workerscript`; for the QML tests `qml6-module-qttest` |
 | C++ compiler | the one Qt was built with | `gcc-c++` | `g++` |
 | lld | any; programs that link Qt fail to link with GNU `ld.bfd`, so `cxx-qt`'s build script passes `-fuse-ld=lld` when `lld` is installed (and warns when no other linker is) | `lld` | `lld` |
@@ -24,11 +25,21 @@ The whole workspace builds with `cargo build`; no CMake is needed.
 
 ```bash
 cargo run -p my-drived         # the daemon, on your session bus
-cargo run -p my-drive          # the window (starts the daemon only if it can be activated, see below)
+MY_DRIVE_DEV_UNCHECKED_DAEMON=1 cargo run -p my-drive --features dev-unchecked-daemon
+                               # the window, using that daemon (see "The owner check" below)
 cargo test --workspace         # all tests, no Qt needed for crates/
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 ```
+
+The tests pass in release mode too (`cargo test --release --workspace`): distributions build and
+run them that way in their `%check`, so no test, and no feature a test needs, may depend on debug
+assertions. `crates/onedrive`'s test-only features (`test-endpoints`, `fuzzing`) and
+`crates/ipc`'s (`test-support`, `dev-unchecked-daemon`) are kept out of the shipped programs by
+CI checks instead (the `deny` job; ARCHITECTURE §4, §5). The one exception is the owner check's
+development bypass, which exists only with debug assertions and its feature together: its test
+runs in debug builds, and its counterpart (the check is never skipped) in release, which the
+Fedora job runs as `cargo test --release -p my-drive-ipc --lib owner`.
 
 When a change touches `.github/workflows/`, also run, with `actionlint` and `shellcheck` on the
 path (the CI `packaging` job pins and checks the versions it uses):
@@ -92,6 +103,54 @@ python3 -I -m unittest discover -s .github/scripts -p 'test_*.py'
   ```
 
   Without either, the window says the daemon "isn't installed for this session".
+- **The owner check** (ARCHITECTURE §4, "Trusting the name's owner"). The window sends nothing,
+  not even a read of the version, to the owner of the daemon's name until systemd says it is the
+  installed `my-drived.service`, from a root-owned unit file in `/usr/lib/systemd/user`,
+  `/usr/local/lib/systemd/user` or `/etc/systemd/user`. A daemon from the build tree, started by
+  hand or by the file above, is not that, so the window shows "my-drive can't trust its background
+  service" ("Not our service", DESIGN §4.5). Two ways to work with it:
+  - **A development build that skips the check.** Build the window with the cargo feature
+    `dev-unchecked-daemon` (debug builds only: with debug assertions off, the feature adds
+    nothing) and start it with `MY_DRIVE_DEV_UNCHECKED_DAEMON=1` (exactly `1`): it skips the
+    check, says so in its log at `warn`, and uses whoever owns the name. Any other build has no
+    such code and ignores the variable (it logs that it did). Set it only on the command line you
+    start the window with, never in your session's environment.
+
+    ```bash
+    cargo run -p my-drived &
+    MY_DRIVE_DEV_UNCHECKED_DAEMON=1 cargo run -p my-drive --features dev-unchecked-daemon
+    ```
+
+  - **The real check, against the build tree.** This is a development-only setup: it makes your
+    session trust a unit that starts a program from your build tree, so remove it when you are
+    done. Install the packaged unit as root with `ExecStart=` pointing at your build, and the
+    activation file naming it, then reload:
+
+    ```bash
+    sed 's|^ExecStart=.*|ExecStart=/path/to/my-drive/target/debug/my-drived|' packaging/systemd/my-drived.service \
+        | sudo install -D -m 0644 -o root -g root /dev/stdin /usr/local/lib/systemd/user/my-drived.service
+    systemctl --user daemon-reload
+    ```
+
+    with `SystemdService=my-drived.service` in the activation file (the packaged one,
+    `packaging/dbus/`, with its `Exec=` pointing at the build). Only the unit file has to be
+    root's: the check judges the unit's files, not the program its `ExecStart=` names
+    (ARCHITECTURE §4, "Out of scope"), which is what makes this work, and also why it must not
+    stay. A drop-in in `~/.config/systemd/user/` is refused; put one in
+    `/etc/systemd/user/my-drived.service.d/` instead. To remove it all:
+
+    ```bash
+    sudo rm /usr/local/lib/systemd/user/my-drived.service
+    systemctl --user daemon-reload
+    ```
+
+    and delete the activation file you installed.
+
+  `tools/desktop-tests/run.sh --desktop systemd` runs every one of these cases in a container
+  (its README lists them); the GNOME and KDE containers have no systemd user manager, so their
+  windows run with the development build and variable, and one scenario without the variable
+  shows the page. Build the programs it runs with
+  `cargo build -p my-drive -p my-drived --features my-drive/dev-unchecked-daemon`.
 - To keep the window and its daemon off your session bus, run both inside
   `dbus-run-session -- bash` as for the daemon above. On a private bus there is no Settings
   portal, so the window follows Qt's platform theme for light and dark instead of the portal.
@@ -177,6 +236,27 @@ in a temporary folder, with only the services the test registers as activatable,
 socket that accepts connections and never answers, for testing a bus that hangs. Without
 `dbus-daemon` installed those tests fail, with a message naming the package to install: no test
 is ever skipped.
+
+The Secret Service tests (`crates/secrets`) run a real GNOME Keyring on such a bus:
+`my-drive-test-bus`'s `keyring::TestKeyring` starts `gnome-keyring-daemon --components=secrets`
+with an empty environment and a throw-away home folder (its keyrings are written there and
+removed with it), unlocked, locked or with no keyring at all, and `keyring::FakePrompter` takes
+the desktop's place as gcr's system prompter, answering each password dialog with a password, a
+Cancel, or not at all (and later, as a user coming back to it). So the tests reach neither your
+keyrings nor your desktop's dialogs, and they fail without `gnome-keyring`, naming the package.
+`TestKeyring::restart` stops the daemon and starts it again on the same files, locked or
+unlocked, as a logout and login would. What GNOME Keyring cannot be made to do (hide a locked
+database as KeePassXC does, lock single items, unlock without a prompt, ask a prompt to create or
+delete an item, lose an item between two calls, refuse encrypted sessions, answer with the wrong
+shape or never) runs against `crates/secrets/tests/support`, a programmable Secret Service on the
+same kind of private bus.
+
+The owner check needs a systemd user manager, which these buses do not have: the tests serve
+`my-drive-test-bus`'s `FakeSystemd` on the private bus (`org.freedesktop.systemd1`, answering
+`GetUnitByPIDFD` with a unit, an error or silence, and recording the pid of each pidfd it was
+given) and check against a unit folder the test creates and owns (`UnitFolder`), trusted for
+the owners of that folder and its parents. `crates/ipc/tests/owner.rs` covers each rule against
+it; `OwnerCheck::systemd()`, the system's own rules, is tested to refuse such a folder.
 
 `app/tests/connection.rs` runs the window's link against the real `my-drived`, started by
 activation on such a bus, stopped with `SIGTERM`, started again and started by hand, and against

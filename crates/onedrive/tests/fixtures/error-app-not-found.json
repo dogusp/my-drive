@@ -1,0 +1,9 @@
+{
+  "error": "unauthorized_client",
+  "error_description": "AADSTS700016: Application with identifier '1a2b3c4d-1a2b-1a2b-1a2b-1a2b3c4d5e6f' was not found in the directory 'Contoso Test'. This can happen if the application has not been installed by the administrator of the tenant or consented to by any user in the tenant.\r\nTrace ID: 00000000-0000-0000-0000-00000000aaaa\r\nCorrelation ID: 00000000-0000-0000-0000-00000000bbbb\r\nTimestamp: 2026-12-15 10:00:00Z",
+  "error_codes": [700016],
+  "timestamp": "2026-12-15 10:00:00Z",
+  "trace_id": "00000000-0000-0000-0000-00000000aaaa",
+  "correlation_id": "00000000-0000-0000-0000-00000000bbbb",
+  "error_uri": "https://login.microsoftonline.com/error?code=700016"
+}

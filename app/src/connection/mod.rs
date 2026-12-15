@@ -2,9 +2,16 @@
 //! [`Link`] that runs it on the Tokio runtime against the session bus.
 //!
 //! The link activates the daemon only when the machine says so (once when the window starts,
-//! then only on **Start again**); every other call is made with [`Activation::Never`], so a
-//! daemon the user quit stays quit (DESIGN §4.5, ARCHITECTURE §4). It watches the daemon's
-//! name, so the window notices a daemon that stops or comes back without asking.
+//! then only on **Start again**), by asking the bus (`StartServiceByName`); every other call is
+//! made without activation, so a daemon the user quit stays quit (DESIGN §4.5, ARCHITECTURE §4).
+//! It watches the daemon's name, so the window notices a daemon that stops or comes back without
+//! asking.
+//!
+//! Before it reads anything, it checks who owns the daemon's name with the window's
+//! [`OwnerCheck`] ([`owner_check`]) and then calls only that owner's unique name
+//! (ARCHITECTURE §4, "Trusting the name's owner"). An owner that passed is remembered for the
+//! connection it was checked on: unique names are never reused on a bus, so the check runs again
+//! only when the name changes owner, or after a failure.
 //!
 //! Work whose answer the machine no longer awaits (a read made before the daemon changed, a
 //! connection from before **Try again**) is aborted, so it neither keeps a call open on the bus
@@ -12,12 +19,21 @@
 
 mod machine;
 
-pub use machine::{Effect, Input, Machine, Outstanding, Phase, Problem, ReadFailure, Status};
+pub use machine::{
+    Distrust, Effect, Input, Machine, Outstanding, Phase, Problem, ReadFailure, Status,
+};
 
-use std::{future::Future, pin::Pin, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use futures_util::StreamExt as _;
-use my_drive_ipc::{Activation, DaemonClient, OwnerStream, watch_owner};
+use my_drive_ipc::{
+    CheckedOwner, DaemonClient, OwnerCheck, OwnerError, OwnerStream, start_daemon, watch_owner,
+};
 use tokio::{
     runtime::Handle,
     sync::mpsc,
@@ -40,7 +56,8 @@ pub struct Timeouts {
     /// without holding the user for two minutes. A daemon that comes up later still takes the
     /// window to "running" by itself, through the watch on its name.
     pub activation: Duration,
-    /// A running daemon answering a read.
+    /// Checking who owns the daemon's name and reading from it. The check bounds each of
+    /// systemd's answers itself (5 seconds), so a systemd that does not answer is told as such.
     pub read: Duration,
 }
 
@@ -78,22 +95,29 @@ pub struct Link {
 }
 
 impl Link {
-    /// Starts the link on `runtime`, talking to `bus`. `report` is called with every new
-    /// [`Status`], the first one ([`Phase::Connecting`]) included, on the runtime's thread.
-    pub fn spawn<F>(runtime: &Handle, bus: Bus, report: F) -> Self
+    /// Starts the link on `runtime`, talking to `bus` and checking the daemon's owner with
+    /// `check`. `report` is called with every new [`Status`], the first one
+    /// ([`Phase::Connecting`]) included, on the runtime's thread.
+    pub fn spawn<F>(runtime: &Handle, bus: Bus, check: OwnerCheck, report: F) -> Self
     where
         F: Fn(Status) + Send + 'static,
     {
-        Self::spawn_with(runtime, bus, Timeouts::default(), report)
+        Self::spawn_with(runtime, bus, check, Timeouts::default(), report)
     }
 
     /// [`Link::spawn`] with other [`Timeouts`] than the defaults.
-    pub fn spawn_with<F>(runtime: &Handle, bus: Bus, timeouts: Timeouts, report: F) -> Self
+    pub fn spawn_with<F>(
+        runtime: &Handle,
+        bus: Bus,
+        check: OwnerCheck,
+        timeouts: Timeouts,
+        report: F,
+    ) -> Self
     where
         F: Fn(Status) + Send + 'static,
     {
         let (commands, received) = mpsc::unbounded_channel();
-        let task = runtime.spawn(run(bus, timeouts, received, report));
+        let task = runtime.spawn(run(bus, Arc::new(check), timeouts, received, report));
         Self { commands, task }
     }
 
@@ -111,11 +135,25 @@ impl Drop for Link {
     }
 }
 
+/// The window's owner check, made once: [`OwnerCheck::for_this_program`], which reads the
+/// development variable ([`my_drive_ipc::DEVELOPMENT_VARIABLE`], debug builds only) and logs a
+/// warning when it is set. `main` calls it at start, so the environment is read then.
+pub fn owner_check() -> OwnerCheck {
+    static CHECK: OnceLock<OwnerCheck> = OnceLock::new();
+    CHECK.get_or_init(OwnerCheck::for_this_program).clone()
+}
+
 /// What a finished piece of work hands back to the loop.
 enum Done {
     Connected {
         request: u64,
         result: Result<Box<(Connection, OwnerStream)>, Problem>,
+    },
+    /// A read, with the owner it checked when the check passed.
+    Read {
+        request: u64,
+        checked: Option<CheckedOwner>,
+        result: Result<String, ReadFailure>,
     },
     Input(Input),
 }
@@ -161,6 +199,7 @@ type Work = Pin<Box<dyn Future<Output = Done> + Send>>;
 
 async fn run<F>(
     bus: Bus,
+    check: Arc<OwnerCheck>,
     timeouts: Timeouts,
     mut commands: mpsc::UnboundedReceiver<Command>,
     report: F,
@@ -174,13 +213,20 @@ async fn run<F>(
     let mut under_way = UnderWay::default();
     let mut connection: Option<Connection> = None;
     let mut owners: Option<OwnerStream> = None;
+    // The owner that last passed the check on `connection`.
+    let mut checked: Option<CheckedOwner> = None;
+    let context = Context {
+        bus: &bus,
+        check: &check,
+        timeouts,
+    };
     start(
         &mut work,
         &mut under_way,
         effects,
-        &bus,
-        timeouts,
+        &context,
         connection.as_ref(),
+        checked.as_ref(),
     );
 
     loop {
@@ -198,9 +244,17 @@ async fn run<F>(
                             let (new_connection, new_owners) = *connected;
                             connection = Some(new_connection);
                             owners = Some(new_owners);
+                            checked = None;
                         }
                     });
                     Input::Connected { request, result }
+                }
+                Ok(Done::Read { request, checked: owner, result }) => {
+                    // Only the awaited read is about the current connection and owner.
+                    if machine.outstanding().read == Some(request) {
+                        checked = owner;
+                    }
+                    Input::VersionRead { request, result }
                 }
                 Ok(Done::Input(input)) => input,
                 // Work this loop aborted because its answer no longer counts.
@@ -215,6 +269,7 @@ async fn run<F>(
         if matches!(input, Input::BusClosed | Input::BusFailed(_)) {
             connection = None;
             owners = None;
+            checked = None;
         }
 
         debug!(?input, "connection input");
@@ -229,11 +284,18 @@ async fn run<F>(
             &mut work,
             &mut under_way,
             effects,
-            &bus,
-            timeouts,
+            &context,
             connection.as_ref(),
+            checked.as_ref(),
         );
     }
+}
+
+/// What every piece of work needs from the link.
+struct Context<'a> {
+    bus: &'a Bus,
+    check: &'a Arc<OwnerCheck>,
+    timeouts: Timeouts,
 }
 
 /// The next change of the daemon's name's owner, or [`Input::BusClosed`] when the watch ends
@@ -257,21 +319,26 @@ fn start(
     work: &mut JoinSet<Done>,
     under_way: &mut UnderWay,
     effects: Vec<Effect>,
-    bus: &Bus,
-    timeouts: Timeouts,
+    context: &Context<'_>,
     connection: Option<&Connection>,
+    checked: Option<&CheckedOwner>,
 ) {
+    let timeouts = context.timeouts;
     for effect in effects {
         let job: Work = match (effect, connection) {
             (Effect::Connect { request }, _) => {
-                Box::pin(connect(bus.clone(), request, timeouts.connect))
+                Box::pin(connect(context.bus.clone(), request, timeouts.connect))
             }
             (Effect::Activate { request }, Some(connection)) => {
                 Box::pin(activate(connection.clone(), request, timeouts.activation))
             }
-            (Effect::ReadVersion { request }, Some(connection)) => {
-                Box::pin(read_version(connection.clone(), request, timeouts.read))
-            }
+            (Effect::ReadVersion { request }, Some(connection)) => Box::pin(read_version(
+                connection.clone(),
+                Arc::clone(context.check),
+                checked.cloned(),
+                request,
+                timeouts.read,
+            )),
             // The machine asks for bus work only while connected; should that ever not hold,
             // the window shows it rather than waiting forever.
             (Effect::Activate { .. } | Effect::ReadVersion { .. }, None) => {
@@ -324,47 +391,122 @@ async fn connection(
     }
 }
 
-/// Starts the daemon through D-Bus activation: a read made with [`Activation::Allow`], which
-/// the bus answers by starting the daemon when it is not running.
+/// Starts the daemon through D-Bus activation: `StartServiceByName`, answered by the bus, so
+/// nothing reaches the name's owner before it is checked.
 async fn activate(connection: Connection, request: u64, timeout: Duration) -> Done {
     info!("starting the daemon through D-Bus activation");
-    let call = async {
-        let client = DaemonClient::new(&connection, Activation::Allow).await?;
-        client.version().await
-    };
-    let result = match tokio::time::timeout(timeout, call).await {
-        Ok(Ok(_)) => Ok(()),
-        // With activation allowed, "nobody owns the name" means the bus had nothing to start.
-        Ok(Err(my_drive_ipc::Error::NotRunning)) => Err(Problem::NotInstalled),
-        Ok(Err(error @ my_drive_ipc::Error::ActivationFailed(_))) => {
-            warn!(error = %chain(&error), "starting the daemon failed");
-            Err(Problem::start_failed(&ipc_detail(&error)))
-        }
+    let result = match tokio::time::timeout(timeout, start_daemon(&connection)).await {
+        Ok(Ok(started)) => Ok(started),
         Ok(Err(error)) => {
-            warn!(error = %chain(&error), "starting the daemon failed");
-            Err(call_problem(&error))
+            if !matches!(error, my_drive_ipc::Error::NotRunning) {
+                warn!(error = %chain(&error), "starting the daemon failed");
+            }
+            Err(start_problem(&error))
         }
         Err(_) => Err(Problem::NoAnswer),
     };
     Done::Input(Input::Activated { request, result })
 }
 
-/// Reads the daemon's version without activating it.
-async fn read_version(connection: Connection, request: u64, timeout: Duration) -> Done {
-    let call = async {
-        let client = DaemonClient::new(&connection, Activation::Never).await?;
-        client.version().await
+/// What a failed start says. The bus alone answers `StartServiceByName`, so it is never the
+/// daemon's own answer ([`Problem::NoVersion`], [`Problem::InvalidVersion`]): nothing to start
+/// is [`Problem::NotInstalled`], a start that failed [`Problem::StartFailed`] with the bus's
+/// reason, a proxy the window could not make its own failure, anything else the bus's.
+fn start_problem(error: &my_drive_ipc::Error) -> Problem {
+    match error {
+        my_drive_ipc::Error::NotRunning => Problem::NotInstalled,
+        my_drive_ipc::Error::ActivationFailed(_) => Problem::start_failed(&ipc_detail(error)),
+        my_drive_ipc::Error::Proxy(_) => Problem::internal(&ipc_detail(error)),
+        my_drive_ipc::Error::Call(zbus::Error::InputOutput(io))
+            if io.kind() == std::io::ErrorKind::TimedOut =>
+        {
+            Problem::NoAnswer
+        }
+        _ => Problem::bus(&ipc_detail(error)),
+    }
+}
+
+/// Checks who owns the daemon's name (`known` is the owner that passed last on this
+/// connection), then reads the version from that owner, without activation. The check has its
+/// own bound (`OwnerCheck::check`, five seconds); `timeout` bounds the read that follows it.
+async fn read_version(
+    connection: Connection,
+    check: Arc<OwnerCheck>,
+    known: Option<CheckedOwner>,
+    request: u64,
+    timeout: Duration,
+) -> Done {
+    let (checked, result) = check_and_read(&connection, &check, known.as_ref(), timeout).await;
+    Done::Read {
+        request,
+        checked,
+        result,
+    }
+}
+
+async fn check_and_read(
+    connection: &Connection,
+    check: &OwnerCheck,
+    known: Option<&CheckedOwner>,
+    timeout: Duration,
+) -> (Option<CheckedOwner>, Result<String, ReadFailure>) {
+    let owner = match check.check(connection, known).await {
+        Ok(owner) => owner,
+        Err(OwnerError::NotRunning) => return (None, Err(ReadFailure::NotRunning)),
+        Err(error) => return (None, Err(owner_failure(&error))),
     };
-    let result = match tokio::time::timeout(timeout, call).await {
-        Ok(Ok(version)) => Ok(version),
-        Ok(Err(my_drive_ipc::Error::NotRunning)) => Err(ReadFailure::NotRunning),
+    if known != Some(&owner) {
+        info!(
+            verification = ?owner.verification(),
+            "the owner of the daemon's name passed the check"
+        );
+        debug!(owner = %owner.unique_name(), "checked owner");
+    }
+    let client = match DaemonClient::new(connection, owner.clone()).await {
+        Ok(client) => client,
+        Err(error) => return (None, Err(ReadFailure::Failed(call_problem(&error)))),
+    };
+    match tokio::time::timeout(timeout, client.version()).await {
+        Ok(Ok(version)) => (Some(owner), Ok(version)),
+        Ok(Err(my_drive_ipc::Error::NotRunning)) => (None, Err(ReadFailure::NotRunning)),
         Ok(Err(error)) => {
             warn!(error = %chain(&error), "reading the daemon's version failed");
-            Err(ReadFailure::Failed(call_problem(&error)))
+            (Some(owner), Err(ReadFailure::Failed(call_problem(&error))))
         }
-        Err(_) => Err(ReadFailure::Failed(Problem::NoAnswer)),
+        Err(_) => (Some(owner), Err(ReadFailure::Failed(Problem::NoAnswer))),
+    }
+}
+
+/// What a failed owner check means for the window: [`ReadFailure::NotOurs`] with the detail line
+/// of DESIGN §4.5. Every failure of the check is "not ours", the bus's own and the check's
+/// included: nothing is sent to an owner that was not checked, and "isn't answering" would
+/// say the daemon was asked. Logged without paths at `warn` (the unit files' paths at `debug`,
+/// ARCHITECTURE §12).
+fn owner_failure(error: &OwnerError) -> ReadFailure {
+    warn!(reason = %error, "the owner of the daemon's name failed the check; nothing is sent to it");
+    debug!(error = %chain(error), "the owner check");
+    let distrust = match error {
+        OwnerError::OtherUser { .. }
+        | OwnerError::NoUnit
+        | OwnerError::WrongUnit { .. }
+        | OwnerError::Transient
+        | OwnerError::NotActive { .. }
+        | OwnerError::NotMainProcess
+        | OwnerError::NoUnitFile
+        | OwnerError::UnitGone => Distrust::NotOurUnit,
+        OwnerError::UntrustedFile { path, .. } => Distrust::untrusted_file(&path.to_string_lossy()),
+        OwnerError::NoSystemd => Distrust::NoSystemd,
+        OwnerError::SystemdTooOld => Distrust::OldSystemd,
+        OwnerError::Bus(source) | OwnerError::SystemBus(source) | OwnerError::Systemd(source) => {
+            Distrust::could_not_check(&detail(source))
+        }
+        OwnerError::Internal(text) => Distrust::could_not_check(text),
+        // `NoProcessFd`, `ManagerNotVouched`, `TimedOut`, `OtherBus`, `NotRunning` (handled
+        // before) and any reason added later: the check could not be made, said in its own
+        // words.
+        other => Distrust::could_not_check(&other.to_string()),
     };
-    Done::Input(Input::VersionRead { request, result })
+    ReadFailure::NotOurs(distrust)
 }
 
 /// What a failed call to the daemon says, for errors other than "not running" and "could not
@@ -480,6 +622,97 @@ mod tests {
             assert_eq!(made, problem, "{error:?}");
             if !made.is_from_daemon() {
                 assert!(!made.to_string().starts_with("It's running"), "{made}");
+            }
+        }
+    }
+
+    /// The bus alone answers a start: whatever it says, the window never reads it as the
+    /// daemon's own answer.
+    #[test]
+    fn start_failures_never_say_the_daemon_answered() {
+        use my_drive_ipc::Error;
+        let cases = [
+            (Error::NotRunning, Problem::NotInstalled),
+            (
+                Error::ActivationFailed(fdo(zbus::fdo::Error::ServiceUnknown(
+                    "startup job failed".to_owned(),
+                ))),
+                Problem::start_failed("startup job failed"),
+            ),
+            (
+                Error::Call(fdo(zbus::fdo::Error::UnknownProperty("x".to_owned()))),
+                Problem::bus("x"),
+            ),
+            (
+                Error::Call(zbus::Error::IncorrectType),
+                Problem::bus("incorrect type"),
+            ),
+            (
+                Error::Refused(fdo(zbus::fdo::Error::AccessDenied("Rejected".to_owned()))),
+                Problem::bus("Rejected"),
+            ),
+            (
+                Error::Call(zbus::Error::InputOutput(std::sync::Arc::new(
+                    std::io::ErrorKind::TimedOut.into(),
+                ))),
+                Problem::NoAnswer,
+            ),
+            (
+                Error::Proxy(zbus::Error::InvalidField),
+                Problem::internal("invalid message field"),
+            ),
+        ];
+        for (error, problem) in cases {
+            let made = start_problem(&error);
+            assert!(!made.is_from_daemon(), "{error:?}: {made:?}");
+            assert_eq!(made.to_string(), problem.to_string(), "{error:?}");
+        }
+    }
+
+    /// Every failure of the owner check is "Not our service": the check's own, the bus's and
+    /// the system bus's are said as "my-drive couldn't check it", never as "isn't answering".
+    #[test]
+    fn every_failed_check_is_not_our_service() {
+        let not_ours = |error: OwnerError| match owner_failure(&error) {
+            ReadFailure::NotOurs(distrust) => distrust,
+            other => panic!("{error:?}: {other:?}"),
+        };
+        for error in [
+            OwnerError::NotActive {
+                state: "failed".to_owned(),
+            },
+            OwnerError::NotMainProcess,
+            OwnerError::Transient,
+            OwnerError::NoUnit,
+        ] {
+            assert_eq!(not_ours(error), Distrust::NotOurUnit);
+        }
+        for (error, said) in [
+            (
+                OwnerError::Bus(fdo(zbus::fdo::Error::LimitsExceeded("Too many".to_owned()))),
+                "Too many",
+            ),
+            (
+                OwnerError::SystemBus(fdo(zbus::fdo::Error::AccessDenied("no".to_owned()))),
+                "no",
+            ),
+            (
+                OwnerError::Internal("task panicked".to_owned()),
+                "task panicked",
+            ),
+            (
+                OwnerError::ManagerNotVouched,
+                "the systemd user manager on the session bus is not the one the system started",
+            ),
+            (
+                OwnerError::TimedOut,
+                "the check of the daemon's owner did not finish in time",
+            ),
+            (OwnerError::NoProcessFd, "the session bus gives no pidfd"),
+        ] {
+            match not_ours(error) {
+                Distrust::CouldNotCheck(text) => assert!(text.starts_with(said), "{text}"),
+                other => panic!("{said}: {other:?}"),
             }
         }
     }

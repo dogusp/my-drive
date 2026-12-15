@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use my_drive_ipc::{Activation, BUS_NAME, DaemonClient, DaemonProxy};
+use my_drive_ipc::{BUS_NAME, DaemonProxy};
 use my_drive_test_bus::{SilentListener, TestBus, wait_for_owner, wait_until_unowned};
 use my_drived::exit::Status;
 use rustix::process::{Pid, Signal, kill_process};
@@ -119,7 +119,11 @@ async fn run_by_hand_it_owns_the_name_reports_its_version_and_stops_on_sigterm()
     let client = bus.connect().await.unwrap();
     assert_eq!(owner_pid(&client).await, daemon.pid());
 
-    let proxy = DaemonProxy::new(&client).await.unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tests the daemon's own interface, on a private bus"
+    )]
+    let proxy = DaemonProxy::new(&client, BUS_NAME).await.unwrap();
     assert_eq!(proxy.version().await.unwrap(), env!("CARGO_PKG_VERSION"));
     assert_eq!(proxy.version().await.unwrap(), my_drived::VERSION);
 
@@ -178,7 +182,11 @@ async fn a_second_daemon_exits_with_already_running_and_the_first_keeps_the_name
     assert!(cgroup.contains(":/"), "cgroup {cgroup:?} in {log}");
 
     assert_eq!(owner_pid(&client).await, first.pid());
-    let proxy = DaemonProxy::new(&client).await.unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tests the daemon's own interface, on a private bus"
+    )]
+    let proxy = DaemonProxy::new(&client, BUS_NAME).await.unwrap();
     assert_eq!(proxy.version().await.unwrap(), my_drived::VERSION);
 }
 
@@ -201,7 +209,11 @@ async fn d_bus_activation_starts_it_on_the_first_call() {
     );
 
     // Nobody owns the name: this call makes the bus start the daemon, and is answered by it.
-    let proxy = DaemonProxy::new(&client).await.unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tests the daemon's own interface, on a private bus"
+    )]
+    let proxy = DaemonProxy::new(&client, BUS_NAME).await.unwrap();
     let version = tokio::time::timeout(TIMEOUT, proxy.version())
         .await
         .expect("activation timed out")
@@ -391,7 +403,11 @@ async fn at_trace_level_no_third_party_crate_logs_below_info() {
     });
     let client = bus.connect().await.unwrap();
     assert_eq!(owner_pid(&client).await, daemon.pid());
-    let reader = DaemonClient::new(&client, Activation::Never).await.unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tests the daemon's own interface, on a private bus"
+    )]
+    let reader = DaemonProxy::new(&client, BUS_NAME).await.unwrap();
     assert_eq!(reader.version().await.unwrap(), my_drived::VERSION);
 
     daemon.signal(Signal::TERM);

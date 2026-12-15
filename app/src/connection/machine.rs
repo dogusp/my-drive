@@ -13,6 +13,10 @@
 //!   by itself when the name has an owner again;
 //! - a daemon that owns its name but does not answer is [`Phase::NotAnswering`], left by itself
 //!   on the next good answer or when the name changes owner;
+//! - every read first checks who owns the daemon's name (ARCHITECTURE §4, "Trusting the name's
+//!   owner"); until the check passes the window shows [`Phase::Connecting`], and an owner that
+//!   fails it is [`Phase::NotOurService`] and is sent nothing; that page is left by itself when
+//!   the name changes owner, or on **Try again** once the check passes;
 //! - every answer carries the id of the request it answers, and only the newest request's answer
 //!   counts, so a late answer from before a restart or a reconnection changes nothing;
 //!   [`Machine::outstanding`] names the requests still awaited, and the link aborts any other
@@ -21,6 +25,8 @@
 //! Every text from outside that a [`Status`] carries (the version, the bus's messages) is cut
 //! to [`crate::text::OUTSIDE_TEXT_LIMIT`] characters and escaped for display (DESIGN §14)
 //! before it is stored, by [`Problem`]'s constructors and here.
+
+pub(crate) use my_drive_ipc::Started;
 
 use crate::text::{escape_for_display, from_outside, is_valid_version};
 
@@ -40,6 +46,10 @@ pub enum Phase {
     /// The daemon owns its name but does not answer: "my-drive isn't answering", with **Try
     /// again**, which asks again without starting anything.
     NotAnswering,
+    /// "Not our service" (DESIGN §4.5): a program owns the daemon's name but failed the owner
+    /// check; the window sends it nothing and says why. **Try again** checks again, without
+    /// starting anything.
+    NotOurService,
 }
 
 /// Everything the window shows about the daemon.
@@ -51,10 +61,11 @@ pub struct Status {
     /// [`is_valid_version`].
     pub daemon_version: Option<String>,
     /// Why the daemon is not running or not answering, when the window knows more than "it
-    /// stopped". Set whenever [`Phase::NotAnswering`].
+    /// stopped". Set whenever [`Phase::NotAnswering`], and to a [`Problem::NotOurs`] exactly
+    /// when [`Phase::NotOurService`].
     pub problem: Option<Problem>,
-    /// The user pressed **Try again** on [`Phase::NotAnswering`] and the answer has not come
-    /// yet.
+    /// The user pressed **Try again** on [`Phase::NotAnswering`] or [`Phase::NotOurService`] and
+    /// the answer has not come yet.
     pub retrying: bool,
 }
 
@@ -104,6 +115,9 @@ pub enum Problem {
     /// alone, so it is escaped but not isolated.
     #[error("{}", escape_for_display(.0))]
     Internal(String),
+    /// The owner of the daemon's name failed the owner check.
+    #[error("{0}")]
+    NotOurs(Distrust),
 }
 
 /// `detail` escaped and wrapped in a first-strong isolate, for use inside a sentence.
@@ -149,11 +163,55 @@ impl Problem {
     }
 }
 
+/// Why the owner of the daemon's name is not taken for our daemon: the detail line of the "Not
+/// our service" page (DESIGN §4.5, "The owner check"). Variants with text from outside are made
+/// with the constructors, which cut and escape it; the sentence isolates it, as for [`Problem`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Distrust {
+    /// It runs in another unit than `my-drived.service` (a terminal's scope, a transient unit),
+    /// in none, or as another user.
+    #[error("It wasn't started by your session's systemd as my-drived.service.")]
+    NotOurUnit,
+    /// The first unit file or drop-in that failed, as systemd named it.
+    #[error(
+        "Its service file isn't one your system installed, or someone other than root can \
+         change it: {}.",
+        isolate(.0)
+    )]
+    UntrustedFile(String),
+    /// No systemd user manager answers on the session bus.
+    #[error("This session has no systemd user manager, so my-drive can't check it.")]
+    NoSystemd,
+    /// The user manager is older than systemd 253 (no `GetUnitByPIDFD`).
+    #[error("Your systemd is older than version 253, so my-drive can't check it.")]
+    OldSystemd,
+    /// The check itself failed: systemd's error or silence, no pidfd from the bus.
+    #[error("my-drive couldn't check it: {}", isolate(.0))]
+    CouldNotCheck(String),
+}
+
+impl Distrust {
+    /// A [`Distrust::UntrustedFile`] with the file's path from systemd, cut and escaped.
+    #[must_use]
+    pub fn untrusted_file(path: &str) -> Self {
+        Self::UntrustedFile(from_outside(path))
+    }
+
+    /// A [`Distrust::CouldNotCheck`] with what went wrong, cut and escaped.
+    #[must_use]
+    pub fn could_not_check(detail: &str) -> Self {
+        Self::CouldNotCheck(from_outside(detail))
+    }
+}
+
 /// Why reading the daemon's version failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadFailure {
     /// Nobody owns the daemon's name: it is not running.
     NotRunning,
+    /// The owner of the daemon's name failed the owner check; nothing was sent to it.
+    NotOurs(Distrust),
     /// Any other failure.
     Failed(Problem),
 }
@@ -181,8 +239,9 @@ pub enum Input {
     Activated {
         /// The request this answers.
         request: u64,
-        /// The daemon runs now (it was started or already running), or why not.
-        result: Result<(), Problem>,
+        /// The name has an owner now: the bus started the daemon, or someone already owned the
+        /// name (to be checked like any owner); or why not.
+        result: Result<Started, Problem>,
     },
     /// The answer to the [`Effect::ReadVersion`] with the same `request`.
     VersionRead {
@@ -208,15 +267,15 @@ pub enum Effect {
         /// Identifies the answer; only the newest request's answer counts.
         request: u64,
     },
-    /// Start the daemon through D-Bus activation: read its version **with** auto-start allowed,
-    /// so the bus starts the daemon when nobody owns its name (an ordinary call, not
-    /// `StartServiceByName`); answer with [`Input::Activated`] carrying `request`.
+    /// Start the daemon through D-Bus activation: `StartServiceByName`, which goes to the bus
+    /// alone, so nothing reaches a name's owner before it is checked; answer with
+    /// [`Input::Activated`] carrying `request`.
     Activate {
         /// Identifies the answer; only the newest request's answer counts.
         request: u64,
     },
-    /// Read the daemon's version **without** activation; answer with [`Input::VersionRead`]
-    /// carrying `request`.
+    /// Check who owns the daemon's name, then read the version from that owner **without**
+    /// activation; answer with [`Input::VersionRead`] carrying `request`.
     ReadVersion {
         /// Identifies the answer; only the newest request's answer counts.
         request: u64,
@@ -248,6 +307,9 @@ pub struct Machine {
     read: Option<u64>,
     /// Whether the daemon's name has an owner, as the watch last said; `None` before it says.
     owned: Option<bool>,
+    /// An activation of ours succeeded and no page has been shown since: a daemon gone now
+    /// "started but stopped again right away".
+    just_started: bool,
     /// The `request` of the next effect that takes one.
     next_request: u64,
 }
@@ -267,6 +329,7 @@ impl Machine {
             activation: None,
             read: None,
             owned: None,
+            just_started: false,
             next_request: 0,
         };
         let connect = machine.connect();
@@ -306,11 +369,29 @@ impl Machine {
             Input::VersionRead { request, result } => self.version_read(request, result),
             Input::OwnerAppeared => {
                 self.owned = Some(true);
-                if self.status.phase == Phase::NoBus {
-                    Vec::new()
-                } else {
-                    // Also when running: a new daemon may be another version.
-                    vec![self.read_version()]
+                match self.status.phase {
+                    Phase::NoBus => Vec::new(),
+                    // A new owner is checked before anything else, and until the check passes the
+                    // window shows Connecting (DESIGN §4.5). Also when running: a new daemon may
+                    // be another program, or another version.
+                    Phase::Running
+                    | Phase::Stopped
+                    | Phase::NotAnswering
+                    | Phase::NotOurService => {
+                        self.show(Phase::Connecting, None, None);
+                        vec![self.read_version()]
+                    }
+                    // While an activation is out its answer is awaited: it reads (and so checks)
+                    // whoever owns the name then. Reading now as well would race that read, and
+                    // the newer request would make the activation's answer be ignored. While the
+                    // connection is being made there is nothing to read through, and the start's
+                    // activation follows it.
+                    Phase::Connecting | Phase::Starting
+                        if self.activation.is_some() || self.connect.is_some() =>
+                    {
+                        Vec::new()
+                    }
+                    Phase::Connecting | Phase::Starting => vec![self.read_version()],
                 }
             }
             Input::OwnerVanished => {
@@ -331,14 +412,17 @@ impl Machine {
                 self.show(Phase::Connecting, None, None);
                 vec![self.connect()]
             }
-            // Asks again, without starting anything: the daemon is there.
-            Phase::NotAnswering if !self.status.retrying => {
+            // Asks again, without starting anything: the daemon (or another owner) is there. The
+            // read checks the owner again first.
+            Phase::NotAnswering | Phase::NotOurService if !self.status.retrying => {
                 self.status.retrying = true;
                 vec![self.read_version()]
             }
-            Phase::NotAnswering | Phase::Connecting | Phase::Running | Phase::Starting => {
-                Vec::new()
-            }
+            Phase::NotAnswering
+            | Phase::NotOurService
+            | Phase::Connecting
+            | Phase::Running
+            | Phase::Starting => Vec::new(),
         }
     }
 
@@ -358,26 +442,24 @@ impl Machine {
         }
     }
 
-    fn activated(&mut self, request: u64, result: Result<(), Problem>) -> Vec<Effect> {
+    fn activated(&mut self, request: u64, result: Result<Started, Problem>) -> Vec<Effect> {
         if self.activation != Some(request) {
             return Vec::new();
         }
         self.activation = None;
         match result {
-            Ok(()) => vec![self.read_version()],
+            Ok(started) => {
+                // Only a daemon the bus started for us "stopped again right away" if it is gone;
+                // one that was already running just stopped.
+                self.just_started = started == Started::Started;
+                vec![self.read_version()]
+            }
+            // The start failed, but the name has an owner: the bus answered for the start alone
+            // (`StartServiceByName`), which says nothing of that owner. It is checked and read
+            // like any other.
+            Err(_) if self.owned == Some(true) => vec![self.read_version()],
             Err(problem) => {
-                // The daemon answered (wrongly), or the name has an owner that did not answer in
-                // time or that the bus would not let the call reach: it is there, so it is not
-                // "stopped". Without an owner, a refusal says nothing of a running daemon.
-                let there = problem.is_from_daemon()
-                    || (matches!(problem, Problem::NoAnswer | Problem::Bus(_))
-                        && self.owned == Some(true));
-                let phase = if there {
-                    Phase::NotAnswering
-                } else {
-                    Phase::Stopped
-                };
-                self.show(phase, None, Some(problem));
+                self.show(Phase::Stopped, None, Some(problem));
                 Vec::new()
             }
         }
@@ -400,12 +482,12 @@ impl Machine {
             // While an activation is out, a failure waits for its answer, which decides.
             Err(_) if self.activation.is_some() => {}
             Err(ReadFailure::NotRunning) => {
-                let problem = match self.status.phase {
-                    // Activation said it runs, and now nobody owns the name.
-                    Phase::Connecting | Phase::Starting => Some(Problem::ExitedAfterStart),
-                    _ => None,
-                };
+                // Activation said it runs, and now nobody owns the name.
+                let problem = self.just_started.then_some(Problem::ExitedAfterStart);
                 self.show(Phase::Stopped, None, problem);
+            }
+            Err(ReadFailure::NotOurs(distrust)) => {
+                self.show(Phase::NotOurService, None, Some(Problem::NotOurs(distrust)));
             }
             Err(ReadFailure::Failed(problem)) => {
                 self.show(Phase::NotAnswering, None, Some(problem));
@@ -419,11 +501,14 @@ impl Machine {
         // Whatever an earlier read says now, it is about a daemon that is gone.
         self.read = None;
         match self.status.phase {
-            Phase::Running | Phase::NotAnswering => self.show(Phase::Stopped, None, None),
+            Phase::Running | Phase::NotAnswering | Phase::NotOurService => {
+                self.show(Phase::Stopped, None, None);
+            }
             Phase::Connecting | Phase::Starting
                 if self.activation.is_none() && self.connect.is_none() =>
             {
-                self.show(Phase::Stopped, None, Some(Problem::ExitedAfterStart));
+                let problem = self.just_started.then_some(Problem::ExitedAfterStart);
+                self.show(Phase::Stopped, None, problem);
             }
             _ => {}
         }
@@ -466,6 +551,9 @@ impl Machine {
         if phase == Phase::NoBus {
             self.read = None;
             self.owned = None;
+        }
+        if !matches!(phase, Phase::Connecting | Phase::Starting) {
+            self.just_started = false;
         }
         self.status = Status {
             phase,
@@ -520,7 +608,7 @@ mod tests {
     fn activated(machine: &mut Machine, request: u64) -> u64 {
         read_request(&machine.handle(Input::Activated {
             request,
-            result: Ok(()),
+            result: Ok(Started::Started),
         }))
     }
 
@@ -690,9 +778,173 @@ mod tests {
         let new = read_request(&machine.handle(Input::OwnerAppeared));
         assert_ne!(old, new);
         answer(&mut machine, old, "0.9");
-        assert_eq!(machine.status().daemon_version.as_deref(), Some("1.0"));
+        assert_eq!(machine.status().phase, Phase::Connecting);
+        assert_eq!(machine.status().daemon_version, None);
         answer(&mut machine, new, "1.1");
         assert_eq!(machine.status().daemon_version.as_deref(), Some("1.1"));
+    }
+
+    /// DESIGN §4.5: a new owner is checked before anything else, and the Connecting page shows
+    /// until the check passes; nothing of the old owner is shown meanwhile.
+    #[test]
+    fn a_new_owner_shows_connecting_until_its_check_passes() {
+        for before in [
+            Phase::Running,
+            Phase::Stopped,
+            Phase::NotAnswering,
+            Phase::NotOurService,
+        ] {
+            let mut machine = running("1.0");
+            match before {
+                Phase::Stopped => {
+                    machine.handle(Input::OwnerVanished);
+                }
+                Phase::NotAnswering | Phase::NotOurService => {
+                    let read = read_request(&machine.handle(Input::OwnerAppeared));
+                    let failure = if before == Phase::NotAnswering {
+                        ReadFailure::Failed(Problem::NoAnswer)
+                    } else {
+                        ReadFailure::NotOurs(Distrust::NoSystemd)
+                    };
+                    machine.handle(Input::VersionRead {
+                        request: read,
+                        result: Err(failure),
+                    });
+                }
+                _ => {}
+            }
+            assert_eq!(machine.status().phase, before);
+            let read = read_request(&machine.handle(Input::OwnerAppeared));
+            assert_eq!(
+                machine.status(),
+                &Status {
+                    phase: Phase::Connecting,
+                    daemon_version: None,
+                    problem: None,
+                    retrying: false,
+                },
+                "{before:?}"
+            );
+            answer(&mut machine, read, "2.0");
+            assert_eq!(machine.status().phase, Phase::Running);
+        }
+    }
+
+    /// The owner of the name fails the check: the window says why, sends it nothing more, and
+    /// **Try again** checks again without starting anything.
+    #[test]
+    fn an_owner_that_fails_the_check_is_not_our_service() {
+        let (mut machine, request) = started();
+        let read = activated(&mut machine, request);
+        machine.handle(Input::VersionRead {
+            request: read,
+            result: Err(ReadFailure::NotOurs(Distrust::NotOurUnit)),
+        });
+        assert_eq!(
+            machine.status(),
+            &Status {
+                phase: Phase::NotOurService,
+                daemon_version: None,
+                problem: Some(Problem::NotOurs(Distrust::NotOurUnit)),
+                retrying: false,
+            }
+        );
+        assert_eq!(machine.outstanding(), Outstanding::default());
+
+        // Try again: a read (which checks first), never an activation; pressed twice, once.
+        let read = read_request(&machine.handle(Input::StartRequested));
+        assert!(machine.status().retrying);
+        assert_eq!(machine.handle(Input::StartRequested), []);
+        machine.handle(Input::VersionRead {
+            request: read,
+            result: Err(ReadFailure::NotOurs(Distrust::untrusted_file("/x"))),
+        });
+        assert_eq!(machine.status().phase, Phase::NotOurService);
+        assert!(!machine.status().retrying);
+        assert_eq!(
+            machine.status().problem,
+            Some(Problem::NotOurs(Distrust::UntrustedFile("/x".to_owned())))
+        );
+        // The check passes this time.
+        let read = read_request(&machine.handle(Input::StartRequested));
+        answer(&mut machine, read, "1.0");
+        assert_eq!(machine.status().phase, Phase::Running);
+    }
+
+    #[test]
+    fn not_our_service_is_left_when_the_owner_goes() {
+        let mut machine = running("1.0");
+        let read = read_request(&machine.handle(Input::OwnerAppeared));
+        machine.handle(Input::VersionRead {
+            request: read,
+            result: Err(ReadFailure::NotOurs(Distrust::OldSystemd)),
+        });
+        assert_eq!(machine.status().phase, Phase::NotOurService);
+        assert_eq!(machine.handle(Input::OwnerVanished), []);
+        assert_eq!(machine.status().phase, Phase::Stopped);
+        assert_eq!(machine.status().problem, None);
+    }
+
+    /// Review finding: the name gets its owner while the start's activation is out. No read is
+    /// started then (it would race the one the activation's answer starts, and the newer request
+    /// would make the activation's answer be ignored); the activation's answer reads.
+    #[test]
+    fn an_owner_that_appears_during_the_activation_is_read_after_it() {
+        for during in [Phase::Connecting, Phase::Starting] {
+            let (mut machine, mut request) = started();
+            if during == Phase::Starting {
+                machine.handle(Input::Activated {
+                    request,
+                    result: Err(Problem::NotInstalled),
+                });
+                request = activation(&machine.handle(Input::StartRequested));
+            }
+            assert_eq!(machine.status().phase, during);
+            assert_eq!(machine.handle(Input::OwnerAppeared), []);
+            assert_eq!(machine.outstanding().read, None);
+            let read = activated(&mut machine, request);
+            answer(&mut machine, read, "1.0");
+            assert_eq!(machine.status().phase, Phase::Running, "{during:?}");
+        }
+    }
+
+    /// The activation found the name already owned: if that owner is gone when it is read, it
+    /// stopped; it did not "stop again right away" after a start of ours.
+    #[test]
+    fn an_owner_that_was_already_running_did_not_stop_right_after_a_start() {
+        let (mut machine, request) = started();
+        let read = read_request(&machine.handle(Input::Activated {
+            request,
+            result: Ok(Started::AlreadyRunning),
+        }));
+        machine.handle(Input::VersionRead {
+            request: read,
+            result: Err(ReadFailure::NotRunning),
+        });
+        assert_eq!(machine.status().phase, Phase::Stopped);
+        assert_eq!(machine.status().problem, None);
+        // Started by the bus for us, it did.
+        let (mut machine, request) = started();
+        let read = activated(&mut machine, request);
+        machine.handle(Input::VersionRead {
+            request: read,
+            result: Err(ReadFailure::NotRunning),
+        });
+        assert_eq!(machine.status().problem, Some(Problem::ExitedAfterStart));
+    }
+
+    /// A read that finds nobody says "started but stopped again" only after our own activation.
+    #[test]
+    fn stopped_again_right_away_is_said_only_after_our_activation() {
+        let mut machine = running("1.0");
+        machine.handle(Input::OwnerVanished);
+        let read = read_request(&machine.handle(Input::OwnerAppeared));
+        machine.handle(Input::VersionRead {
+            request: read,
+            result: Err(ReadFailure::NotRunning),
+        });
+        assert_eq!(machine.status().phase, Phase::Stopped);
+        assert_eq!(machine.status().problem, None);
     }
 
     /// Scenario A of the review: a late failure of the previous activation arrives while the
@@ -726,7 +978,7 @@ mod tests {
         machine.handle(Input::BusClosed);
         let connect = connect_request(&machine.handle(Input::StartRequested));
         let second = activation(&connected(&mut machine, connect));
-        for result in [Err(Problem::NotInstalled), Ok(())] {
+        for result in [Err(Problem::NotInstalled), Ok(Started::Started)] {
             assert_eq!(
                 machine.handle(Input::Activated {
                     request: first,
@@ -787,21 +1039,6 @@ mod tests {
         assert_eq!(machine.status().problem, None);
     }
 
-    /// The daemon answered the activation's read with an error of its own, or with something
-    /// that is not a version: it runs, whatever the name watch has said so far.
-    #[test]
-    fn an_activation_the_daemon_answered_wrongly_is_not_answering() {
-        for problem in [Problem::no_version("busy"), Problem::InvalidVersion] {
-            let (mut machine, request) = started();
-            machine.handle(Input::Activated {
-                request,
-                result: Err(problem.clone()),
-            });
-            assert_eq!(machine.status().phase, Phase::NotAnswering);
-            assert_eq!(machine.status().problem, Some(problem));
-        }
-    }
-
     /// The bus refused the activation, or could not start the daemon: with nobody owning the
     /// name nothing says a daemon runs, so the page is "my-drive stopped", with the bus's
     /// reason.
@@ -825,27 +1062,33 @@ mod tests {
                 assert_eq!(machine.status().problem, Some(problem.clone()));
             }
         }
-        // A refusal while the name has an owner: the daemon is there, and the bus kept the call
-        // from it.
-        let (mut machine, request) = started();
-        machine.handle(Input::OwnerAppeared);
-        machine.handle(Input::Activated {
-            request,
-            result: Err(Problem::bus("Rejected send message")),
-        });
-        assert_eq!(machine.status().phase, Phase::NotAnswering);
+    }
+
+    /// The start failed (refused by the bus, timed out, could not start), but the name has an
+    /// owner by then: `StartServiceByName` is answered by the bus alone and says nothing of that
+    /// owner, so it is checked and read like any other, and the page waits for that.
+    #[test]
+    fn a_failed_start_with_an_owner_checks_and_reads_the_owner() {
+        for problem in [
+            Problem::bus("Rejected send message"),
+            Problem::NoAnswer,
+            Problem::start_failed("startup job failed"),
+        ] {
+            let (mut machine, request) = started();
+            assert_eq!(machine.handle(Input::OwnerAppeared), []);
+            let read = read_request(&machine.handle(Input::Activated {
+                request,
+                result: Err(problem.clone()),
+            }));
+            assert_eq!(machine.status().phase, Phase::Connecting, "{problem:?}");
+            assert_eq!(machine.status().problem, None);
+            answer(&mut machine, read, "1.0");
+            assert_eq!(machine.status().phase, Phase::Running);
+        }
     }
 
     #[test]
-    fn an_activation_that_times_out_with_an_owner_is_not_answering() {
-        let (mut machine, request) = started();
-        machine.handle(Input::OwnerAppeared);
-        machine.handle(Input::Activated {
-            request,
-            result: Err(Problem::NoAnswer),
-        });
-        assert_eq!(machine.status().phase, Phase::NotAnswering);
-
+    fn an_activation_that_times_out_without_an_owner_is_stopped() {
         // Without an owner it is a daemon that is not there.
         let (mut machine, request) = started();
         machine.handle(Input::OwnerVanished);
@@ -914,6 +1157,31 @@ mod tests {
         let huge = Problem::no_version(&"x\u{2028}".repeat(1 << 19)).to_string();
         assert!(huge.chars().count() < 4_200, "{}", huge.len());
         assert!(huge.ends_with("…\u{2069}"));
+        // DESIGN §4.5's detail lines of the Not our service page.
+        assert_eq!(
+            Problem::NotOurs(Distrust::NotOurUnit).to_string(),
+            "It wasn't started by your session's systemd as my-drived.service."
+        );
+        assert_eq!(
+            Problem::NotOurs(Distrust::untrusted_file(
+                "/home/user/.config/systemd/user/my-drived.service"
+            ))
+            .to_string(),
+            "Its service file isn't one your system installed, or someone other than root can \
+             change it: \u{2068}/home/user/.config/systemd/user/my-drived.service\u{2069}."
+        );
+        assert_eq!(
+            Problem::NotOurs(Distrust::NoSystemd).to_string(),
+            "This session has no systemd user manager, so my-drive can't check it."
+        );
+        assert_eq!(
+            Problem::NotOurs(Distrust::OldSystemd).to_string(),
+            "Your systemd is older than version 253, so my-drive can't check it."
+        );
+        assert_eq!(
+            Problem::NotOurs(Distrust::could_not_check("timed out\n")).to_string(),
+            "my-drive couldn't check it: \u{2068}timed out\\u{000A}\u{2069}"
+        );
         // A detail standing alone is escaped, not isolated.
         assert_eq!(
             Problem::internal("task\u{202E}panicked").to_string(),
@@ -957,6 +1225,28 @@ mod tests {
         ]
     }
 
+    /// What a failed start can say: never the daemon's own answer (`NoVersion`,
+    /// `InvalidVersion`), since the bus alone answers `StartServiceByName`.
+    fn any_start_problem() -> impl Strategy<Value = Problem> {
+        prop_oneof![
+            Just(Problem::NotInstalled),
+            Just(Problem::NoAnswer),
+            ".*".prop_map(|detail| Problem::start_failed(&detail)),
+            ".*".prop_map(|detail| Problem::bus(&detail)),
+            ".*".prop_map(|detail| Problem::internal(&detail)),
+        ]
+    }
+
+    fn any_distrust() -> impl Strategy<Value = Distrust> {
+        prop_oneof![
+            Just(Distrust::NotOurUnit),
+            Just(Distrust::NoSystemd),
+            Just(Distrust::OldSystemd),
+            ".*".prop_map(|path| Distrust::untrusted_file(&path)),
+            ".*".prop_map(|detail| Distrust::could_not_check(&detail)),
+        ]
+    }
+
     fn any_input() -> impl Strategy<Value = Input> {
         prop_oneof![
             // Ids from a small range, so answers to the awaited request, to earlier requests
@@ -972,11 +1262,15 @@ mod tests {
             any_problem().prop_map(Input::BusFailed),
             Just(Input::BusClosed),
             Just(Input::StartRequested),
-            (0..12_u64).prop_map(|request| Input::Activated {
-                request,
-                result: Ok(()),
-            }),
-            (0..12_u64, any_problem()).prop_map(|(request, problem)| Input::Activated {
+            (
+                0..12_u64,
+                prop_oneof![Just(Started::Started), Just(Started::AlreadyRunning)]
+            )
+                .prop_map(|(request, started)| Input::Activated {
+                    request,
+                    result: Ok(started),
+                }),
+            (0..12_u64, any_start_problem()).prop_map(|(request, problem)| Input::Activated {
                 request,
                 result: Err(problem),
             }),
@@ -993,6 +1287,10 @@ mod tests {
             (0..12_u64, any_problem()).prop_map(|(request, problem)| Input::VersionRead {
                 request,
                 result: Err(ReadFailure::Failed(problem)),
+            }),
+            (0..12_u64, any_distrust()).prop_map(|(request, distrust)| Input::VersionRead {
+                request,
+                result: Err(ReadFailure::NotOurs(distrust)),
             }),
             Just(Input::OwnerAppeared),
             Just(Input::OwnerVanished),
@@ -1022,6 +1320,8 @@ mod tests {
                 if input == Input::StartRequested && machine.status().phase == Phase::Stopped {
                     user_starts += 1;
                 }
+                let new_owner = input == Input::OwnerAppeared
+                    && machine.status().phase != Phase::NoBus;
                 let awaited = machine.outstanding();
                 let stale = match &input {
                     Input::Connected { request, .. } => awaited.connect != Some(*request),
@@ -1071,8 +1371,27 @@ mod tests {
                     prop_assert!(!status.problem.as_ref().is_some_and(Problem::is_from_daemon));
                 }
                 if status.retrying {
-                    prop_assert_eq!(status.phase, Phase::NotAnswering);
+                    prop_assert!(matches!(status.phase, Phase::NotAnswering | Phase::NotOurService));
                 }
+                // "Not our service" exactly when the owner check failed, and its reason shown.
+                prop_assert_eq!(
+                    status.phase == Phase::NotOurService,
+                    matches!(status.problem, Some(Problem::NotOurs(_)))
+                );
+                // A new owner is never shown as running (or as anything but connecting) before
+                // its check and read answer; the read is out, or the activation whose answer
+                // starts it, or the connection whose answer starts that activation.
+                if new_owner {
+                    prop_assert!(matches!(status.phase, Phase::Connecting | Phase::Starting));
+                    prop_assert!(
+                        outstanding.read.is_some()
+                            || outstanding.activation.is_some()
+                            || outstanding.connect.is_some()
+                    );
+                }
+                // Never a read and an activation out at once: the activation's answer starts the
+                // read, and a second one would make that answer be ignored.
+                prop_assert!(outstanding.read.is_none() || outstanding.activation.is_none());
                 if outstanding.connect.is_some() {
                     prop_assert_eq!(status.phase, Phase::Connecting);
                 }

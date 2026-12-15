@@ -1,0 +1,10 @@
+{
+  "error": "invalid_grant",
+  "error_description": "AADSTS65001: The user or administrator has not consented to use the application with ID 'ad35f57e-d23f-4a68-a1fb-42d6b1c559c8' named 'my-drive'. Send an interactive authorization request for this user and resource.\r\nTrace ID: 00000000-0000-0000-0000-00000000aaaa\r\nCorrelation ID: 00000000-0000-0000-0000-00000000bbbb\r\nTimestamp: 2026-12-15 10:00:00Z",
+  "error_codes": [65001],
+  "timestamp": "2026-12-15 10:00:00Z",
+  "trace_id": "00000000-0000-0000-0000-00000000aaaa",
+  "correlation_id": "00000000-0000-0000-0000-00000000bbbb",
+  "error_uri": "https://login.microsoftonline.com/error?code=65001",
+  "suberror": "consent_required"
+}

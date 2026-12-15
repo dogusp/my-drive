@@ -3,3 +3,15 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-print-in-tests = true
+# Product names written as they are spelt, not as code (`..` keeps clippy's own list).
+doc-valid-idents = ["OneDrive", "SharePoint", "OpenID", "OpenURI", "KWallet", "KWalletManager", "KeePassXC", "RustCrypto", ".."]
+# Calls to the daemon go through `DaemonClient`, which addresses the owner the owner check passed
+# (ARCHITECTURE §4); a `DaemonProxy` made by hand would call whoever owns the name. Only
+# `DaemonClient::proxy` and the tests of the interface itself make one, each with an
+# `#[expect(clippy::disallowed_methods)]`. The path cannot resolve inside `my-drive-ipc` itself
+# (hence `allow-invalid`); should it stop resolving elsewhere, those `expect`s go unfulfilled and
+# clippy fails.
+disallowed-methods = [
+    { path = "my_drive_ipc::DaemonProxy::new", allow-invalid = true, reason = "call the daemon through `DaemonClient`: it addresses the checked owner (ARCHITECTURE §4)" },
+    { path = "my_drive_ipc::DaemonProxy::builder", allow-invalid = true, reason = "call the daemon through `DaemonClient`: it addresses the checked owner (ARCHITECTURE §4)" },
+]

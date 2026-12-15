@@ -25,6 +25,38 @@ the open window followed a live light/dark switch and a change of the general fo
 container's portal cannot show either). Still to check by hand, none of which holds M0: a screen
 reader (Orca) on the connection pages, and X11 on GNOME.
 
+**M1, in progress; waiting for live tests.** The provider half is built (2026-12-15):
+`crates/onedrive` signs in with PKCE through the browser and a loopback listener and with a device
+code, refreshes and rotates tokens, and reads the account's canonical identity and quota
+(ARCHITECTURE §5, "The sign-in code"); its unit, property and fake-server tests pass and its two
+fuzz targets ran. The code review's and the security review's findings are fixed, each with a
+regression test (2026-12-15; ARCHITECTURE §5 notes each correction). Its live tests
+(`crates/onedrive/tests/live.rs`) are written and wait for the test accounts; they also have to
+confirm what `/me/drive` answers for a work user without a OneDrive. M1 is not done before they
+pass, the daemon, the window and the Secret Service store are wired, and the app ran on GNOME and
+KDE Plasma.
+
+The owner check is built (2026-12-15): the window checks with systemd that the owner of the
+daemon's name is the installed `my-drived.service` before it sends anything, sends every call to
+that checked owner only, checks again when the owner changes, and shows DESIGN §4.5's "Not our
+service" page with the reason when the check fails (ARCHITECTURE §4, "Trusting the name's
+owner"). Tested with unit, property and private-bus tests against a fake systemd, and in the
+systemd container against the real one (35 checks: the packaged unit passes; a daemon started by
+hand, a transient unit, a user's drop-in, a user's copy of the unit, a process moved into the
+unit's cgroup and a user manager the system's systemd does not vouch for are refused). Both
+reviews' findings are fixed, each with a regression test. Still to come
+in M1: the CLI's use of it, the dialog for calls the daemon refuses with `NotAllowed` (with the
+first own-only method), and the daemon's own checks of its callers; the Flatpak handshake comes
+with the Flatpak.
+
+The platform half is built (2026-12-15): `crates/secrets` keeps refresh tokens in the Secret
+Service only, over an encrypted session, and tells the daemon apart every state DESIGN shows (no
+store, no keyring, locked, unlock dismissed, timed out); `crates/desktop` opens the sign-in address
+through the OpenURI portal, or `xdg-open` when no portal answers (ARCHITECTURE §4, §8). Tested
+against real GNOME Keyring (48.0 on Debian 13, 51.1 on Fedora 45), a fake Secret Service for what
+GNOME Keyring cannot show, and the real portal under GNOME Shell and KWin; both reviews' findings
+are fixed. KWallet and KeePassXC are still to be tried by hand.
+
 ## Phase 2: Google Drive
 
 Drive API v3 as a second `Remote`; Google Docs, Sheets and Slides as link files; several accounts
@@ -58,6 +90,12 @@ involved.
 - **Servers with nobody logged in**: syncing there needs a second token store besides the Secret
   Service (for example `systemd-creds`, sealed with TPM2 or the host key), which the "Secret Service
   only" rule forbids today (ARCHITECTURE §8).
+- **The owner check without a systemd user manager** (before M6/R1, with the Flatpak): a
+  distribution without systemd, or a session without its user manager, is refused today (the check
+  fails closed). The security review proposed a weaker check there (same uid, a `ProcessFD`, a
+  single `NSpid` entry, no confining snap or AppArmor label, and the window saying a weaker check
+  was used); it is adopted only once it has been proven against a real Flatpak squatter started
+  with `--own-name` (ARCHITECTURE §4, "Without a systemd user manager").
 - **File manager integration** (phase 4 or later): sync status emblems and "Share link" in
   Nautilus, Dolphin and others need one plug-in per file manager, which the "no desktop
   dependencies" rule forbids today. A decision for the owner if users ask for it.
@@ -66,7 +104,7 @@ involved.
 
 - ~~Register this app's own Entra app registration~~: done 2026-12-15, client id
   `ad35f57e-d23f-4a68-a1fb-42d6b1c559c8`, redirect `http://localhost`, public client flows allowed
-  (ARCHITECTURE §5). It goes into the source with the OneDrive crate in M1.
+  (ARCHITECTURE §5). It is in the source as `BUILTIN_CLIENT_ID` (`crates/onedrive`).
 - Work and school sign-in: by Microsoft's default, users may not consent to an unverified
   multi-tenant app, and `Files.ReadWrite.All` often needs an administrator's consent even for a
   verified one. Publisher verification needs a Microsoft AI Cloud Partner Program account, which as

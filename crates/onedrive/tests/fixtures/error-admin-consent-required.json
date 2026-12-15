@@ -1,0 +1,9 @@
+{
+  "error": "invalid_grant",
+  "error_description": "AADSTS90094: The grant requires admin permission.\r\nTrace ID: 00000000-0000-0000-0000-00000000aaaa\r\nCorrelation ID: 00000000-0000-0000-0000-00000000bbbb\r\nTimestamp: 2026-12-15 10:00:00Z",
+  "error_codes": [90094],
+  "timestamp": "2026-12-15 10:00:00Z",
+  "trace_id": "00000000-0000-0000-0000-00000000aaaa",
+  "correlation_id": "00000000-0000-0000-0000-00000000bbbb",
+  "error_uri": "https://login.microsoftonline.com/error?code=90094"
+}

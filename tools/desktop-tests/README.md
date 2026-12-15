@@ -20,7 +20,7 @@ change your appearance settings, stop your own daemon and, as root, rewrite `/ru
 ## Running it
 
 ```bash
-cargo build -p my-drive -p my-drived --locked
+cargo build -p my-drive -p my-drived --features my-drive/dev-unchecked-daemon --locked
 tools/desktop-tests/run.sh                        # all three; prints where the output went
 tools/desktop-tests/run.sh --desktop gnome        # one of gnome, kde, systemd
 tools/desktop-tests/run.sh --out /some/folder     # a chosen output folder
@@ -135,6 +135,18 @@ change signal. The window reads both through the Settings portal, as on a real d
    pixels).
 6. **Space** presses it: a new daemon starts and the running page returns. **Enter** does too.
 7. With the stopped page showing, `my-drived` started by hand: the page leaves by itself.
+8. **Not our service** (DESIGN §4.5): a window started without the development variable (below)
+   refuses a daemon started by hand, because this session has no systemd user manager to ask;
+   the page is drawn in the scheme asked for; **Try again** (Tab, Space) checks again and starts
+   nothing.
+
+These containers have no systemd: their session bus is the reference `dbus-daemon`, which starts
+`Exec=` itself. So the window's owner check (ARCHITECTURE §4) refuses every owner here (a
+session without a systemd user manager fails closed), and every window except the one of step 8
+runs with `MY_DRIVE_DEV_UNCHECKED_DAEMON=1`, which only a debug build made with the
+`dev-unchecked-daemon` feature honours: run these targets with the binaries of the `cargo build`
+above (the default `--bin`), not a release build. The check itself is tested against a real
+systemd in the third container.
 
 At the end, over every window of the run: each window's connection registered the app id and the
 portal took it (a second `Register` refused only with "Connection already associated with an
@@ -151,18 +163,37 @@ followed while the window is open. On GNOME, the frame Qt draws with its `adwait
 The window runs offscreen; what it shows is read from its log (`MY_DRIVE_LOG=debug`), where every
 input of its connection state machine is written.
 
-1. `my-drived.service` loads on this systemd; every sandbox option is in effect
+The unit is installed as a package installs it: root-owned, in `/usr/local/lib/systemd/user`;
+the failure scenarios change it with drop-ins in `/etc/systemd/user/my-drived.service.d/`, as an
+administrator would. Both are folders the owner check trusts.
+
+1. `my-drived.service` loads on this systemd from that file; every sandbox option is in effect
    (`systemctl --user show`); `systemd-analyze --user verify` is clean; the journal has no
    complaint about the unit.
 2. `busctl --user get-property … Version` activates the daemon **through the unit** (the unit is
    active and its main process owns the name, with `no_new_privs` and a seccomp filter); the
-   window does the same and shows the running page; closing the window leaves the unit running.
+   window does the same, its owner check passes (`verification="SystemdUnit"` in its log), and
+   it shows the running page; closing the window leaves the unit running.
 3. A daemon that exits 1 at start (a drop-in with a wrapper): the window shows "my-drive stopped"
    with "It couldn't be started: …", not "isn't installed".
 4. No activation file: "It isn't installed for this session, so it can't be started from here."
 5. docs/DEVELOPMENT.md's activation file for a build tree (`Name=` and `Exec=` only, no unit):
-   dbus-broker runs it in a transient unit of its own and the window reaches it.
-6. `SIGKILL` is restarted (`Restart=on-failure`); exit 3 (another daemon owns the name) and exit
+   dbus-broker runs it in a transient unit of its own (`dbus-:1.2-…@0.service`), which the
+   window refuses ("Not our service"); a window with `MY_DRIVE_DEV_UNCHECKED_DAEMON=1` reaches it
+   (recorded as *not verified* when the window under test was built without the
+   `dev-unchecked-daemon` feature or debug assertions, and so ignores it).
+6. **The owner check** against this systemd and dbus-broker, the user manager on the session bus
+   vouched for by the system manager on the system bus: a `my-drived` started by hand that
+   owns the name first is refused and nothing is started in its place; when it goes and the unit
+   takes the name, the window checks the new owner and shows the running page; a transient
+   `my-drived.service` (`systemd-run --user --unit=my-drived.service`) is refused; a
+   `my-drived` the user started in a transient unit and moved into the running unit's cgroup
+   (`cgroup.procs`) is refused, as it is not the unit's main process; a drop-in in
+   `~/.config/systemd/user/my-drived.service.d/` and a copy of the unit in
+   `~/.config/systemd/user/` (which systemd then loads instead of the packaged one) are refused
+   with their paths; a debug window with `MY_DRIVE_DEV_UNCHECKED_DAEMON=1` uses the daemon
+   started by hand and logs that it did not check it.
+7. `SIGKILL` is restarted (`Restart=on-failure`); exit 3 (another daemon owns the name) and exit
    2 (a wrong command line) are not (`RestartPreventExitStatus=2 3`).
 
 Every check is observed from outside the window: its process, its log, the daemon's name on the

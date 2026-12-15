@@ -1,0 +1,5 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#drives(id,driveType)/$entity",
+  "id": "A1B2C3D4E5F6A7B",
+  "driveType": "personal"
+}

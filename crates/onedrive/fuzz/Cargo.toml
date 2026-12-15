@@ -1,0 +1,33 @@
+# The fuzz targets of my-drive-onedrive (`cargo fuzz`, nightly). Its own workspace, outside the
+# project's: `cargo test --workspace` never builds it, and libfuzzer-sys never enters the
+# dependency graph that cargo-deny and THIRD-PARTY-LICENSES cover. How to run it: README.md.
+[package]
+name = "my-drive-onedrive-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+my-drive-onedrive = { path = "..", features = ["fuzzing"] }
+
+[[bin]]
+name = "redirect_request"
+path = "fuzz_targets/redirect_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "microsoft_json"
+path = "fuzz_targets/microsoft_json.rs"
+test = false
+doc = false
+bench = false

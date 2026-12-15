@@ -1,0 +1,9 @@
+{
+  "token_type": "Bearer",
+  "scope": "https://graph.microsoft.com/User.Read openid",
+  "expires_in": 3599,
+  "ext_expires_in": 3599,
+  "access_token": "fake-access-token-1",
+  "refresh_token": "fake-refresh-token-1",
+  "id_token": "__ID_TOKEN__"
+}

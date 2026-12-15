@@ -133,3 +133,9 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   storage in OneDrive's 1024-based units, used and free rounded down; single instance through
   `org.freedesktop.Application` with the activation token passed on; size, maximised state and
   last account in `$XDG_STATE_HOME/my-drive/window.toml`.
+- **Sign-in, password store and owner-check states** (2026-12-15, `docs/DESIGN.md` §2): local
+  faults never blame Microsoft; every error has a code and details; a replaced OneDrive stops an
+  account with a folder and asks, one without a folder takes it silently; my-drive asks the store
+  to create a missing keyring but never picks a default keyring for the user; a store that only
+  takes unencrypted messages is refused; my-drive never closes the desktop's unlock window; "Not
+  our service" says "isn't" only when the check proved it.

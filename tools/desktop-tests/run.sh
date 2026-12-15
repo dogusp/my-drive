@@ -101,7 +101,8 @@ done
 
 for binary in my-drive my-drived; do
     if [ ! -x "$bin/$binary" ]; then
-        die "$bin/$binary is missing; build it first: cargo build -p my-drive -p my-drived --locked"
+        die "$bin/$binary is missing; build it first:" \
+            "cargo build -p my-drive -p my-drived --features my-drive/dev-unchecked-daemon --locked"
     fi
 done
 no_colon --bin "$bin"

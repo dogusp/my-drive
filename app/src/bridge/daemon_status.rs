@@ -39,6 +39,9 @@ pub(crate) mod qobject {
         NoBus,
         /// The daemon owns its name but does not answer: **Try again** asks again.
         NotAnswering,
+        /// The owner of the daemon's name failed the owner check: "Not our service", **Try
+        /// again** checks again.
+        NotOurService,
     }
 
     extern "RustQt" {
@@ -53,7 +56,8 @@ pub(crate) mod qobject {
         type DaemonStatus = super::DaemonStatusRust;
 
         /// **Start again** (or **Try again**): asks the link to start the daemon, to connect
-        /// again when the bus was unreachable, or to ask a daemon that did not answer again;
+        /// again when the bus was unreachable, to ask a daemon that did not answer again, or to
+        /// check the owner of the daemon's name again;
         /// when the window's background thread could not start, tries to start it again.
         /// Returns at once; `busy` is true until the answer.
         #[qinvokable]
@@ -106,7 +110,8 @@ impl qobject::DaemonStatus {
         let thread = self.qt_thread();
         match runtime {
             Ok(runtime) => {
-                let link = Link::spawn(&runtime, Bus::Session, move |status| {
+                let check = crate::connection::owner_check();
+                let link = Link::spawn(&runtime, Bus::Session, check, move |status| {
                     // Fails only when the QObject is gone, as the window closes: nothing is
                     // left to show the status then.
                     let _ = thread.queue(move |object| object.apply(&status));
@@ -182,6 +187,7 @@ fn qt_phase(phase: Phase) -> qobject::Phase {
         Phase::Starting => qobject::Phase::Starting,
         Phase::NoBus => qobject::Phase::NoBus,
         Phase::NotAnswering => qobject::Phase::NotAnswering,
+        Phase::NotOurService => qobject::Phase::NotOurService,
     }
 }
 

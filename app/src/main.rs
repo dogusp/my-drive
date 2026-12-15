@@ -9,7 +9,9 @@ use std::{
 
 use cxx_qt::casting::Upcast as _;
 use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine, QQmlEngine, QString, QUrl};
-use my_drive::{APP_ID, APP_QML, VERSION, cache, disk_caches, network_guard, qt_messages};
+use my_drive::{
+    APP_ID, APP_QML, VERSION, cache, connection, disk_caches, network_guard, qt_messages,
+};
 use tracing::{error, info, warn};
 
 /// The exit status when the window could not be shown.
@@ -25,6 +27,9 @@ fn main() -> ExitCode {
     }
     // Qt's own messages go to the same log, escaped and capped like every other line.
     qt_messages::install();
+    // How the daemon's owner is checked is read from the environment now, at start, and a
+    // development build that skips the check says so in the log (ARCHITECTURE §4).
+    let _ = connection::owner_check();
     // Before Qt writes there: the cache folder is the user's alone.
     if let Err(problem) = cache::prepare() {
         warn!(error = %my_drive_log::chain(&problem), "the cache folder is not private");

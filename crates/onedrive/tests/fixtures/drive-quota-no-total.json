@@ -1,0 +1,7 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#drives(quota)/$entity",
+  "quota": {
+    "deleted": 0,
+    "used": 2048
+  }
+}

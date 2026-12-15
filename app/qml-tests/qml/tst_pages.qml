@@ -48,6 +48,14 @@ TestCase {
     }
 
     Component {
+        id: notOurServiceComponent
+
+        NotOurServicePage {
+            anchors.fill: parent
+        }
+    }
+
+    Component {
         id: connectingComponent
 
         ConnectingPage {
@@ -141,7 +149,9 @@ TestCase {
             { tag: "running", component: runningComponent, text: "my-drive is running" },
             { tag: "no bus", component: noBusComponent, text: "my-drive can't be reached" },
             { tag: "not answering", component: notAnsweringComponent,
-              text: "my-drive isn't answering" }
+              text: "my-drive isn't answering" },
+            { tag: "not our service", component: notOurServiceComponent,
+              text: "my-drive can't trust its background service" }
         ]
     }
 
@@ -191,6 +201,39 @@ TestCase {
         requests.signalName = "retryRequested"
         keyClick(Qt.Key_Return)
         compare(requests.count, 1)
+        page.retrying = true
+        compare(button.text, "Trying again…")
+        verify(button.busy)
+    }
+
+    // DESIGN §4.5: the owner of the daemon's name failed the owner check. The page says so,
+    // shows the reason, and Try again asks the link again (which checks, never starts).
+    function test_an_owner_that_fails_the_check_is_told_and_try_again_checks_again() {
+        const page = createTemporaryObject(notOurServiceComponent, testCase, {
+            detail: "Its service file isn't one your system installed, or someone other than "
+                    + "root can change it: "
+                    + "\u2068/home/user/.config/systemd/user/my-drived.service\u2069."
+        })
+        const shown = texts(page)
+        verify(shown.indexOf("my-drive can't trust its background service") >= 0, shown)
+        verify(shown.indexOf("The program answering in its place isn't the my-drive service "
+                             + "installed on this system, so this window sends it nothing: no "
+                             + "sign-in, no settings.") >= 0, shown)
+        verify(shown.indexOf(page.detail) >= 0, shown)
+        compare(page.Accessible.name, "my-drive can't trust its background service")
+        compare(page.announcement, "my-drive can't trust its background service. " + page.detail)
+        compare(page.iconName, "shield-exclamation-point")
+        verify(IconSet.path(page.iconName).length > 0)
+        page.forceActiveFocus()
+        const button = findChild(page, "tryAgain")
+        compare(button.text, "Try again")
+        verify(button.activeFocus)
+        requests.target = page
+        requests.signalName = "retryRequested"
+        keyClick(Qt.Key_Return)
+        compare(requests.count, 1)
+        mouseClick(button)
+        compare(requests.count, 2)
         page.retrying = true
         compare(button.text, "Trying again…")
         verify(button.busy)
@@ -317,6 +360,8 @@ TestCase {
             { tag: "no bus", component: noBusComponent, button: "tryAgain",
               signal: "retryRequested" },
             { tag: "not answering", component: notAnsweringComponent, button: "tryAgain",
+              signal: "retryRequested" },
+            { tag: "not our service", component: notOurServiceComponent, button: "tryAgain",
               signal: "retryRequested" }
         ]
     }

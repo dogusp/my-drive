@@ -13,17 +13,23 @@
 mod support;
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::OnceLock,
     time::Duration,
 };
 
-use my_drive::connection::{Bus, Link, Phase, Problem, Status, Timeouts};
-use my_drive_ipc::BUS_NAME;
-use my_drive_test_bus::{SilentListener, TestBus, wait_for_owner, wait_until_unowned};
+use my_drive::connection::{Bus, Distrust, Link, Phase, Problem, Status, Timeouts};
+use my_drive_ipc::{BUS_NAME, OwnerCheck};
+use my_drive_test_bus::{
+    Answer as SystemdAnswer, FakeSystemd, FakeUnit, SilentListener, TestBus, UnitFolder,
+    wait_for_owner, wait_until_unowned,
+};
 use rustix::process::{Pid, Signal, kill_process};
-use support::fake_daemon::{Answer, FakeDaemon};
+use support::{
+    fake_daemon::{Answer, FakeDaemon},
+    systemd::{SystemManager, Systemd, check_trusting},
+};
 use tokio::sync::mpsc;
 use zbus::{Connection, fdo::DBusProxy, names::BusName};
 
@@ -75,15 +81,16 @@ struct Statuses {
 }
 
 impl Statuses {
-    fn link(bus: Bus) -> (Link, Self) {
-        Self::link_with(bus, Timeouts::default())
+    fn link(bus: Bus, check: OwnerCheck) -> (Link, Self) {
+        Self::link_with(bus, check, Timeouts::default())
     }
 
-    fn link_with(bus: Bus, timeouts: Timeouts) -> (Link, Self) {
+    fn link_with(bus: Bus, check: OwnerCheck, timeouts: Timeouts) -> (Link, Self) {
         let (sender, received) = mpsc::unbounded_channel();
         let link = Link::spawn_with(
             &tokio::runtime::Handle::current(),
             bus,
+            check,
             timeouts,
             move |status| {
                 let _ = sender.send(status);
@@ -134,6 +141,11 @@ impl Statuses {
 
 fn address(bus: &TestBus) -> Bus {
     Bus::Address(bus.address().to_owned())
+}
+
+/// A fake systemd user manager on `bus` that places every process in `my-drived.service`.
+async fn systemd(bus: &TestBus) -> Systemd {
+    Systemd::serve(bus, Path::new(env!("CARGO_TARGET_TMPDIR"))).await
 }
 
 async fn owner_pid(connection: &Connection) -> u32 {
@@ -187,10 +199,11 @@ impl Drop for ByHand {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_window_starts_the_daemon_once_and_shows_its_version() {
     let bus = bus_with_daemon();
+    let systemd = systemd(&bus).await;
     let client = bus.connect().await.unwrap();
     assert!(!has_owner(&client).await);
 
-    let (_link, mut statuses) = Statuses::link(address(&bus));
+    let (_link, mut statuses) = Statuses::link(address(&bus), systemd.check());
     let first = statuses.until(Phase::Connecting).await;
     assert_eq!(first.daemon_version, None);
     let running = statuses.until(Phase::Running).await;
@@ -204,8 +217,9 @@ async fn the_window_starts_the_daemon_once_and_shows_its_version() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_daemon_that_stops_shows_stopped_and_is_not_started_again() {
     let bus = bus_with_daemon();
+    let systemd = systemd(&bus).await;
     let client = bus.connect().await.unwrap();
-    let (_link, mut statuses) = Statuses::link(address(&bus));
+    let (_link, mut statuses) = Statuses::link(address(&bus), systemd.check());
     statuses.until(Phase::Running).await;
 
     terminate(owner_pid(&client).await);
@@ -224,8 +238,9 @@ async fn a_daemon_that_stops_shows_stopped_and_is_not_started_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn start_again_starts_the_daemon_again() {
     let bus = bus_with_daemon();
+    let systemd = systemd(&bus).await;
     let client = bus.connect().await.unwrap();
-    let (link, mut statuses) = Statuses::link(address(&bus));
+    let (link, mut statuses) = Statuses::link(address(&bus), systemd.check());
     statuses.until(Phase::Running).await;
     let first = owner_pid(&client).await;
     terminate(first);
@@ -241,8 +256,9 @@ async fn start_again_starts_the_daemon_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_stopped_page_leaves_by_itself_when_the_daemon_comes_back() {
     let bus = bus_with_daemon();
+    let systemd = systemd(&bus).await;
     let client = bus.connect().await.unwrap();
-    let (_link, mut statuses) = Statuses::link(address(&bus));
+    let (_link, mut statuses) = Statuses::link(address(&bus), systemd.check());
     statuses.until(Phase::Running).await;
     terminate(owner_pid(&client).await);
     statuses.until(Phase::Stopped).await;
@@ -260,11 +276,12 @@ async fn the_stopped_page_leaves_by_itself_when_the_daemon_comes_back() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_running_daemon_is_used_as_it_is() {
     let bus = TestBus::builder().start_or_fail();
+    let systemd = systemd(&bus).await;
     let client = bus.connect().await.unwrap();
     let by_hand = ByHand::start(&bus);
     assert_eq!(owner_pid(&client).await, by_hand.0.id());
 
-    let (_link, mut statuses) = Statuses::link(address(&bus));
+    let (_link, mut statuses) = Statuses::link(address(&bus), systemd.check());
     let running = statuses.until(Phase::Running).await;
     assert_eq!(running.daemon_version.as_deref(), Some(my_drived::VERSION));
     assert_eq!(owner_pid(&client).await, by_hand.0.id());
@@ -273,8 +290,9 @@ async fn a_running_daemon_is_used_as_it_is() {
 #[tokio::test(flavor = "multi_thread")]
 async fn closing_the_window_leaves_the_daemon_running() {
     let bus = bus_with_daemon();
+    let systemd = systemd(&bus).await;
     let client = bus.connect().await.unwrap();
-    let (link, mut statuses) = Statuses::link(address(&bus));
+    let (link, mut statuses) = Statuses::link(address(&bus), systemd.check());
     statuses.until(Phase::Running).await;
     let pid = owner_pid(&client).await;
 
@@ -286,7 +304,8 @@ async fn closing_the_window_leaves_the_daemon_running() {
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_to_start_says_it_is_not_installed() {
     let bus = TestBus::builder().start_or_fail();
-    let (link, mut statuses) = Statuses::link(address(&bus));
+    let systemd = systemd(&bus).await;
+    let (link, mut statuses) = Statuses::link(address(&bus), systemd.check());
     let stopped = statuses.until(Phase::Stopped).await;
     assert_eq!(stopped.problem, Some(Problem::NotInstalled));
 
@@ -301,7 +320,8 @@ async fn a_daemon_that_fails_to_start_says_why() {
     let bus = TestBus::builder()
         .activatable(BUS_NAME, "/usr/bin/false")
         .start_or_fail();
-    let (_link, mut statuses) = Statuses::link(address(&bus));
+    let systemd = systemd(&bus).await;
+    let (_link, mut statuses) = Statuses::link(address(&bus), systemd.check());
     let stopped = statuses.until(Phase::Stopped).await;
     match stopped.problem {
         Some(Problem::StartFailed(detail)) => assert_ne!(detail, ""),
@@ -314,8 +334,10 @@ async fn without_a_bus_try_again_connects_again() {
     let missing = std::env::temp_dir()
         .join("my-drive-no-such-bus")
         .join("bus");
-    let (link, mut statuses) =
-        Statuses::link(Bus::Address(format!("unix:path={}", missing.display())));
+    let (link, mut statuses) = Statuses::link(
+        Bus::Address(format!("unix:path={}", missing.display())),
+        OwnerCheck::systemd(),
+    );
     let no_bus = statuses.until(Phase::NoBus).await;
     assert!(
         matches!(no_bus.problem, Some(Problem::NoSessionBus(_))),
@@ -334,8 +356,11 @@ async fn a_bus_that_never_answers_is_reported_in_time() {
         connect: Duration::from_millis(500),
         ..Timeouts::default()
     };
-    let (_link, mut statuses) =
-        Statuses::link_with(Bus::Address(silent.address().to_owned()), timeouts);
+    let (_link, mut statuses) = Statuses::link_with(
+        Bus::Address(silent.address().to_owned()),
+        OwnerCheck::systemd(),
+        timeouts,
+    );
     let no_bus = statuses.until(Phase::NoBus).await;
     assert_eq!(no_bus.problem, Some(Problem::NoAnswer));
     assert!(silent.accepted() >= 1);
@@ -344,7 +369,8 @@ async fn a_bus_that_never_answers_is_reported_in_time() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bus_that_goes_away_is_reported() {
     let bus = bus_with_daemon();
-    let (_link, mut statuses) = Statuses::link(address(&bus));
+    let systemd = systemd(&bus).await;
+    let (_link, mut statuses) = Statuses::link(address(&bus), systemd.check());
     statuses.until(Phase::Running).await;
     drop(bus);
     let no_bus = statuses.until(Phase::NoBus).await;
@@ -363,13 +389,15 @@ fn short_timeouts() -> Timeouts {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_daemon_that_never_answers_is_not_answering_until_a_real_one_runs() {
     let bus = TestBus::builder().start_or_fail();
+    let systemd = systemd(&bus).await;
     let client = bus.connect().await.unwrap();
     let hung = FakeDaemon::start(bus.address(), Answer::Never)
         .await
         .unwrap();
 
     // The start's activation reaches the hung owner and times out.
-    let (link, mut statuses) = Statuses::link_with(address(&bus), short_timeouts());
+    let (link, mut statuses) =
+        Statuses::link_with(address(&bus), systemd.check(), short_timeouts());
     let not_answering = statuses.until(Phase::NotAnswering).await;
     assert_eq!(not_answering.problem, Some(Problem::NoAnswer));
     assert!(!not_answering.retrying);
@@ -403,7 +431,9 @@ async fn a_daemon_that_never_answers_is_not_answering_until_a_real_one_runs() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hung_daemon_appearing_while_stopped_times_out_its_read() {
     let bus = TestBus::builder().start_or_fail();
-    let (link, mut statuses) = Statuses::link_with(address(&bus), short_timeouts());
+    let systemd = systemd(&bus).await;
+    let (link, mut statuses) =
+        Statuses::link_with(address(&bus), systemd.check(), short_timeouts());
     assert_eq!(
         statuses.until(Phase::Stopped).await.problem,
         Some(Problem::NotInstalled)
@@ -427,10 +457,11 @@ async fn a_hung_daemon_appearing_while_stopped_times_out_its_read() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_the_bus_refused_says_so() {
     let bus = TestBus::builder().start_or_fail();
+    let systemd = systemd(&bus).await;
     let fake = FakeDaemon::start(bus.address(), Answer::Refused("Rejected".to_owned()))
         .await
         .unwrap();
-    let (link, mut statuses) = Statuses::link(address(&bus));
+    let (link, mut statuses) = Statuses::link(address(&bus), systemd.check());
     let refused = statuses.until(Phase::NotAnswering).await;
     assert_eq!(refused.problem, Some(Problem::bus("Rejected")));
     assert_eq!(
@@ -466,10 +497,11 @@ fn hostile(length: usize) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn hostile_answers_are_refused_or_cut_and_escaped() {
     let bus = TestBus::builder().start_or_fail();
+    let systemd = systemd(&bus).await;
     let fake = FakeDaemon::start(bus.address(), Answer::Text(hostile(1 << 20)))
         .await
         .unwrap();
-    let (link, mut statuses) = Statuses::link(address(&bus));
+    let (link, mut statuses) = Statuses::link(address(&bus), systemd.check());
 
     // A megabyte "version": not a version.
     let refused = statuses.until(Phase::NotAnswering).await;
@@ -509,12 +541,24 @@ async fn try_again_reaches_a_bus_that_came_up_meanwhile() {
         .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
         .unwrap();
     let path = folder.path().join("bus");
-    let (link, mut statuses) =
-        Statuses::link(Bus::Address(format!("unix:path={}", path.display())));
+    // The unit folder the systemd on that bus will name, known to the window from the start.
+    let units = UnitFolder::new_in(Path::new(env!("CARGO_TARGET_TMPDIR"))).unwrap();
+    let fragment = units.write("my-drived.service", "[Service]\n").unwrap();
+    let system = SystemManager::start().await;
+    let (link, mut statuses) = Statuses::link(
+        Bus::Address(format!("unix:path={}", path.display())),
+        check_trusting(units.path(), units.owners(), system.system_bus()),
+    );
     statuses.until(Phase::NoBus).await;
 
     // The bus comes up at that address.
     let bus = bus_with_daemon();
+    let _systemd = FakeSystemd::serve(
+        &bus,
+        SystemdAnswer::Unit(FakeUnit::daemon(fragment.to_string_lossy())),
+    )
+    .await
+    .unwrap();
     std::os::unix::fs::symlink(bus.runtime_dir().join("bus"), &path).unwrap();
     link.start_again();
     statuses.until(Phase::Connecting).await;
@@ -525,6 +569,12 @@ async fn try_again_reaches_a_bus_that_came_up_meanwhile() {
 /// Set in the child process of [`a_hostile_error_is_logged_as_one_bounded_line`] to the bus
 /// address it runs the link on.
 const LOG_CHILD: &str = "MY_DRIVE_TEST_LOG_CHILD";
+
+/// The unit folder the child's owner check trusts, and its owners (comma-separated).
+const LOG_CHILD_UNITS: &str = "MY_DRIVE_TEST_LOG_CHILD_UNITS";
+const LOG_CHILD_OWNERS: &str = "MY_DRIVE_TEST_LOG_CHILD_OWNERS";
+/// The address of the bus standing in for the system bus, for the child's owner check.
+const LOG_CHILD_SYSTEM: &str = "MY_DRIVE_TEST_LOG_CHILD_SYSTEM_BUS";
 
 /// The window logs through `my_drive_log`: an error from the bus carrying a megabyte of line
 /// breaks and escapes is exactly one line, within the log's line cap, and forges nothing.
@@ -538,6 +588,13 @@ fn a_hostile_error_is_logged_as_one_bounded_line() {
     }
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let bus = TestBus::builder().start_or_fail();
+    let systemd = runtime.block_on(systemd(&bus));
+    let owners: Vec<String> = systemd
+        .folder
+        .owners()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
     let fake = runtime
         .block_on(FakeDaemon::start(
             bus.address(),
@@ -551,6 +608,9 @@ fn a_hostile_error_is_logged_as_one_bounded_line() {
             "--nocapture",
         ])
         .env(LOG_CHILD, bus.address())
+        .env(LOG_CHILD_UNITS, systemd.folder.path())
+        .env(LOG_CHILD_OWNERS, owners.join(","))
+        .env(LOG_CHILD_SYSTEM, systemd.system.bus.address())
         .env("MY_DRIVE_LOG", "info")
         .env_remove("JOURNAL_STREAM")
         .output()
@@ -561,7 +621,7 @@ fn a_hostile_error_is_logged_as_one_bounded_line() {
     let lines: Vec<&str> = log.lines().collect();
     let failures = lines
         .iter()
-        .filter(|line| line.contains("starting the daemon failed"))
+        .filter(|line| line.contains("reading the daemon's version failed"))
         .count();
     assert_eq!(failures, 1, "{lines:#?}");
     const { assert!(my_drive_log::LINE_CAP <= 16 * 1024) };
@@ -587,8 +647,231 @@ fn log_child(address: &str) {
     })
     .unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
+    let folder = PathBuf::from(std::env::var_os(LOG_CHILD_UNITS).unwrap());
+    let owners: Vec<u32> = std::env::var(LOG_CHILD_OWNERS)
+        .unwrap()
+        .split(',')
+        .map(|owner| owner.parse().unwrap())
+        .collect();
     runtime.block_on(async {
-        let (_link, mut statuses) = Statuses::link(Bus::Address(address.to_owned()));
+        let (_link, mut statuses) = Statuses::link(
+            Bus::Address(address.to_owned()),
+            check_trusting(
+                &folder,
+                &owners,
+                my_drive_ipc::SystemBus::at(
+                    std::env::var(LOG_CHILD_SYSTEM).unwrap(),
+                    [rustix::process::geteuid().as_raw()],
+                ),
+            ),
+        );
         statuses.until(Phase::NotAnswering).await;
     });
+}
+
+/// ARCHITECTURE §4, DESIGN §4.5: the owner of the daemon's name runs outside `my-drived.service`.
+/// The window shows "Not our service" with the reason and sends it nothing at all: not even the
+/// start (which goes to the bus) or a read of its version. Try again checks again; once the
+/// check passes, the window reads from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_outside_the_unit_is_not_our_service_and_is_sent_nothing() {
+    let bus = TestBus::builder().start_or_fail();
+    let systemd = systemd(&bus).await;
+    systemd.fake.set(SystemdAnswer::Unit(FakeUnit {
+        id: "app-org.example.Terminal-1234.scope".to_owned(),
+        ..systemd.unit()
+    }));
+    let fake = FakeDaemon::start(bus.address(), Answer::Text("6.6.6".to_owned()))
+        .await
+        .unwrap();
+    let (link, mut statuses) = Statuses::link(address(&bus), systemd.check());
+    let refused = statuses.until(Phase::NotOurService).await;
+    assert_eq!(
+        refused.problem,
+        Some(Problem::NotOurs(Distrust::NotOurUnit))
+    );
+    assert_eq!(refused.daemon_version, None);
+    // Every status before it was Connecting: the check came before anything was shown.
+    for status in &statuses.seen[..statuses.seen.len() - 1] {
+        assert_eq!(status.phase, Phase::Connecting, "{:#?}", statuses.seen);
+    }
+    assert_eq!(fake.calls(), 0);
+    assert_eq!(systemd.fake.asked().len(), 1);
+
+    // Try again while it still fails: checked again, still nothing sent.
+    link.start_again();
+    statuses
+        .until_matching("retrying", |status| status.retrying)
+        .await;
+    let again = statuses
+        .until_matching("not retrying", |status| !status.retrying)
+        .await;
+    assert_eq!(again.phase, Phase::NotOurService);
+    assert_eq!(systemd.fake.asked().len(), 2);
+    assert_eq!(fake.calls(), 0);
+
+    // The owner is in its unit now (as after the unit file was fixed): Try again checks it, it
+    // passes, and only then is it read, once.
+    systemd.fake.set(SystemdAnswer::Unit(systemd.unit()));
+    link.start_again();
+    let running = statuses.until(Phase::Running).await;
+    assert_eq!(running.daemon_version.as_deref(), Some("6.6.6"));
+    assert_eq!(systemd.fake.asked().len(), 3);
+    assert_eq!(fake.calls(), 1);
+}
+
+/// A program of ours that owns `org.freedesktop.systemd1` on the session bus, which the system
+/// manager does not vouch for, is not asked anything about the daemon, and the daemon's name's
+/// owner is sent nothing: "my-drive couldn't check it".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_manager_the_system_does_not_vouch_for_is_not_believed() {
+    let bus = TestBus::builder().start_or_fail();
+    let systemd = systemd(&bus).await;
+    systemd.system.fake.set(SystemdAnswer::Unit(FakeUnit {
+        id: "session-2.scope".to_owned(),
+        ..FakeUnit::user_manager()
+    }));
+    let fake = FakeDaemon::start(bus.address(), Answer::Text("6.6.6".to_owned()))
+        .await
+        .unwrap();
+    let (_link, mut statuses) = Statuses::link(address(&bus), systemd.check());
+    let refused = statuses.until(Phase::NotOurService).await;
+    assert_eq!(
+        refused.problem,
+        Some(Problem::NotOurs(Distrust::could_not_check(
+            "the systemd user manager on the session bus is not the one the system started"
+        )))
+    );
+    assert_eq!(systemd.fake.asked(), []);
+    assert_eq!(fake.calls(), 0);
+}
+
+/// Each reason the check fails for reads as DESIGN §4.5's detail line.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_failed_check_says_why() {
+    let bus = TestBus::builder().start_or_fail();
+    let systemd = systemd(&bus).await;
+    let fake = FakeDaemon::start(bus.address(), Answer::Text("1.0".to_owned()))
+        .await
+        .unwrap();
+    let outside = std::env::temp_dir().join("my-drived.service");
+    let cases = [
+        (
+            SystemdAnswer::Unit(FakeUnit {
+                transient: true,
+                ..systemd.unit()
+            }),
+            Distrust::NotOurUnit,
+        ),
+        (SystemdAnswer::NoUnit, Distrust::NotOurUnit),
+        (SystemdAnswer::UnitGone, Distrust::NotOurUnit),
+        (SystemdAnswer::TooOld, Distrust::OldSystemd),
+        (
+            SystemdAnswer::Unit(FakeUnit::daemon(outside.to_string_lossy())),
+            Distrust::untrusted_file(&outside.to_string_lossy()),
+        ),
+    ];
+    for (answer, expected) in cases {
+        systemd.fake.set(answer.clone());
+        let (_link, mut statuses) = Statuses::link(address(&bus), systemd.check());
+        let refused = statuses.until(Phase::NotOurService).await;
+        assert_eq!(
+            refused.problem,
+            Some(Problem::NotOurs(expected)),
+            "{answer:?}"
+        );
+    }
+    assert_eq!(fake.calls(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_systemd_that_does_not_answer_is_told_in_time() {
+    let bus = TestBus::builder().start_or_fail();
+    let systemd = systemd(&bus).await;
+    systemd.fake.set(SystemdAnswer::Silent);
+    let fake = FakeDaemon::start(bus.address(), Answer::Text("1.0".to_owned()))
+        .await
+        .unwrap();
+    let check = systemd.check().with_timeout(Duration::from_millis(300));
+    let (_link, mut statuses) = Statuses::link(address(&bus), check);
+    let refused = statuses.until(Phase::NotOurService).await;
+    assert_eq!(
+        refused.problem,
+        Some(Problem::NotOurs(Distrust::could_not_check(
+            "the check of the daemon's owner did not finish in time"
+        )))
+    );
+    assert_eq!(fake.calls(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_without_systemd_is_not_our_service() {
+    let bus = TestBus::builder().start_or_fail();
+    let fake = FakeDaemon::start(bus.address(), Answer::Text("1.0".to_owned()))
+        .await
+        .unwrap();
+    let units = UnitFolder::new_in(Path::new(env!("CARGO_TARGET_TMPDIR"))).unwrap();
+    let system = SystemManager::start().await;
+    let (_link, mut statuses) = Statuses::link(
+        address(&bus),
+        check_trusting(units.path(), units.owners(), system.system_bus()),
+    );
+    let refused = statuses.until(Phase::NotOurService).await;
+    assert_eq!(refused.problem, Some(Problem::NotOurs(Distrust::NoSystemd)));
+    assert_eq!(fake.calls(), 0);
+}
+
+/// A new owner is checked again, and Connecting shows until it passes: our daemon stops, a
+/// program outside the unit takes the name, the window refuses it; it goes, and the window is
+/// back on "my-drive stopped".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_owner_is_checked_again() {
+    let bus = bus_with_daemon();
+    let systemd = systemd(&bus).await;
+    let client = bus.connect().await.unwrap();
+    let (_link, mut statuses) = Statuses::link(address(&bus), systemd.check());
+    statuses.until(Phase::Running).await;
+    let asked = systemd.fake.asked().len();
+    terminate(owner_pid(&client).await);
+    statuses.until(Phase::Stopped).await;
+    wait_until_unowned(&client, BUS_NAME, TIMEOUT)
+        .await
+        .unwrap();
+
+    systemd.fake.set(SystemdAnswer::Unit(FakeUnit {
+        id: "app-org.example.Terminal-1234.scope".to_owned(),
+        ..systemd.unit()
+    }));
+    let by_hand = ByHand::start(&bus);
+    let connecting = statuses.until(Phase::Connecting).await;
+    assert_eq!(connecting.daemon_version, None);
+    let refused = statuses.until(Phase::NotOurService).await;
+    assert_eq!(
+        refused.problem,
+        Some(Problem::NotOurs(Distrust::NotOurUnit))
+    );
+    assert_eq!(
+        systemd.fake.asked().last().copied(),
+        Some(i32::try_from(by_hand.0.id()).unwrap())
+    );
+    assert!(systemd.fake.asked().len() > asked);
+
+    drop(by_hand);
+    let stopped = statuses.until(Phase::Stopped).await;
+    assert_eq!(stopped.problem, None);
+}
+
+/// A debug build may skip the check (`MY_DRIVE_DEV_UNCHECKED_DAEMON=1`, ARCHITECTURE §4): a
+/// daemon started by hand on a bus with no systemd at all is then read.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_development_build_can_use_a_daemon_started_by_hand() {
+    let bus = TestBus::builder().start_or_fail();
+    let client = bus.connect().await.unwrap();
+    let by_hand = ByHand::start(&bus);
+    assert_eq!(owner_pid(&client).await, by_hand.0.id());
+    let (_link, mut statuses) =
+        Statuses::link(address(&bus), OwnerCheck::unchecked_for_development());
+    let running = statuses.until(Phase::Running).await;
+    assert_eq!(running.daemon_version.as_deref(), Some(my_drived::VERSION));
 }

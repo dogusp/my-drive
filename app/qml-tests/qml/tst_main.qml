@@ -117,6 +117,22 @@ TestCase {
         fake.busy = true
         tryCompare(retry, "text", "Trying again…")
         verify(retry.busy)
+        fake.busy = false
+
+        // The owner of the daemon's name failed the owner check (DESIGN §4.5).
+        fake.problem = "It wasn't started by your session's systemd as my-drived.service."
+        fake.phase = DaemonStatus.NotOurService
+        tryVerify(() => window.contentItem.children[0].item?.Accessible.name
+                  === "my-drive can't trust its background service")
+        const check = pageText(window, "tryAgain")
+        compare(check.text, "Try again")
+        tryVerify(() => check.activeFocus)
+        verify(window.contentItem.children[0].item.announcement.endsWith(
+                   "It wasn't started by your session's systemd as my-drived.service."))
+        keyClick(Qt.Key_Space)
+        compare(fake.startRequests, 4)
+        fake.busy = true
+        tryCompare(check, "text", "Trying again…")
     }
 
     // Tab and Shift+Tab on a page whose one control already has the focus: Qt finds nowhere

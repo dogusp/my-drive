@@ -9,14 +9,31 @@ repository.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[features]
+# The constructors tests use to trust their own unit folders and a fake system bus. Enabled only
+# from dev-dependencies (this crate's own, the app's), never by a program.
+test-support = []
+# In a debug build only: lets OwnerCheck::for_this_program skip the owner check when
+# MY_DRIVE_DEV_UNCHECKED_DAEMON=1 (docs/DEVELOPMENT.md). Not a default feature; a release build,
+# or a packager's build with debug assertions but without this feature, has no bypass.
+dev-unchecked-daemon = []
+
 [dependencies]
 futures-core.workspace = true
+# The user id the owner of the daemon's name must have (the owner check).
+rustix.workspace = true
 thiserror.workspace = true
+# Bounds on systemd's answers and the blocking check of the unit files.
+tokio = { workspace = true, features = ["rt", "time"] }
+tracing.workspace = true
 zbus.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true
+# This crate itself with its test features, for its integration tests.
+my-drive-ipc = { path = ".", features = ["test-support", "dev-unchecked-daemon"] }
 my-drive-test-bus.workspace = true
+proptest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
 zbus = { workspace = true, features = ["p2p"] }

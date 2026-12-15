@@ -4,20 +4,29 @@
 
 Runs as root inside the systemd test container (systemd.Containerfile, PID 1 is systemd), started
 by run.sh. It starts the user manager of `tester`, whose session bus is dbus-broker, installs
-packaging/systemd/my-drived.service and packaging/dbus/io.github.dogusp.MyDrive.Daemon.service
-for that user with the mounted binary, and checks, with `busctl --user`, `systemctl --user` and
-the window run offscreen:
+packaging/systemd/my-drived.service as a package installs it (root-owned, in
+/usr/local/lib/systemd/user, with the mounted binary) and
+packaging/dbus/io.github.dogusp.MyDrive.Daemon.service for that user, and checks, with
+`busctl --user`, `systemctl --user` and the window run offscreen:
 
 1. the unit loads on this systemd with every sandbox option, and the journal has no complaint
    about it;
 2. D-Bus activation starts the unit (not a bare process) and Version answers; the window
-   activates it the same way and shows the running page;
+   activates it the same way, its owner check passes, and it shows the running page;
 3. a daemon that exits 1 at start: the window shows "my-drive stopped" with "It couldn't be
    started: …", not "isn't installed";
 4. no activation file: "It isn't installed for this session…";
-5. docs/DEVELOPMENT.md's activation file for a build tree (no unit, no SystemdService=) works
-   under dbus-broker too;
-6. exit statuses 2 and 3 are not restarted (RestartPreventExitStatus=); SIGKILL is
+5. docs/DEVELOPMENT.md's activation file for a build tree (no unit, no SystemdService=):
+   dbus-broker runs it in a transient unit of its own, which the window's owner check refuses
+   ("Not our service"), unless a development build is told to skip the check;
+6. the owner check against the real systemd, its user manager vouched for by the system's
+   (ARCHITECTURE §4): a daemon started by hand that takes the name first, a transient
+   `my-drived.service` (`systemd-run`), a process the user moved into the running unit's cgroup
+   (not its main process), a drop-in and a copy of the unit in the user's own folder are refused,
+   and nothing is started in their place; when the refused owner goes and the unit takes the
+   name, the window checks again and runs; a development build (the `dev-unchecked-daemon`
+   feature) with `MY_DRIVE_DEV_UNCHECKED_DAEMON=1` accepts the daemon started by hand;
+7. exit statuses 2 and 3 are not restarted (RestartPreventExitStatus=); SIGKILL is
    (Restart=on-failure).
 
 Exit status: 0 every check passed, 1 a check failed, 2 the harness itself could not run.
@@ -45,8 +54,15 @@ UNIT = "my-drived.service"
 NAME = "io.github.dogusp.MyDrive.Daemon"
 OBJECT = "/io/github/dogusp/MyDrive/Daemon"
 INTERFACE = "io.github.dogusp.MyDrive.Daemon1"
-UNIT_DIR = HOME / ".config/systemd/user"
-DROP_IN = UNIT_DIR / f"{UNIT}.d"
+# Where a package from /usr/local installs the unit: root-owned, a folder the owner check trusts.
+UNIT_DIR = Path("/usr/local/lib/systemd/user")
+# The administrator's drop-ins, trusted too: the failure scenarios change the unit here.
+DROP_IN = Path(f"/etc/systemd/user/{UNIT}.d")
+# The user's own unit folder, which outranks both and which the owner check never trusts.
+USER_UNIT_DIR = HOME / ".config/systemd/user"
+USER_DROP_IN = USER_UNIT_DIR / f"{UNIT}.d"
+DEVELOPMENT_VARIABLE = "MY_DRIVE_DEV_UNCHECKED_DAEMON"
+WINDOW_LOG_PHASE = re.compile(r'daemon status changed.*phase="?([A-Za-z]+)')
 SERVICES = HOME / ".local/share/dbus-1/services"
 SERVICE_FILE = SERVICES / f"{NAME}.service"
 TIMEOUT = 30.0
@@ -154,9 +170,12 @@ def reload_user_manager_and_bus() -> None:
 
 
 def reset() -> None:
-    """Stops the daemon, forgets failures and restarts, and removes test overrides."""
-    for override in DROP_IN.glob("*.conf") if DROP_IN.exists() else []:
-        override.unlink()
+    """Stops the daemon, forgets failures and restarts, and removes test overrides: the
+    administrator's drop-ins, and the user's own unit and drop-ins."""
+    for folder in (DROP_IN, USER_DROP_IN):
+        for override in folder.glob("*.conf") if folder.exists() else []:
+            override.unlink()
+    (USER_UNIT_DIR / UNIT).unlink(missing_ok=True)
     systemctl("stop", UNIT)
     systemctl("reset-failed", UNIT)
     subprocess.run(["pkill", "-u", str(UID), "-f", f"^{DAEMON}"], check=False)
@@ -165,6 +184,7 @@ def reset() -> None:
 
 
 def install(path: Path, text: str) -> None:
+    """Writes a file as the test user would: in their home, owned by them."""
     for parent in reversed(path.parents):
         if str(parent).startswith(str(HOME)) and not parent.exists():
             parent.mkdir()
@@ -173,9 +193,41 @@ def install(path: Path, text: str) -> None:
     os.chown(path, UID, UID)
 
 
+def install_as_root(path: Path, text: str) -> None:
+    """Writes a file as a package or the administrator would: root-owned, 0644, in folders
+    root owns (0755)."""
+    for parent in reversed(path.parents):
+        if not parent.exists():
+            parent.mkdir(mode=0o755)
+            os.chown(parent, 0, 0)
+    path.write_text(text)
+    os.chown(path, 0, 0)
+    path.chmod(0o644)
+
+
 def drop_in(name: str, text: str) -> None:
-    install(DROP_IN / name, text)
+    """An administrator's drop-in, in /etc: one the owner check trusts."""
+    install_as_root(DROP_IN / name, text)
     reload_user_manager_and_bus()
+
+
+def start_by_hand(env: dict | None = None) -> subprocess.Popen:
+    """my-drived started by the test user outside any unit, as from a terminal."""
+    full_env = user_env()
+    full_env.update(env or {})
+    return subprocess.Popen(
+        ["setpriv", f"--reuid={UID}", f"--regid={UID}", "--init-groups", "--", "env", "-i",
+         *[f"{k}={v}" for k, v in full_env.items()], DAEMON],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def stop_process(process: subprocess.Popen) -> None:
+    process.terminate()
+    try:
+        process.wait(10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(10)
 
 
 class Window:
@@ -185,11 +237,13 @@ class Window:
     # Every window started and not yet closed, so a failed scenario closes them all.
     open_windows: list[Window] = []
 
-    def __init__(self) -> None:
+    def __init__(self, extra_env: dict | None = None) -> None:
         Window.count += 1
         self.log = OUT / f"window-{Window.count:02d}.log"
+        self.seen = 0
         env = user_env()
         env.update({"QT_QPA_PLATFORM": "offscreen", "MY_DRIVE_LOG": "info,my_drive=debug"})
+        env.update(extra_env or {})
         with open(self.log, "w") as stream:
             os.chown(self.log, UID, UID)
             self.process = subprocess.Popen(
@@ -201,9 +255,35 @@ class Window:
     def text(self) -> str:
         return self.log.read_text(errors="replace")
 
+    def phases(self) -> list[str]:
+        return [m.group(1) for line in self.text().splitlines()
+                if (m := WINDOW_LOG_PHASE.search(line))]
+
     def phase(self, phase: str) -> None:
-        wait_for(lambda: f'phase="{phase}"' in self.text(),
-                 f"the window to show the {phase} page")
+        """Waits for the window to report `phase` after every phase seen so far."""
+
+        def reached():
+            if self.process.poll() is not None:
+                raise CheckFailed(f"the window exited ({self.process.returncode}) while "
+                                  f"waiting for {phase}")
+            phases = self.phases()
+            for index in range(self.seen, len(phases)):
+                if phases[index] == phase:
+                    self.seen = index + 1
+                    return True
+            return False
+
+        wait_for(reached, f"the window to show the {phase} page")
+
+    def refusals(self) -> list[str]:
+        """The reasons of the failed owner checks, as the window's state machine got them: the
+        `Distrust` of each `VersionRead` input (`input="VersionRead { …, result:
+        Err(NotOurs(<reason>)) }"`, the quotes inside escaped by the log)."""
+        return re.findall(r"Err\(NotOurs\((.*?)\)\) \}", self.text())
+
+    def passed_checks(self) -> list[str]:
+        """How each owner that passed the check was verified (`verification="SystemdUnit"`)."""
+        return re.findall(r'passed the check.*verification="(\w+)"', self.text())
 
     def close(self) -> None:
         if self.process.poll() is None:
@@ -228,7 +308,8 @@ def start_session() -> None:
     subprocess.run(["systemctl", "start", f"user@{UID}.service"], check=True, timeout=60)
     wait_for(lambda: (RUNTIME / "bus").exists(), "the user's session bus socket", timeout=60)
     unit = Path("/opt/my-drive/share/my-drived.service").read_text()
-    install(UNIT_DIR / UNIT, re.sub(r"(?m)^ExecStart=.*$", f"ExecStart={DAEMON}", unit))
+    install_as_root(UNIT_DIR / UNIT,
+                    re.sub(r"(?m)^ExecStart=.*$", f"ExecStart={DAEMON}", unit))
     activation = Path(f"/opt/my-drive/share/{NAME}.service").read_text()
     install(SERVICE_FILE, re.sub(r"(?m)^Exec=.*$", f"Exec={DAEMON}", activation))
     reload_user_manager_and_bus()
@@ -251,7 +332,7 @@ def start_session() -> None:
 
 
 def unit_loads() -> None:
-    props = show("LoadState", "LoadError", "NoNewPrivileges", "SystemCallFilter",
+    props = show("LoadState", "LoadError", "FragmentPath", "NoNewPrivileges", "SystemCallFilter",
                  "SystemCallErrorNumber", "SystemCallArchitectures", "RestrictAddressFamilies",
                  "RestrictNamespaces", "MemoryDenyWriteExecute", "LockPersonality",
                  "RestrictRealtime", "RestrictSUIDSGID", "LimitCORE", "Restart",
@@ -260,6 +341,8 @@ def unit_loads() -> None:
               "\n".join(f"{key}={value}" for key, value in sorted(props.items())) + "\n")
     check("the unit loads", props.get("LoadState") == "loaded",
           f"LoadState={props.get('LoadState')} LoadError={props.get('LoadError')}")
+    check("the unit is the root-owned one in /usr/local/lib/systemd/user",
+          props.get("FragmentPath") == str(UNIT_DIR / UNIT), props.get("FragmentPath", ""))
     expected = {
         "NoNewPrivileges": "yes",
         "SystemCallArchitectures": "native", "RestrictNamespaces": "yes",
@@ -339,6 +422,9 @@ def activation() -> None:
     check("the window starts the daemon through the unit",
           props.get("ActiveState") == "active" and str(name_owner_pid()) == props.get("MainPID"),
           f"ActiveState={props.get('ActiveState')} MainPID={props.get('MainPID')}")
+    check("the window's owner check passes on the packaged unit",
+          window.passed_checks() == ["SystemdUnit"] and not window.refusals(),
+          f"passed: {window.passed_checks()}, refused: {window.refusals()}")
     window.close()
     check("closing the window leaves the unit running",
           systemctl("is-active", UNIT).stdout.strip() == "active")
@@ -379,7 +465,8 @@ def not_installed() -> None:
 
 def development_file() -> None:
     """docs/DEVELOPMENT.md's activation file for a build tree: Name= and Exec= only, no unit.
-    dbus-broker then runs Exec= itself, in a transient unit of its own."""
+    dbus-broker then runs Exec= itself, in a transient unit of its own, which the owner check
+    refuses; a development build told to skip the check reaches it."""
     reset()
     unit = UNIT_DIR / UNIT
     unit.rename(unit.with_suffix(".off"))
@@ -388,11 +475,32 @@ def development_file() -> None:
     try:
         reload_user_manager_and_bus()
         window = Window()
-        window.phase("Running")
+        window.phase("NotOurService")
         pid = name_owner_pid()
         cgroup = Path(f"/proc/{pid}/cgroup").read_text().strip() if pid else ""
-        check("DEVELOPMENT.md's activation file (no unit): the window starts the daemon",
-              pid is not None, f"owner {pid}, cgroup {cgroup}")
+        check("DEVELOPMENT.md's activation file (no unit): the bus starts the daemon, the "
+              "window refuses it: 'Not our service'",
+              pid is not None and window.refusals()[-1:] == ["NotOurUnit"]
+              and not window.passed_checks(),
+              f"owner {pid}, cgroup {cgroup}, refused: {window.refusals()}")
+        window.close()
+
+        window = Window({DEVELOPMENT_VARIABLE: "1"})
+        if "ignored: only development builds" in wait_for(
+                lambda: window.text() if "daemon status changed" in window.text() else "",
+                "the window to report its first status"):
+            RESULTS.append({"check": "DEVELOPMENT.md's activation file with "
+                                     f"{DEVELOPMENT_VARIABLE}=1: the window reaches the daemon",
+                            "passed": None,
+                            "detail": "the window under test was built without the "
+                                      "dev-unchecked-daemon feature or debug assertions, and "
+                                      "ignores the variable"})
+        else:
+            window.phase("Running")
+            check(f"DEVELOPMENT.md's activation file with {DEVELOPMENT_VARIABLE}=1 (a "
+                  "development build): the window reaches the daemon",
+                  window.passed_checks() == ["UncheckedForDevelopment"],
+                  f"passed: {window.passed_checks()}")
         window.close()
         subprocess.run(["kill", str(pid)], check=False)
         wait_for(lambda: name_owner_pid() is None, "the daemon to stop")
@@ -400,6 +508,146 @@ def development_file() -> None:
         install(SERVICE_FILE, saved)
         unit.with_suffix(".off").rename(unit)
         reload_user_manager_and_bus()
+
+
+def refused(window: Window, reason: str, what: str, path: Path | None = None) -> None:
+    """The window shows "Not our service" for `reason` (the state machine's `Distrust`, as its
+    log writes it; with `path` in it when given) and nothing in its log says an owner passed the
+    check."""
+    window.phase("NotOurService")
+    refusals = window.refusals()
+    last = refusals[-1] if refusals else ""
+    check(f"{what}: 'Not our service'",
+          last.startswith(reason) and (path is None or f'\\"{path}\\"' in last)
+          and not window.passed_checks(),
+          f"refused: {refusals}, passed: {window.passed_checks()}")
+
+
+def owner_check() -> None:
+    """ARCHITECTURE §4, "Trusting the name's owner", against this systemd and dbus-broker."""
+    # A daemon started by hand takes the name first: refused, and the window starts nothing in
+    # its place.
+    reset()
+    by_hand = start_by_hand()
+    try:
+        wait_for(lambda: name_owner_pid() == by_hand.pid, "the daemon started by hand")
+        window = Window()
+        refused(window, "NotOurUnit", "a daemon started by hand owns the name")
+        check("nothing is started in its place", name_owner_pid() == by_hand.pid
+              and systemctl("is-active", UNIT).stdout.strip() in ("inactive", "failed"),
+              f"owner {name_owner_pid()}, unit {systemctl('is-active', UNIT).stdout.strip()}")
+
+        # It goes, and the unit takes the name: the window checks the new owner and runs.
+        stop_process(by_hand)
+        window.phase("Stopped")
+        systemctl("start", UNIT)
+        window.phase("Connecting")
+        window.phase("Running")
+        check("when the unit takes the name, the window checks again and runs",
+              window.passed_checks() == ["SystemdUnit"]
+              and str(name_owner_pid()) == show("MainPID").get("MainPID"),
+              f"passed: {window.passed_checks()}")
+        window.close()
+    finally:
+        stop_process(by_hand)
+
+    # A transient my-drived.service, as `systemd-run --user --unit=my-drived` makes it. Its name
+    # is right; its unit file is systemd's own, written for the occasion.
+    reset()
+    unit = UNIT_DIR / UNIT
+    unit.rename(unit.with_suffix(".off"))
+    try:
+        reload_user_manager_and_bus()
+        run = as_user("systemd-run", "--user", f"--unit={UNIT}", "--property=Type=dbus",
+                      f"--property=BusName={NAME}", DAEMON)
+        check("systemd-run starts a transient my-drived.service", run.returncode == 0,
+              (run.stderr or run.stdout).strip())
+        transient = show("Transient", "MainPID")
+        wait_for(lambda: str(name_owner_pid()) == transient.get("MainPID"),
+                 "the transient unit to own the name")
+        window = Window()
+        refused(window, "NotOurUnit", f"a transient {UNIT} (Transient={transient.get('Transient')})")
+        window.close()
+        systemctl("stop", UNIT)
+    finally:
+        unit.with_suffix(".off").rename(unit)
+        reload_user_manager_and_bus()
+
+    # A program of the user's that moved itself into the running unit's cgroup (`cgroup.procs`,
+    # which the user may write inside the manager's delegated tree): systemd names
+    # my-drived.service for it, active, from trusted files, but it is not the unit's main process.
+    # The unit runs `sleep` here (an administrator's drop-in), so the name is free for it.
+    reset()
+    squatter = "my-drive-squatter.service"
+    drop_in("not-the-daemon.conf",
+            "[Service]\nType=simple\nExecStart=\nExecStart=/usr/bin/sleep infinity\n")
+    try:
+        systemctl("start", UNIT)
+        wait_for(lambda: systemctl("is-active", UNIT).stdout.strip() == "active",
+                 "the unit to run sleep")
+        props = show("MainPID", "ControlGroup")
+        run = as_user("systemd-run", "--user", f"--unit={squatter}", DAEMON)
+        check("a transient unit of the user's starts my-drived", run.returncode == 0,
+              (run.stderr or run.stdout).strip())
+        pid = wait_for(name_owner_pid, "the squatter to own the name")
+        moved = as_user("sh", "-c", f"echo {pid} > /sys/fs/cgroup{props['ControlGroup']}"
+                                    "/cgroup.procs")
+        cgroup = Path(f"/proc/{pid}/cgroup").read_text().strip()
+        check("the user moves it into the unit's cgroup",
+              moved.returncode == 0 and cgroup.endswith(f"/{UNIT}"),
+              f"{(moved.stderr or '').strip()} cgroup {cgroup}")
+        window = Window()
+        refused(window, "NotOurUnit", f"a process moved into {UNIT}'s cgroup, not its main "
+                f"process (MainPID {props.get('MainPID')}, owner {pid})")
+        window.close()
+    finally:
+        systemctl("stop", squatter)
+        reset()
+
+    # A drop-in of the user's own: the unit runs from the packaged file, changed by a file anyone
+    # with the user's rights can write.
+    reset()
+    user_drop_in = USER_DROP_IN / "override.conf"
+    install(user_drop_in, "[Service]\nEnvironment=MY_DRIVE_TEST_OVERRIDE=1\n")
+    reload_user_manager_and_bus()
+    window = Window()
+    refused(window, "UntrustedFile(", "a drop-in in ~/.config/systemd/user", user_drop_in)
+    window.close()
+
+    # A copy of the unit in the user's own folder, which outranks the packaged one.
+    reset()
+    user_unit = USER_UNIT_DIR / UNIT
+    install(user_unit, (UNIT_DIR / UNIT).read_text())
+    reload_user_manager_and_bus()
+    check("the user's copy is the unit systemd loads",
+          show("FragmentPath").get("FragmentPath") == str(user_unit),
+          show("FragmentPath").get("FragmentPath", ""))
+    window = Window()
+    refused(window, "UntrustedFile(", "a copy of the unit in ~/.config", user_unit)
+    window.close()
+
+    # A development build told to skip the check accepts a daemon started by hand.
+    reset()
+    by_hand = start_by_hand()
+    try:
+        wait_for(lambda: name_owner_pid() == by_hand.pid, "the daemon started by hand")
+        window = Window({DEVELOPMENT_VARIABLE: "1"})
+        first = wait_for(lambda: window.text() if "daemon status changed" in window.text()
+                         else "", "the window to report its first status")
+        if "ignored: only development builds" in first:
+            refused(window, "NotOurUnit", f"a build without the development feature ignores "
+                    f"{DEVELOPMENT_VARIABLE}=1")
+        else:
+            window.phase("Running")
+            check(f"{DEVELOPMENT_VARIABLE}=1 (a development build): the daemon started by hand "
+                  "is used, and the window's log says it was not checked",
+                  window.passed_checks() == ["UncheckedForDevelopment"]
+                  and "the owner of the daemon's name is not checked" in window.text(),
+                  f"passed: {window.passed_checks()}")
+        window.close()
+    finally:
+        stop_process(by_hand)
+    reset()
 
 
 def restarts() -> None:
@@ -422,10 +670,7 @@ def restarts() -> None:
 
     # Exit 3: another my-drived owns the name already (started by hand, outside the unit).
     reset()
-    by_hand = subprocess.Popen(
-        ["setpriv", f"--reuid={UID}", f"--regid={UID}", "--init-groups", "--", "env", "-i",
-         *[f"{k}={v}" for k, v in user_env().items()], DAEMON],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    by_hand = start_by_hand()
     try:
         wait_for(lambda: name_owner_pid() == by_hand.pid, "the daemon started by hand")
         systemctl("start", UNIT)
@@ -436,12 +681,7 @@ def restarts() -> None:
               and props.get("ActiveState") in ("failed", "inactive"),
               " ".join(f"{k}={v}" for k, v in props.items()))
     finally:
-        by_hand.terminate()
-        try:
-            by_hand.wait(10)
-        except subprocess.TimeoutExpired:
-            by_hand.kill()
-            by_hand.wait(10)
+        stop_process(by_hand)
 
     # Exit 2: a wrong command line.
     reset()
@@ -466,7 +706,7 @@ def main() -> int:
     try:
         start_session()
         for scenario in (unit_loads, activation, start_fails, not_installed, development_file,
-                         restarts):
+                         owner_check, restarts):
             try:
                 scenario()
             except CheckFailed as failure:
@@ -498,7 +738,8 @@ def main() -> int:
             status = 2
         write_out("results.json", json.dumps(RESULTS, indent=2) + "\n")
     print(f"{sum(r['passed'] is True for r in RESULTS)} passed, "
-          f"{sum(r['passed'] is False for r in RESULTS)} failed", flush=True)
+          f"{sum(r['passed'] is False for r in RESULTS)} failed, "
+          f"{sum(r['passed'] is None for r in RESULTS)} not verified", flush=True)
     if status == 0 and any(r["passed"] is False for r in RESULTS):
         status = 1
     return status

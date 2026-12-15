@@ -257,6 +257,40 @@ design.
 - **Settings shows only the tabs whose settings exist**: M1 has Accounts and About; General and
   Sync come with what they set.
 
+Added the same day, for the states the core crates gained (`crates/onedrive`, `crates/secrets`,
+the owner check in `crates/ipc`):
+
+- **A failure on this computer never says "Microsoft answered with an error"**: it has its own
+  page, **Sign-in couldn't start** (§7.3), and "Sign-in didn't work" is kept for Microsoft's own
+  answers. Blaming Microsoft for a local fault sends the user to the wrong place for help.
+- **Throttling, missing permissions and an unreadable answer each get their own sign-in page**
+  (§7.3): each has a different thing to do (wait until a time we can name, accept every
+  permission, report it), and one generic page would hide it.
+- **Every sign-in error carries a stable code and a details text**, shown under **Show details**
+  with **Copy details**: a problem report then names the exact case, in every version.
+- **A replaced OneDrive** (same person, new drive: the organisation recreated it) **stops an account
+  that has a folder and asks before syncing with the new drive**, as a merge where nothing is
+  deleted; **an account without a folder takes the new drive silently** (§5.2): with nothing
+  synced there is nothing to protect and no choice to make, so a question would be noise.
+- **A saved sign-in that turns out to belong to another account reads as "signed out", with its own
+  sentence** (§5.2): the action is the same (sign in as this account), only the cause differs.
+- **No keyring yet: my-drive asks the password store to create one at once**, as libsecret does,
+  with a page saying why a "new keyring" window appeared (§7.3): pressing **Sign in with browser**
+  was the decision, so a second button would be one more step for nothing.
+- **No default keyring: the user picks one**, and my-drive never creates a second keyring next to
+  theirs (§7.3, §5.2): which of their keyrings should hold passwords is theirs to say.
+- **A password store that only takes unencrypted messages is refused with its own reason** (§7.3,
+  §5.2), naming stores that work: a token sent in the clear could be read by any program on the
+  session bus.
+- **"None is running" is said only when none is**: a store that runs but fails or doesn't answer
+  has its own sentence (§7.3, §5.2, §9.4), so the user is not told to install what they have.
+- **my-drive never closes the desktop's unlock window** (§7.3, §9.4): GNOME Keyring before 51
+  crashes when an app dismisses its prompt, taking the user's whole keyring down; **Cancel** stops
+  my-drive waiting, the window stays until the user answers it, and the page says so.
+- **"Not our service" has two bodies** (§4.5): "isn't" when the check proved the owner is not our
+  service, "couldn't make sure" when the check could not be made; every reason has its own detail
+  line. Saying "isn't" about a daemon we merely could not check would accuse our own service.
+
 ## 3. Tokens
 
 All live in `Theme`. Views never write a colour, size or duration inline.
@@ -581,7 +615,7 @@ These rules apply to every "What the daemon provides" table below. Names there a
   | my-drive stopped | my-drive stopped | The part of my-drive that syncs in the background isn't running, so nothing is syncing. | **Start again** (reads "Starting…" while it starts) |
   | my-drive isn't answering | my-drive isn't answering | The part of my-drive that syncs in the background is running but doesn't answer. | **Try again** (asks again, never starts anything; the page leaves by itself on an answer or when the daemon changes) |
   | No session bus | my-drive can't be reached | The window talks to the part of my-drive that syncs over your session's message bus, and the bus can't be reached. | **Try again** |
-  | Not our service (2026-12-15) | my-drive can't trust its background service | The program answering in its place isn't the my-drive service installed on this system, so this window sends it nothing: no sign-in, no settings. | **Try again** (checks the owner again; never starts anything) |
+  | Not our service (2026-12-15) | my-drive can't trust its background service | (A) The program answering in its place isn't the my-drive service installed on this system, so this window sends it nothing: no sign-in, no settings. (B) my-drive couldn't make sure the program answering in its place is the my-drive service installed on this system, so this window sends it nothing: no sign-in, no settings. Which body shows depends on the reason (the owner check, below). | **Try again** (checks the owner again; never starts anything) |
 
   Under the body, one detail line says why, in plain text, with any text from the bus escaped
   (§14): "It isn't installed for this session, so it can't be started from here.", "It couldn't be
@@ -598,12 +632,41 @@ These rules apply to every "What the daemon provides" table below. Names there a
 - **The owner check** (ARCHITECTURE §4, 2026-12-15). Before its first call, and again whenever
   `NameOwnerChanged` names a new owner, the window checks that the owner of the daemon's name is
   our daemon. Until the check passes the Connecting page shows; when it fails, the Not our service
-  page above, whose detail line is one of: "It wasn't started by your session's systemd as
-  my-drived.service.", "Its service file isn't one your system installed: {path}." (the first
-  unit file or drop-in that failed, escaped), "This session has no systemd user manager, so
-  my-drive can't check it.", "Your systemd is older than version 253, so my-drive can't check
-  it.", "It didn't prove it belongs to my-drive." (the Flatpak handshake), "my-drive couldn't check
-  it: {error}". The page leaves by itself when the name gets an owner that passes.
+  page above. The page leaves by itself when the name gets an owner that passes.
+
+  **Every failure of the check shows Not our service** (2026-12-15), the bus's own errors and the
+  check's internal ones included, never "my-drive isn't answering": the owner was asked nothing,
+  so the window cannot say it didn't answer. Only `NotRunning` (nobody owns the name, or its
+  process is gone) leads elsewhere, to **my-drive stopped**.
+
+  **Body and detail line per reason** (`OwnerError` in `crates/ipc/src/owner/mod.rs`; 2026-12-15).
+  Body A says the check proved the owner is not our service; body B says the check could not be
+  made, which is also true of our own daemon on a system the check cannot read. `{path}`,
+  `{state}` and `{error}` are text from outside: cut to 512 characters, escaped and wrapped in
+  isolates (§14), as for the other detail lines.
+
+  | `OwnerError` | Body | Detail line |
+  | --- | --- | --- |
+  | `OtherUser`, `NoUnit`, `WrongUnit`, `Transient`, `NoUnitFile`, `UnitGone` | A | It wasn't started by your session's systemd as my-drived.service. |
+  | `NotMainProcess` | A | It runs inside my-drived.service but isn't the service's own program. |
+  | `UntrustedFile { path }` | A | Its service file isn't one your system installed, or someone other than root can change it: {path}. |
+  | (the Flatpak handshake, not built yet) | A | It didn't prove it belongs to my-drive. |
+  | `NotActive { state }` | B | my-drived.service isn't running right now (systemd says {state}), so my-drive can't check it. |
+  | `NoSystemd` | B | This session has no systemd user manager, so my-drive can't check it. |
+  | `SystemdTooOld` | B | Your systemd is older than version 253, so my-drive can't check it. |
+  | `ManagerNotVouched` | B | The program answering as your session's systemd isn't the one your system started, so my-drive can't trust its answers. |
+  | `NoProcessFd` | B | Your session's message bus can't name the program safely (that needs dbus 1.15.8 or dbus-broker 34, and Linux 6.5), so my-drive can't check it. |
+  | `TimedOut` | B | The check didn't finish in time: systemd or the message bus didn't answer. |
+  | `SystemBus(error)` | B | my-drive couldn't ask the system's message bus: {error} |
+  | `Bus(error)`, `Systemd(error)` | B | my-drive couldn't check it: {error} |
+  | `Internal(text)` | B | my-drive couldn't check it: {text} |
+  | `OtherBus` | B | my-drive couldn't check it: the check was made on another connection to the message bus. |
+  | any reason added later | B | my-drive couldn't check it: {the reason's own text} |
+
+  `NotActive` takes body B: a unit that is stopping or reloading is most often our own daemon on
+  its way out, and the page leaves by itself when the name changes owner. `{error}` is the bus's
+  or systemd's error as the window already words it for the other pages (its name and message).
+  The page's accessible description is the body followed by the detail line.
 - **A call the daemon refuses as not ours** (`io.github.dogusp.MyDrive.Error.NotAllowed`, which
   our installed window never gets): a dialog **my-drive's background service refused this** —
   "It accepts this only from the my-drive installed on this system. If you started this window
@@ -671,17 +734,75 @@ Storage card spans both columns. The page is then: identity line, status header,
 | Password store missing (2026-12-15) | warning | my-drive can't reach your password store | my-drive keeps your sign-in in your system's password store, and none is running. Start it, or log out and back in. | **Try again** |
 | Signed out, no folder yet (2026-12-15) | warning | You're signed out | Microsoft ended the sign-in for {email}. Sign in to continue. | **Sign in** |
 | Keyring locked, no folder yet (2026-12-15) | muted | Waiting for your keyring | Your sign-in is kept in your keyring, and it's locked. Unlock it to continue. | **Unlock** |
+| Signed out, saved sign-in of another account (2026-12-15) | warning | Sign in to keep syncing | The saved sign-in for {email} belongs to a different account, so my-drive stopped using it. Sign in to keep syncing; your files are safe. | Open folder, **Sign in** |
+| The same, no folder yet (2026-12-15) | warning | You're signed out | The saved sign-in for {email} belongs to a different account, so my-drive stopped using it. Sign in to continue. | **Sign in** |
+| Password store not answering (2026-12-15) | warning | my-drive can't reach your password store | my-drive keeps your sign-in in your system's password store, and it isn't answering. Try again, or log out and back in. | **Try again** |
+| Password store can't encrypt (2026-12-15) | warning | my-drive can't use your password store | The password store running here only takes sign-ins sent unencrypted, which other programs could read on the way, so my-drive won't use it. Switch to one that encrypts them, such as GNOME Keyring, KWallet or KeePassXC. | **Try again** |
+| No default keyring (2026-12-15) | warning | my-drive can't find your keyring | Your sign-in for {email} is kept in your password store's default keyring, and none is set. In the app that manages your passwords, make the keyring that holds it the default, then try again. | **Try again** |
+| OneDrive replaced (2026-12-15; accounts with a folder only) | warning | Your OneDrive was replaced | {email} now has a different OneDrive from the one {path} syncs with; your organisation may have recreated it. Syncing stopped to keep your files safe. Nothing was deleted. | Open folder, **Sync with the new OneDrive…** |
 
 The circle's fill is the matching tint (`successTint`, `accentTint`, `warningTint`; `subtle` for
 muted states).
 
-**Which state shows** (2026-12-15) when several hold: password store missing, then keyring
-locked, then signed out, before every other state but the two safety stops (Safety stop, OneDrive
-looks empty), which stay on screen until the user answers them: without the sign-in nothing else
-can be checked, but a stop that says what was not deleted is never hidden. **Try again** on "Password store missing" calls `CheckNow`; the daemon also retries by
-itself when a Secret Service appears on the bus. The rows "no folder yet" replace "Signed out" and
-"Keyring locked" for an account without a folder, whose wording would otherwise promise syncing
-and offer a folder that does not exist.
+**Which password store row shows** (2026-12-15), from what the store answered when the daemon
+last needed it (`crates/secrets`, ARCHITECTURE §8):
+
+| The store answered | Row |
+| --- | --- |
+| no Secret Service runs and none can be started (`NoService`) | Password store missing |
+| it went away, didn't answer within 25 seconds, refused, broke the protocol, the encrypted session failed, or another bus error (`ServiceVanished`, `TimedOut`, `Refused`, `Protocol`, `Crypto`, `Bus`); the daemon's own bus connection closed (`BusClosed`; the window then usually shows a connection page instead, §4.5) | Password store not answering |
+| only unencrypted sessions (`EncryptionUnsupported`) | Password store can't encrypt |
+| the keyring, or an item that may be ours, is locked (`Locked`); the store shows no keyring at all (`NoKeyring` with no collection: GNOME Keyring without one, or KeePassXC with its database closed, which looks the same) | Keyring locked (**Unlock** asks the store to unlock, or, with no keyring, to create one: KeePassXC then asks to open its database; a store that creates a new empty keyring has no sign-in in it, and the account then shows as signed out) |
+| keyrings exist but none is the default (`NoKeyring` with collections) | No default keyring |
+
+**Try again** on every one of these rows calls `CheckNow`; the daemon also tries again by itself
+when a Secret Service appears on the bus or a collection changes.
+
+**Signed out, and why.** Microsoft ending the sign-in (`sign_in_again`: expired, revoked, password
+changed, consent withdrawn) and a saved sign-in that names another account when it is renewed
+(`account_mismatch`, ARCHITECTURE §5) are the same state, `signed_out`, with the same action; only
+the detail differs, so the user is not told Microsoft did something it didn't. The other account's
+tokens are never used or stored; signing in again as {email} replaces the saved sign-in.
+
+**OneDrive replaced** (`drive_replaced`, 2026-12-15). The same person signed in (same user, and
+tenant for work or school), but `/me/drive` is another drive: an organisation that deleted and
+recreated the user's OneDrive. The daemon finds it on every start before any sync, on `CheckNow`
+and when a sign-in renews the account (ARCHITECTURE §5).
+- **An account with a folder** stops syncing, deletes nothing, and shows the row above; the sidebar
+  reads "Needs attention". The daemon keeps checking: if the organisation restores the old OneDrive
+  (the stored drive comes back), the state clears by itself and syncing resumes.
+- **An account without a folder** (setup not finished, every account in M1) takes the new drive
+  without asking: the daemon records the new drive in the account's identity and checks the
+  storage again; nothing shows but the new figures. Nothing has synced, so nothing can be confused.
+- **When it is found by the Sign in dialog** (§5.2's dialog, or the client ID dialog of §9.4), the
+  sign-in was the same person, so its tokens are stored; the dialog closes without the "Signed in"
+  toast, and the account page shows this state with focus on **Sync with the new OneDrive…**.
+- **Adding an account** that is already added, with a new drive, shows "Already added" (§7.3) as
+  always; the existing account's own check finds the new drive.
+
+**Sync with the new OneDrive…** opens a dialog (`dialogWidth`) titled **Sync with the new
+OneDrive?** — "my-drive will treat {path} as a new folder and merge it with the new OneDrive:
+nothing is deleted on either side, and files that differ are both kept. The {n} files in it will
+be uploaded to the new OneDrive. Folders you chose not to sync were on the old OneDrive, so every
+folder syncs." (the upload sentence only when the folder holds files; the last sentence only when
+folders were excluded) — **Cancel** (focused), **Sync with the new OneDrive**. The figures come
+from `PrepareAdoptDrive`, whose token names the new drive; if the drive changed again before the
+answer (restored, or replaced once more), the choice is refused, the dialog closes and the page
+shows the current state. On success the account starts its first sync with the new drive (a fresh
+base, ARCHITECTURE §6); toast "Syncing with the new OneDrive".
+
+The circle and icon of the new rows: Signed out (both) `warningTint`, `log-in`; the password store
+rows and No default keyring `warningTint`, `key-round`; OneDrive replaced `warningTint`,
+`cloud-exclamation-point`.
+
+**Which state shows** (2026-12-15) when several hold: the password store rows (missing, not
+answering, can't encrypt, no default keyring), then keyring locked, then signed out, then OneDrive
+replaced, before every other state but the two safety stops (Safety stop, OneDrive looks empty),
+which stay on screen until the user answers them: without the sign-in nothing else can be checked,
+without the right drive nothing may sync, but a stop that says what was not deleted is never
+hidden. **Try again** on the password store rows calls `CheckNow` (above). The rows "no folder
+yet" replace "Signed out" and "Keyring locked" for an account without a folder, whose wording would
+otherwise promise syncing and offer a folder that does not exist.
 
 Icons (Lucide, 2026-12-15, for the states M1 shows): `cloud` (not syncing yet, setup not
 finished), `log-in` (signed out), `key-round` (keyring locked, password store missing).
@@ -689,8 +810,8 @@ finished), `log-in` (signed out), `key-round` (keyring locked, password store mi
 **Sidebar state line** (`caption`, `muted`, never coloured): "OneDrive · up to date",
 "OneDrive · syncing 3 files", "OneDrive · paused", "OneDrive · waiting for network",
 "OneDrive · offline", "Needs attention" (safety stop, OneDrive looks empty, signed out, folder
-missing, disk full, password store missing), "OneDrive · waiting for keyring", "Setup not
-finished". The dot takes the state's colour from the table. The row's accessible name is "{name},
+missing, disk full, every password store row, no default keyring, OneDrive replaced), "OneDrive ·
+waiting for keyring", "Setup not finished". The dot takes the state's colour from the table. The row's accessible name is "{name},
 {provider}, {state}".
 
 **Sign in** opens a dialog (`dialogWidthWide`) titled **Sign in to {account}** with the Waiting,
@@ -746,16 +867,18 @@ is the recommended action.
 
 | Kind | Name | Caller | Carries |
 | --- | --- | --- | --- |
-| property | `AccountStatus(account)` | any | `{state, detail_values, last_checked, transfers: [{name, done, size, queued}], more_transfers}` |
-| property | `AccountStorage(account)` | any | `{used?, total?, level: normal\|nearly_full\|full\|over\|no_limit, updated_at?, checking, last_error?: offline\|throttled\|provider\|needs_sign_in\|keyring_locked\|no_secret_store}` (§5.5); `used` and `total` in bytes, `updated_at` the time of the last successful check; absent `used` means never checked |
+| property | `AccountStatus(account)` | any | `{state, detail_values, last_checked, transfers: [{name, done, size, queued}], more_transfers}`; with 2026-12-15's rows, `state` adds `no_default_keyring` and `drive_replaced`, `signed_out` carries `reason: ended\|account_mismatch`, and `secret_store_missing` carries `reason: not_running\|not_answering\|no_encryption` (§5.2) |
+| property | `AccountStorage(account)` | any | `{used?, total?, level: normal\|nearly_full\|full\|over\|no_limit, updated_at?, checking, last_error?: offline\|throttled\|provider\|needs_sign_in\|keyring_locked\|no_secret_store\|no_default_keyring\|drive_replaced}` (§5.5); `used` and `total` in bytes, `updated_at` the time of the last successful check; absent `used` means never checked |
 | method | `Pause(account)`, `Resume(account)` | any | |
 | method | `SyncAnyway(account)` | any | lets large transfers run on the metered network until the queue is empty |
 | method | `CheckNow(account)` | any | F5, "Check again" and the storage card's "Try again": checks the sign-in and the storage too; ignored while a check runs and within 30 seconds of the last one |
-| method | `UnlockKeyring()` | any | asks the Secret Service to unlock (its own prompt shows; one prompt at a time) |
-| method | `ReauthenticateAccount(account)` | own | starts a sign-in as in §7.8; `Failed{DifferentAccount{other_email}}` when the canonical identity (Graph `/me` id, plus the tenant id for work or school, plus the `/me/drive` id and drive type) differs from the stored one; the other account's tokens are discarded, never stored |
+| method | `UnlockKeyring()` | any | asks the Secret Service to unlock (its own prompt shows; one prompt at a time), or, when it shows no keyring at all, to create the default one (2026-12-15); never dismisses the prompt (§7.3) |
+| method | `ReauthenticateAccount(account)` | own | starts a sign-in as in §7.8; `Failed{DifferentAccount{other_email}}` when the canonical identity (Graph `/me` id, plus the tenant id for work or school, plus the `/me/drive` id and drive type) differs from the stored one; the other account's tokens are discarded, never stored. The same person with another drive (2026-12-15) is `Succeeded`: the tokens are stored and the account takes the `drive_replaced` state, or, without a folder, the new drive (§5.2) |
 | method | `LocateSyncRoot(account, path)` | own | `SameFolder` (resumes), `OtherFolder{file_count, check_token}`, or `Refused{reason}` |
 | method | `UseSyncRoot(account, check_token)` | own | after the dialog; the daemon repeats every check against the token's folder identity |
 | method | `DownloadAgain(account)` | own | re-checks the path, recreates it (0700), starts from an empty base |
+| method | `PrepareAdoptDrive(account)` (2026-12-15) | own | for **Sync with the new OneDrive…**: `{file_count, excluded_folders, drive_token}`, the token naming the new drive and bound to the connection; `NotReplaced` when the account is not in that state |
+| method | `AdoptReplacedDrive(account, drive_token)` (2026-12-15) | own | checks the drive again; `Ok` (the new drive is recorded, the exclusions dropped, a fresh base merged as ARCHITECTURE §6), `Changed` (the drive is no longer the one the token names; nothing done) |
 | method | `Activity(account, offset, limit ≤ 500)` | any | `[{kind, name, folder, time, page?}]`; signal `ActivityAdded(account)` |
 | method | `WatchLimitCommand()` | any | the command of §5.3, integers filled in by the daemon |
 | method | `OpenSyncRoot(account)` | any | opens the folder through the OpenURI portal's `OpenFile` with the folder's fd; without the portal, `xdg-open` on the sync folder |
@@ -801,8 +924,9 @@ written: the bar shows it, and OneDrive's own figure is the size.
 
 Reasons (`last_error`): `offline` "You're offline." · `provider` "Microsoft didn't answer." ·
 `throttled` "Microsoft asked my-drive to wait; it tries again by itself." · `needs_sign_in`,
-`keyring_locked`, `no_secret_store`: no reason (the status header says it and offers the action),
-so the line is "Last updated {when}." alone. **Try again** shows for `offline` and `provider` only,
+`keyring_locked`, `no_secret_store`, and from 2026-12-15 `no_default_keyring` and
+`drive_replaced` (the figure stays the old drive's until the user chooses): no reason (the status
+header says it and offers the action), so the line is "Last updated {when}." alone. **Try again** shows for `offline` and `provider` only,
 calls `CheckNow`, and reads "Checking…" (disabled) while `checking` is true. A routine refresh with
 a figure on screen changes nothing visible until it ends.
 
@@ -951,8 +1075,12 @@ holding:
 - Invalid text shows "That isn't a client ID. It looks like 1a2b3c4d-1a2b-1a2b-1a2b-1a2b3c4d5e6f."
   and disables **Sign in with browser** until fixed or cleared.
 
-Before the browser opens, the daemon checks the password store; if it is missing or stays locked,
-the matching state below shows instead, and no browser opens.
+Before the browser opens, the daemon checks the password store; if it is missing, not answering,
+can't encrypt, has no default keyring, or is locked or without a keyring and stays so, the matching
+state below shows instead, and no browser opens. The same states show if the store fails when the
+sign-in is saved after the browser: on **Unlock your keyring** and **Set up your keyring** the
+sign-in is saved once the keyring is open; on the error pages the new tokens are discarded and
+**Try again** starts a new sign-in.
 
 **Waiting.** Title **Continue in your browser**. Body: "A sign-in page from
 login.microsoftonline.com opened in your browser. Come back here when you're done." A spinner
@@ -969,6 +1097,32 @@ system's password store, and it is locked. Unlock it in the window your desktop 
 **Cancel**. If the user dismisses the unlock prompt: title **The keyring is still locked**, body
 "my-drive can't save your sign-in until it is unlocked.", **Try again** (primary), **Cancel**.
 
+**No keyring yet** (2026-12-15; the store shows no keyring at all: GNOME Keyring before its first
+keyring, KWallet without a wallet, KeePassXC with its database closed, which looks the same over
+the bus). The daemon asks the store to create its default keyring at once (ARCHITECTURE §8), and
+the store shows its own window: GNOME Keyring and KWallet ask for a new keyring's password,
+KeePassXC asks to open or create its database. Title **Set up your keyring**. Body: "my-drive
+keeps your sign-in in your system's password store, and it has no keyring open yet. Create one, or
+unlock your existing one, in the window your desktop opened." Spinner (accessible name "Waiting for
+your keyring"), **Cancel**. When the keyring exists, the flow goes on with no page of its own
+(the browser opens, or the sign-in is saved). If the user closes the store's window: title **No
+keyring is open**, body "my-drive can't save your sign-in until your password store has a keyring
+open.", **Try again** (primary), **Cancel**. If the store then says it has keyrings but none is
+the default, the "No default keyring" error below shows.
+
+**Cancel while the desktop's window is open** (2026-12-15). my-drive never closes the window the
+password store opened (it never sends `Prompt.Dismiss`): GNOME Keyring before version 51 crashes
+when an app dismisses its prompt, and takes the user's keyring down with it (ARCHITECTURE §8).
+So **Cancel** on **Unlock your keyring** and **Set up your keyring** stops my-drive waiting and
+returns to Ready, and the store's window stays until the user answers or closes it there. Whatever
+they answer there still counts for the store (a keyring unlocked or created there stays so), but
+this sign-in attempt is over: nothing of it is kept, and if the store saves the sign-in after all,
+the daemon deletes it again. Under **Cancel** on both pages, one line (`caption`, `muted`): "If you
+cancel, your desktop's window stays open; close it there." On GNOME the store's window is a
+modal of the shell, so **Cancel** is usually reached only after it; on Plasma and with KeePassXC
+it is a separate window. A second request while the window is open waits for it (one prompt at a
+time, §4.5); a store other than GNOME Keyring may show a second window.
+
 **Success.** No page of its own: the flow moves to the folder step, whose first line reads "Signed
 in as {email} · {personal account | work or school account}". If the window is not the active
 window at that moment (the user is still in the browser), it asks for the desktop's attention with
@@ -977,7 +1131,7 @@ never tries to take focus by itself.
 
 **The browser's reply page** (2026-12-15), served by the daemon's loopback listener once Microsoft
 sends the browser back. A static page: no script, no image, no font or style from anywhere else
-(headers `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'`,
+(headers `Content-Security-Policy: default-src 'none'; style-src 'sha256-…'` naming only the hash of the page's own style, ARCHITECTURE §5,
 `Cache-Control: no-store`, `Referrer-Policy: no-referrer`), `<meta name="color-scheme"
 content="light dark">`, the system's sans-serif font, a centred column 480 px wide, our `text`,
 `muted` and `surface` colours for light and dark (`prefers-color-scheme`), HTML title "my-drive".
@@ -990,12 +1144,50 @@ content="light dark">`, the system's sans-serif font, a centred column 480 px wi
 The page says nothing about the account: the window does, once the daemon has checked it.
 
 **Errors.** Same layout: a `statusCircle` with the state's icon (warning or danger tint), a title,
-a body, actions. A quiet **Show details** expander holds Microsoft's message and error code, in
-plain text, selectable, with **Copy details**.
+a body, actions. A quiet **Show details** expander holds the error's details, in plain text,
+selectable, with **Copy details**.
+
+**Every error has a code and details** (2026-12-15). The daemon sends each failure with a stable
+`code` (the same in every version: `crates/onedrive`'s `Error::code()` for Microsoft's side, the
+daemon's own codes below for the password store and this computer) and a `details` text: for an
+answer from Microsoft, Microsoft's code, `AADSTS` numbers, message, HTTP status, trace and
+correlation ids and time; for anything else, what failed and the system's error. The window shows
+`details` exactly, as plain text (§14); its first line is always "my-drive error: {code}", added
+by the daemon, so a copied report names the case even when Microsoft's text is long or missing.
+Nothing in `details` is a secret (no token, code, verifier or address with a query): the daemon
+builds it from fields that cannot hold one.
+
+**Which row shows** for each `code` (2026-12-15):
+
+| `code` | Row below |
+| --- | --- |
+| `no_secret_store` (with `reason`), `keyring_still_locked`, `no_keyring_open`, `no_default_keyring` | the password store rows; `keyring_still_locked` and `no_keyring_open` are the dismissed pages above |
+| `admin_consent_required` | Organisation must approve |
+| `blocked_by_policy` | Blocked by policy |
+| `cancelled_by_user` | Cancelled in the browser |
+| `timed_out` | Took too long |
+| `offline` | Offline |
+| `throttled` | Microsoft asked to wait |
+| `permissions_not_granted` | Permissions missing |
+| `already_added` | Already added (either row) |
+| `different_account` | Different account |
+| `no_drive` | No OneDrive |
+| `invalid_response` | Unreadable answer |
+| `local_failure` | Couldn't start |
+| `provider_error` | Any other |
+| `aborted` | none: the user cancelled here; the page returns to Ready |
+| `sign_in_again`, `account_mismatch`, `drive_replaced` | none at sign-in: they come from a saved sign-in, and show on the account page (§5.2); `drive_replaced` from the Sign in dialog is a success there (§5.2) |
+| any code the window doesn't know (a newer daemon) | Any other, with the body "my-drive ran into a problem it can't describe here. The details below say what it was." |
+
+Only `provider_error` uses the words "Microsoft answered with an error": a fault on this computer
+or in the password store never says Microsoft did it.
 
 | Error | Title | Body | Actions |
 | --- | --- | --- | --- |
-| No password store | my-drive needs a password store | To keep you signed in, my-drive stores a key in your system's password store (the Secret Service), and none is running. Install one of these, log out and back in, then try again: GNOME Keyring (`gnome-keyring`), KWallet (`kwalletd6`), or KeePassXC with its Secret Service integration turned on. | **Try again** |
+| No password store (`reason: not_running`) | my-drive needs a password store | To keep you signed in, my-drive stores a key in your system's password store (the Secret Service), and none is running. Install one of these, log out and back in, then try again: GNOME Keyring (`gnome-keyring`), KWallet (`kwalletd6`), or KeePassXC with its Secret Service integration turned on. | **Try again** |
+| Password store not answering (`reason: not_answering`, 2026-12-15) | my-drive couldn't use your password store | Your system's password store didn't answer as expected, so my-drive couldn't save your sign-in. Try again; if it keeps happening, log out and back in. | **Try again** |
+| Password store can't encrypt (`reason: no_encryption`, 2026-12-15) | Your password store can't take your sign-in safely | my-drive sends your sign-in to the password store only encrypted, and the one running here doesn't accept that: other programs could read an unencrypted one on its way. Use a password store that does, such as GNOME Keyring, KWallet or KeePassXC, then try again. | **Try again** |
+| No default keyring (2026-12-15) | Choose a default keyring | my-drive saves your sign-in in your password store's default keyring, and none is set. In the app that manages your passwords, make one of your keyrings the default, then try again. | **Try again** |
 | Organisation must approve | Your organisation has to approve my-drive | {Organisation} lets only approved apps reach work files. Ask your IT administrator to approve my-drive, or use a client ID of your own under Advanced. | **Copy a request for your administrator**, Try again; Advanced opens by itself |
 | Blocked by policy | Your organisation blocked this sign-in | Its rules don't allow signing in from this app or this device. Your IT administrator can tell you why; the details below help them. | Copy details, **Try again**; Advanced opens by itself |
 | Cancelled in the browser | Sign-in was cancelled | Nothing was changed. You can try again whenever you like. | **Try again** |
@@ -1005,7 +1197,28 @@ plain text, selectable, with **Copy details**.
 | Already added, setup not finished | This account is already added | {email} is already added; its setup isn't finished. | **Continue setup** |
 | No OneDrive (work or school, 2026-12-15) | This account has no OneDrive yet | Microsoft creates a work or school OneDrive the first time it is opened. Open OneDrive on the web once with {email}, then try again. If your organisation doesn't give you OneDrive, your IT administrator can tell you. | **Try again** |
 | Different account (signing in again only) | That's a different account | You signed in as {other}. Sign in as {email} to continue. | **Try again** |
-| Any other | Sign-in didn't work | Microsoft answered with an error. The details below say what it was. | Copy details, **Try again** |
+| Microsoft asked to wait (2026-12-15; `Retry-After` longer than the 5 minutes my-drive waits by itself) | Microsoft asked my-drive to wait | Microsoft is handling too many requests and asked my-drive to wait before signing in. Try again after {time}. ("Try again in a few minutes." when Microsoft gave no time) | **Try again** |
+| Permissions missing (2026-12-15) | my-drive didn't get the permissions it needs | The sign-in finished without permission to {what}. Try again and accept every permission my-drive asks for. If your organisation decides which permissions apps get, your IT administrator can grant them. | Copy details, **Try again** |
+| Unreadable answer (2026-12-15) | Sign-in didn't work | Microsoft's answer wasn't what my-drive expected. Try again; if it happens again, copy the details and report the problem. | Copy details, Report a problem, **Try again** |
+| Couldn't start (2026-12-15; `local_failure`) | Sign-in couldn't start | The problem is on this computer, not at Microsoft. Try again; if it happens again, copy the details and report the problem. | Copy details, Report a problem, **Try again** |
+| Any other (`provider_error` only) | Sign-in didn't work | Microsoft answered with an error. The details below say what it was. | Copy details, **Try again** |
+
+"{time}" (2026-12-15) is when Microsoft's wait ends, rounded up to the minute, in the system's 12
+or 24 hour clock: "10:24" today, "tomorrow at 10:24" otherwise (the wait is capped at a day,
+ARCHITECTURE §5). **Try again** is not disabled before then: a new attempt is throttled on its
+own, and Microsoft may have recovered.
+
+"{what}" names the missing permissions in plain words, from the `missing` list the daemon sends:
+`Files.ReadWrite.All` "read and change your files", `User.Read` "read your profile"; both: "read
+and change your files, and read your profile". The scope names themselves are in the details.
+
+**Report a problem** is a quiet link that opens the project's fixed issue address through the
+OpenURI portal, as in Settings › About (§9.5); its tooltip and accessible description are the
+address. It shows only on the two rows where the fault may be my-drive's own.
+
+A locally caused failure (`local_failure`) comes from opening the sign-in listener, the random
+number generator, or setting up the secure connection, all before the browser opens. Its details
+read "What failed: {the crate's fixed sentence}", "System error: {error}" and the OS error number.
 
 "{Organisation}" comes only from a structured field Microsoft returns (the organisation's display
 name), never parsed out of an error message; without it the sentence starts "Your organisation".
@@ -1120,12 +1333,12 @@ change (a polite live region).
 | --- | --- | --- | --- |
 | property | `Accounts` | any | `[{id, name, provider, kind: personal\|work, email, state, setup_finished}]` in the order the accounts were added (the sidebar's order); empty means first run; announced by invalidation only, since it carries e-mail addresses (§4.5) |
 | property | `Providers` | any | `[{id, display_name}]`; the provider step shows only with two or more |
-| method | `CheckSecretStore()` | any | `Available \| Locked \| Missing` |
+| method | `CheckSecretStore()` | any | `Available \| Locked \| NoKeyring \| NoDefaultKeyring \| Missing{reason: not_running\|not_answering\|no_encryption}` (2026-12-15; `NoKeyring`: the daemon will ask the store to create one) |
 | method | `BeginSignIn(provider, client_id?)` | own | a sign-in id; refuses a malformed client id; the client id is stored with the new account |
 | method | `CancelSignIn(id)` | own | |
-| signal | `SignInProgress(id, step)` | | `CheckingStore`, `WaitingForKeyring`, `BrowserOpened{host}`, `BrowserFailed`, `Succeeded{account_id}`, `Failed{error}` |
+| signal | `SignInProgress(id, step)` | | `CheckingStore`, `WaitingForKeyring`, `CreatingKeyring` (2026-12-15: **Set up your keyring**), `BrowserOpened{host}`, `BrowserFailed`, `Succeeded{account_id}`, `Failed{error}` |
 | method | `SignInAddress(id)` | own | the authorisation address for Copy (it holds the client id, PKCE challenge and state only; nothing pre-authenticated) |
-| enum | `SignInError` | | `NoSecretStore`, `KeyringStillLocked`, `AdminConsentRequired{organisation?, admin_consent_address?}` (address built from fixed parts, §7.3), `BlockedByPolicy`, `CancelledByUser`, `TimedOut`, `Offline`, `AlreadyAdded{account_id, path?}` (no path while setup isn't finished), `DifferentAccount{other_email}`, `NoDrive{email}` (a work or school account whose `/me/drive` does not exist yet; its tokens are discarded, never stored), `Provider{code, message}` (message shown as plain text) |
+| enum | `SignInError` (extended 2026-12-15) | | every variant is sent as `{code, details, …}`: `code` the stable code of §7.3's table, `details` the plain text for **Show details** (first line "my-drive error: {code}"). Variants: `NoSecretStore{reason: not_running\|not_answering\|no_encryption}` (`no_secret_store`), `KeyringStillLocked` (`keyring_still_locked`), `NoKeyringOpen` (`no_keyring_open`: the store's window to create one was closed), `NoDefaultKeyring` (`no_default_keyring`), `AdminConsentRequired{organisation?, admin_consent_address?}` (address built from fixed parts, §7.3), `BlockedByPolicy`, `CancelledByUser`, `TimedOut`, `Offline`, `Throttled{retry_at?}` (`throttled`; unix seconds, when Microsoft gave a time), `PermissionsNotGranted{missing: [scope]}`, `AlreadyAdded{account_id, path?}` (no path while setup isn't finished), `DifferentAccount{other_email}`, `NoDrive{email}` (a work or school account whose `/me/drive` does not exist yet; its tokens are discarded, never stored), `InvalidResponse` (`invalid_response`), `LocalFailure` (`local_failure`), `Provider` (`provider_error`; Microsoft's code and message are in `details`, shown as plain text). Codes not listed with a variant are the snake-case of its name (`admin_consent_required`, `blocked_by_policy`, `cancelled_by_user`, `timed_out`, `offline`, `permissions_not_granted`, `already_added`, `different_account`, `no_drive`). The window must accept a code it doesn't know (§7.3, "Which row shows") |
 | method | `ProposedSyncRoot(account)` | own | the default path (§7.4) |
 | method | `CheckSyncRoot(account, path)` | own | `New{check_token}`, `Empty{check_token}`, `HoldsFiles{count, check_token}`, `Link{target, then}`, `Refused{reason, detail, command?}`; `detail` is the other account's name or the file system type, `command` the Flatpak command |
 | method | `FinishSetup(account, check_token, excluded_folder_ids)` | own | repeats every check, creates the folder (0700) if needed, stores the selection, starts the sync; `Changed{result}` when the folder no longer matches the token |
@@ -1402,10 +1615,19 @@ in the daemon's memory zeroised.
 keyring is locked, the daemon asks the Secret Service to unlock it (one prompt at a time, §4.5) and
 the dialog shows title **Unlock your keyring**, body "my-drive needs your keyring unlocked to delete
 the sign-in. Unlock it in the window your desktop opened.", a spinner (accessible name "Waiting for
-your keyring") and **Cancel**, which leaves the account as it was. When the keyring stays locked or
-no password store is running, the dialog shows title **The sign-in couldn't be deleted**, body
-"{Your keyring is still locked. | No password store is running.} Try again, or remove {account}
-now: my-drive deletes its sign-in from the password store the next time it can reach it." Buttons
+your keyring") and **Cancel**, which leaves the account as it was. Under **Cancel**, the line of
+§7.3 (2026-12-15): "If you cancel, your desktop's window stays open; close it there." my-drive
+never closes the store's window (§7.3), and what the user answers there still counts: a keyring
+unlocked there stays unlocked, and a store that was asking to allow the deletion may still carry
+it out; the account then stays and shows as signed out, and signing out again finishes it. A store
+that shows no keyring at all (KeePassXC with its database closed) is handled the same way: the
+daemon asks it to open one and the dialog shows these texts. When the keyring stays locked or
+the password store can't be used, the dialog shows title **The sign-in couldn't be deleted**, body
+"{Your keyring is still locked. | No password store is running. | Your password store isn't
+answering. | Your password store has no default keyring.} Try again, or remove {account}
+now: my-drive deletes its sign-in from the password store the next time it can reach it." (the
+four sentences answer `KeyringStillLocked`, `NoSecretStore{not_running}`,
+`NoSecretStore{not_answering}` and `NoDefaultKeyring`, §9.7). Buttons
 **Cancel**, **Remove anyway** (quiet, danger), **Try again** (primary, focused). **Remove anyway**
 removes the account at once and the daemon keeps the account's id on a list of sign-ins to delete,
 which it works through whenever the store answers (at start, when a collection unlocks, when a
@@ -1480,7 +1702,7 @@ where the Qt version has one, otherwise check box. The tab row has role `PageTab
 | method | `CheckMoveTarget(account, parent_path)` | own | the results of `CheckSyncRoot` plus `TargetExists`, `IntoItself`; `Ok{target, check_token}` |
 | method | `MoveSyncRoot(account, check_token)` | own | repeats every check; `Changed`, `OtherDisk` (`EXDEV`), `Ok` |
 | method | `SetClientId(account, id?)` | own | starts a sign-in for that account; `DifferentAccount` as in §5.4 |
-| method | `SignOut(account, when_store_unreachable: refuse\|defer)` | own | cancels pending changes and any running sign-in for the account, deletes the key, removes only the engine's recorded temporary downloads whose identity matches. The account is marked "signing out" before the key is deleted and its record removed after, so a sign-out cut short finishes at the next start. With `refuse`: `Ok`, `KeyringStillLocked` or `NoSecretStore` (nothing changed). With `defer` (**Remove anyway**): `Ok` once the account is gone, its key deleted or queued for deletion (§9.4) |
+| method | `SignOut(account, when_store_unreachable: refuse\|defer)` | own | cancels pending changes and any running sign-in for the account, deletes the key, removes only the engine's recorded temporary downloads whose identity matches. The account is marked "signing out" before the key is deleted and its record removed after, so a sign-out cut short finishes at the next start. With `refuse`: `Ok`, `KeyringStillLocked`, `NoSecretStore{reason: not_running\|not_answering}` or (2026-12-15) `NoDefaultKeyring` (nothing changed; the four sentences of §9.4). With `defer` (**Remove anyway**): `Ok` once the account is gone, its key deleted or queued for deletion (§9.4) |
 | property | `AccountDetails(account)` | any | `{path?, kept_folders?, total_folders?, client_id: builtin\|own(id), unuploaded_changes?}`; the folder fields are absent while the account has no folder; storage is `AccountStorage` (§5.4) |
 | property | `RedirectUri` | any | for the client ID help |
 | method | `PrepareDiagnostics(include_names)` | own | a preview `{id, files: [{name, size, text}]}` |
@@ -1628,6 +1850,9 @@ page.
 | Conflict | {name} changed in two places | Both copies were kept in {folder}. | Review |
 | Conflicts (several) | {n} files changed in two places | Both copies of each were kept. | Review |
 | Signed out | Sign in to keep syncing | Microsoft ended the sign-in for {account}. Your files are safe. | Sign in |
+| Signed out, saved sign-in of another account (2026-12-15) | Sign in to keep syncing | The saved sign-in for {account} belongs to a different account. Your files are safe. | Sign in |
+| OneDrive replaced (2026-12-15) | Your OneDrive was replaced | Syncing stopped for {account}. Nothing was deleted. | Review |
+| Password store problem (2026-12-15: not running, not answering, can't encrypt, no default keyring) | my-drive can't reach your password store | {account} can't sync until it can. | Open my-drive |
 | Folder missing | Your OneDrive folder is missing | {path} isn't there. Nothing was deleted on OneDrive. | Open my-drive |
 | Disk full | The disk is full | {account} can't download more until there is space. | Open my-drive |
 | Files can't sync | {n} files can't sync | Open my-drive to see why and what to do. | Review |
@@ -1769,20 +1994,22 @@ design and stays, except the items marked **M1 only**; §15.10 says which milest
 
 **Icons M1 uses** (Lucide): the bundled `cloud-check`, `cloud-exclamation-point`, `cloud-off` and
 `unplug`, plus `cloud`, `log-in`, `key-round`, `shield-alert`, `triangle-alert`, `circle-alert`,
-`plus`, `settings`, `copy` and `chevron-right`.
+`plus`, `settings`, `copy`, `chevron-right` and (2026-12-15, for "Microsoft asked to wait")
+`clock`. The Not our service page uses the bundled `shield-exclamation-point`.
 
 **Sign-in error pages** (§7.3 says "the state's icon (warning or danger tint)"; exactly):
 
 | Error | Circle | Icon |
 | --- | --- | --- |
-| No password store, keyring still locked | `warningTint` | `key-round` |
-| Organisation must approve, blocked by policy | `warningTint` | `shield-alert` |
+| No password store (every reason), no default keyring, keyring still locked, no keyring open | `warningTint` | `key-round` |
+| Organisation must approve, blocked by policy, permissions missing | `warningTint` | `shield-alert` |
 | Different account | `warningTint` | `triangle-alert` |
 | No OneDrive | `warningTint` | `cloud-exclamation-point` |
 | Cancelled in the browser, took too long | `subtle` | `log-in` |
 | Offline | `subtle` | `cloud-off` |
+| Microsoft asked to wait | `subtle` | `clock` |
 | Already added | `subtle` | `cloud-check` |
-| Any other | `dangerTint` | `circle-alert` |
+| Unreadable answer, couldn't start, any other | `dangerTint` | `circle-alert` |
 
 **Light and dark**: M1 adds no colour. The storage bar's fills (`accent`, `warning`, `danger`) are
 5.1:1 or more against `surface` in both themes, above WCAG's 3:1 for graphics; the state words are
@@ -1822,9 +2049,14 @@ Choosing an account in the sidebar, Ctrl+1…9 or Ctrl+, while the flow shows le
 its state "Setup not finished", §2); the window selects it in the sidebar, shows its page and the
 toast "Signed in as {email}", and asks for attention if it is not the active window (§7.3).
 
-**Errors**: §7.3's table, with the icons of §15.1. **M1 only**: both "Already added" rows read
-title **This account is already added**, body "{email} is already added.", action **Show
-account**, which leaves the flow and shows that account. The new sign-in's tokens were discarded by
+**Keyring pages**: **Unlock your keyring**, **Set up your keyring** and their dismissed pages, with
+the line under **Cancel** (§7.3, 2026-12-15).
+
+**Errors**: §7.3's table, every row including those added on 2026-12-15 (the password store rows,
+no default keyring, Microsoft asked to wait, permissions missing, unreadable answer, couldn't start),
+with the icons of §15.1, each with **Show details** and the code and details of §7.3.
+**M1 only**: both "Already added" rows read title **This account is already added**, body
+"{email} is already added.", action **Show account**, which leaves the flow and shows that account. The new sign-in's tokens were discarded by
 the daemon; the existing account is untouched.
 
 **Closing the window** while the flow shows cancels a running attempt (the sign-in id belongs to
@@ -1842,8 +2074,12 @@ tooltip.
 | --- | --- | --- |
 | Setup not finished | `muted` | **M1 only**: "OneDrive · not syncing yet" |
 | Signed out | `warning` | "Needs attention" |
-| Keyring locked | `muted` | "OneDrive · waiting for keyring" |
-| Password store missing | `warning` | "Needs attention" |
+| Keyring locked (also a store that shows no keyring at all, §5.2) | `muted` | "OneDrive · waiting for keyring" |
+| Password store missing, not answering, can't encrypt (2026-12-15) | `warning` | "Needs attention" |
+| No default keyring (2026-12-15) | `warning` | "Needs attention" |
+
+M1 never shows "OneDrive replaced": its accounts have no folder, so they take a replaced drive
+without asking (§5.2).
 
 Accessible name of a row: "{name}, OneDrive, {second line}", for example "Personal, OneDrive, not
 syncing yet". The selected row follows the page.
@@ -1859,6 +2095,13 @@ folder). The header shows one of:
 | Signed out | `warningTint`, `log-in` | You're signed out | Microsoft ended the sign-in for {email}. Sign in to continue. | **Sign in** (the dialog of §5.2) |
 | Keyring locked | `subtle`, `key-round` | Waiting for your keyring | Your sign-in is kept in your keyring, and it's locked. Unlock it to continue. | **Unlock** |
 | Password store missing | `warningTint`, `key-round` | my-drive can't reach your password store | my-drive keeps your sign-in in your system's password store, and none is running. Start it, or log out and back in. | **Try again** |
+| Signed out, saved sign-in of another account (2026-12-15) | `warningTint`, `log-in` | You're signed out | The saved sign-in for {email} belongs to a different account, so my-drive stopped using it. Sign in to continue. | **Sign in** |
+| Password store not answering (2026-12-15) | `warningTint`, `key-round` | my-drive can't reach your password store | my-drive keeps your sign-in in your system's password store, and it isn't answering. Try again, or log out and back in. | **Try again** |
+| Password store can't encrypt (2026-12-15) | `warningTint`, `key-round` | my-drive can't use your password store | The password store running here only takes sign-ins sent unencrypted, which other programs could read on the way, so my-drive won't use it. Switch to one that encrypts them, such as GNOME Keyring, KWallet or KeePassXC. | **Try again** |
+| No default keyring (2026-12-15) | `warningTint`, `key-round` | my-drive can't find your keyring | Your sign-in for {email} is kept in your password store's default keyring, and none is set. In the app that manages your passwords, make the keyring that holds it the default, then try again. | **Try again** |
+
+The order when several hold, and which store answer gives which row, are §5.2's. **Try again**
+calls `CheckNow`.
 
 The Storage card shows every level and case of §5.5. F5 calls `CheckNow`. Ctrl+O does nothing
 (there is no folder) and is not listed. The page's accessible name is "{account}: {title}", for
@@ -1912,8 +2155,8 @@ then Settings; a toast, when shown, always last):
 | Welcome | Add account |
 | Sign in, Ready | Sign in with browser → Advanced → (open) Your own client ID → How to create one → Cancel setup |
 | Sign in, Waiting | Copy sign-in address → Cancel → Cancel setup |
-| Sign in, keyring states | the page's buttons in visual order (Cancel, then Try again when shown) → Cancel setup |
-| Sign in, errors | the actions in reading order → Show details → (open) Copy details → Cancel setup |
+| Sign in, keyring states | the page's buttons in visual order (Cancel, then Try again when shown) → Cancel setup (the line under Cancel is text, not a stop; it is Cancel's accessible description) |
+| Sign in, errors | the actions in reading order (Copy details, Report a problem when shown, then the primary) → Show details → (open) Copy details → Cancel setup |
 | Account page | the header's buttons → the Storage card's Try again (when shown) |
 | Settings › Accounts | the tab row → per card: Name → the Storage row's Try again (when shown) → Advanced → (open) Change… → Sign out |
 | Settings › About | the tab row → Source code → Report a problem |
@@ -1944,30 +2187,32 @@ pass. The rules of §4.5 apply (callers, broadcasts, bounds).
 | method | `Hello(nonce)`, `Prove(mac)` | any | the handshake that marks a Flatpak connection as ours | ARCHITECTURE §4 |
 | property | `Version` | any | the daemon's version (M0) | §9.5 |
 | property | `Providers` | any | one entry, OneDrive | §7.8 |
-| property | `Accounts` | any | `[{id, name, provider, kind, email, state, setup_finished}]`, order added; M1's states: `setup_not_finished`, `signed_out`, `keyring_locked`, `secret_store_missing`; invalidation only | §7.8 |
-| property | `AccountStatus(account)` | any | `{state, detail_values: {email}}`; no transfers in M1 | §5.4 |
+| property | `Accounts` | any | `[{id, name, provider, kind, email, state, setup_finished}]`, order added; M1's states: `setup_not_finished`, `signed_out`, `keyring_locked`, `secret_store_missing`, `no_default_keyring` (2026-12-15); invalidation only | §7.8 |
+| property | `AccountStatus(account)` | any | `{state, detail_values: {email}}`, plus `reason: ended\|account_mismatch` for `signed_out` and `reason: not_running\|not_answering\|no_encryption` for `secret_store_missing` (2026-12-15); no transfers in M1 | §5.2, §5.4 |
 | property | `AccountStorage(account)` | any | figures, level, freshness | §5.4, §5.5 |
 | property | `AccountDetails(account)` | any | `{client_id: builtin\|own(id)}`; no folder fields in M1 | §9.7 |
 | signal | `AccountChanged(account)` | | ids only | §5.4 |
 | method | `CheckNow(account)` | any | checks the sign-in and the storage | §5.4 |
-| method | `CheckSecretStore()` | any | `Available \| Locked \| Missing` | §7.8 |
-| method | `UnlockKeyring()` | any | one prompt at a time | §5.4 |
+| method | `CheckSecretStore()` | any | `Available \| Locked \| NoKeyring \| NoDefaultKeyring \| Missing{reason}` | §7.8 |
+| method | `UnlockKeyring()` | any | one prompt at a time; creates the default keyring when there is none; never dismisses a prompt | §5.4 |
 | method | `BeginSignIn(provider, client_id?)` | own | a sign-in id bound to the connection | §7.8 |
 | method | `CancelSignIn(id)` | own | | §7.8 |
 | method | `SignInAddress(id)` | own | for **Copy sign-in address** | §7.8 |
-| signal | `SignInProgress(id, step)` | unicast to own | `CheckingStore`, `WaitingForKeyring`, `BrowserOpened{host}`, `BrowserFailed`, `Succeeded{account_id}`, `Failed{SignInError}` (with `NoDrive`) | §7.8 |
-| method | `ReauthenticateAccount(account)` | own | a sign-in id; `Failed{DifferentAccount{other_email}}` | §5.4 |
+| signal | `SignInProgress(id, step)` | unicast to own | `CheckingStore`, `WaitingForKeyring`, `CreatingKeyring`, `BrowserOpened{host}`, `BrowserFailed`, `Succeeded{account_id}`, `Failed{SignInError}`: every error as `{code, details, …}`, with the variants of §7.8 (2026-12-15: `NoSecretStore{reason}`, `NoKeyringOpen`, `NoDefaultKeyring`, `Throttled{retry_at?}`, `PermissionsNotGranted{missing}`, `InvalidResponse`, `LocalFailure`, besides `NoDrive` and the rest) | §7.3, §7.8 |
+| method | `ReauthenticateAccount(account)` | own | a sign-in id; `Failed{DifferentAccount{other_email}}`; a replaced drive is taken without asking, since M1's accounts have no folder | §5.2, §5.4 |
 | method | `SetClientId(account, id?)` | own | a sign-in id; the ID is replaced only when it succeeds as the same account | §9.7 |
 | property | `RedirectUri` | any | for the client ID dialogs | §9.7 |
 | method | `RenameAccount(account, name)` | own | `Invalid{reason}` | §9.7 |
-| method | `SignOut(account, when_store_unreachable: refuse\|defer)` | own | `Ok`, `KeyringStillLocked`, `NoSecretStore` | §9.7 |
+| method | `SignOut(account, when_store_unreachable: refuse\|defer)` | own | `Ok`, `KeyringStillLocked`, `NoSecretStore{reason: not_running\|not_answering}`, `NoDefaultKeyring` | §9.4, §9.7 |
 | method | `ReportView(account?, page, focused)` | own | M1's pages: `welcome`, `add_account`, `account`, `settings`; drives the storage refresh of §5.5 | §4.5 |
 | signal | `Quitting` | | the window closes (§4.5) | §4.5 |
 
 The daemon also keeps, for M1: the Secret Service item per account labelled "my-drive: OneDrive
 sign-in for {email}" (§9.4); the list of sign-ins to delete when the store answers again (§9.4);
-the account's canonical identity from its first sign-in (§2); and its name ("Personal", the
-organisation's name, "Work", with " 2" when taken, §2).
+the account's canonical identity from its first sign-in (§2), whose drive it replaces when the
+same person's OneDrive was recreated (§5.2: M1's accounts have no folder, so this is taken without
+asking and logged); and its name ("Personal", the organisation's name, "Work", with " 2" when
+taken, §2).
 
 ### 15.9 What the window serves
 

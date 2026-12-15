@@ -36,14 +36,15 @@ and the CLI never touch the state database or a provider: everything goes throug
 Cargo.toml                 workspace
 crates/
   drive-model/             plain types: Account, Item (file/folder), ItemId, Revision, Hash… (no I/O)
-  auth/                    OAuth 2.0 (code + PKCE, loopback redirect; device code for headless), token refresh, Secret Service
+  auth/                    provider-neutral sign-in pieces, when Google Drive needs them (phase 2; §5, "The sign-in code")
   remote/                  the Remote trait every provider implements (§5)
-  onedrive/                Microsoft Graph drive client
+  onedrive/                Microsoft Graph drive client and Microsoft sign-in (code + PKCE, loopback redirect, device code, refresh)
   gdrive/                  Google Drive API v3 client (phase 2)
   local/                   the local side: scanning, inotify watching, hashing
   state/                   SQLite: the last synced state of every item on both sides
   sync/                    the sync engine: compare, plan, execute, conflicts (§6)
-  desktop/                 freedesktop integration: trash, notifications, portals, the tray icon, inhibit, network (§8)
+  desktop/                 freedesktop integration: trash, notifications, portals (the sign-in browser), the tray icon, inhibit, network (§8)
+  secrets/                 refresh tokens in the Secret Service: our own client of its D-Bus API (§8)
   ipc/                     the D-Bus interface (zbus): types and proxies shared by daemon, window and CLI
   log/                     logging for daemon, window and CLI: the filter and the escaping, capped formatter (§12)
   core/                    the engine host: accounts, scheduling, commands in, events out
@@ -100,7 +101,8 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
   `Hello(caller_nonce)`, the daemon answers with its own nonce and HMAC-SHA256(token, "daemon" ‖
   both nonces ‖ both unique names), which the caller checks, and the caller then calls
   `Prove(HMAC-SHA256(token, "caller" ‖ the same))`, which marks that connection as ours. Both sides
-  learn that the other holds the token, and whoever owns the name learns nothing it can replay. The bus proxy is the first boundary there (other apps cannot see our name
+  learn that the other holds the token, and whoever owns the name learns nothing it can replay.
+  The bus proxy is the first boundary there (other apps cannot see our name
   without `--talk-name`); apps with `--socket=session-bus` that cannot present the token are
   refused. "Own window and CLI" means, natively, that the caller's executable is one of our
   installed binaries, and in the Flatpak a connection that presented the token: a guard against
@@ -119,7 +121,8 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
   lists and pages have a maximum length, ids are checked for shape and for belonging to the caller's
   account, choices are enums, names are trimmed and have no control or bidirectional characters,
   paths are UTF-8 and at most `PATH_MAX`. The sign-in browser is opened by the daemon through the
-  OpenURI portal, never as its own child process (that would inherit the unit's sandbox and die with
+  OpenURI portal, or where there is none through `xdg-open` in a transient systemd unit of its own
+  (§8), never as its own plain child process (that would inherit the unit's sandbox and die with
   the daemon); the window never opens a URL or path it received without showing it first.
 - **One daemon per user:** owning the bus name is the lock. Another unsandboxed program of the same
   user could own the name first; D-Bus cannot defend against that, so a daemon that finds the name
@@ -141,23 +144,128 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
   when `NameOwnerChanged` says the owner changed. Natively the daemon is not dumpable (§12), so its
   `/proc/<pid>/exe`, namespaces and root cannot be read even by the same user; the check asks the
   user's systemd manager instead, with the owner's `ProcessFD` from `GetConnectionCredentials`:
-  `GetUnitByPIDFD` (systemd 253 and later) must name `my-drived.service` with `Transient=no`, and
-  its `FragmentPath` and every one of its `DropInPaths` must be root-owned files in the system's
-  unit folders (`/usr/lib/systemd/user`, `/usr/local/lib/systemd/user`, `/etc/systemd/user`), so
-  neither a unit nor a drop-in the user or another program wrote can replace what runs. Every
-  failure to read, every `EACCES` or `ENOENT`, and a session without a systemd user manager mean
-  "not ours": the check fails closed, and the window and the CLI then show the daemon's status but
-  refuse to sign in or send anything else, and say why. In the Flatpak the window cannot see another
-  sandbox's cgroup or processes, so the token proves the owner instead: the handshake above is
-  mutual, and the daemon's answer to the window's nonce shows it holds the token, which only our
-  app's sandboxes can read. What this defends against: the bus proxy already keeps filtered apps
-  away from our name, and a program that can own it anyway (an unsandboxed one, or an app with
-  `--socket=session-bus` or write access to home) can also read the token and the user's files, so
-  it is out of scope; the check catches stray programs that happen to own the name and makes sure
-  nothing secret goes to them. A squatter gets nothing but the read-only version, which the window
-  shows only if it looks like a version. The daemon's own checks of its callers (above) fail closed
-  the same way: a caller that made itself non-dumpable, so its namespaces or `/.flatpak-info` cannot
-  be read, is not treated as ours.
+  `GetUnitByPIDFD` (systemd 253 and later) must name `my-drived.service`, not transient, active,
+  with the owner as its main process, and its `FragmentPath` and every one of its `DropInPaths`
+  must be root-owned files in the system's unit folders (`/usr/lib/systemd/user`,
+  `/usr/local/lib/systemd/user`, `/etc/systemd/user`). A unit file or drop-in the user wrote is
+  therefore refused; what a program of the same user can still do is listed under "Out of scope"
+  below. Every failure to read, every `EACCES` or `ENOENT`, and a session without a systemd user
+  manager mean "not ours": the check fails closed, and the window then sends the owner nothing and
+  says why (`docs/DESIGN.md` §4.5). In the Flatpak the window cannot see another sandbox's cgroup or
+  processes, so the token proves the owner instead: the handshake above is mutual, and the daemon's
+  answer to the window's nonce shows it holds the token, which only our app's sandboxes can read.
+  What this defends against: the bus proxy already keeps filtered apps away from our name, and a
+  program that can own it anyway (an unsandboxed one, or an app with `--socket=session-bus` or
+  write access to home) can also read the token and the user's files, so it is out of scope; the
+  check catches stray programs that happen to own the name and makes sure nothing secret goes to
+  them. The daemon's own checks of its callers (above) fail closed the same way: a caller that made
+  itself non-dumpable, so its namespaces or `/.flatpak-info` cannot be read, is not treated as ours.
+
+  **How it is built** (`crates/ipc`, `OwnerCheck`; decided 2026-12-15 with M1, hardened the same
+  day after the security and code reviews):
+  - **Nothing reaches an unchecked owner, not even `Version`.** Starting the daemon is
+    `StartServiceByName`, which only the bus answers; then the check; then the version read,
+    addressed to the checked unique name. A squatter receives no call at all. When the bus answers
+    `ServiceUnknown`, `NameHasOwner` and `ListActivatableNames` decide: an owner is a daemon started
+    without a service file (dbus-daemon looks for the file first), an activatable name means the
+    start failed (dbus-broker's answer for a unit that failed), anything else nothing installed. A
+    start that failed while the name has an owner by then says nothing of that owner (the bus alone
+    answered), so the owner is checked and read like any other. `DaemonClient` is the one way to
+    call the daemon: `clippy.toml` refuses `DaemonProxy::new` and `DaemonProxy::builder` outside
+    `DaemonClient::proxy`, and the tests of the interface itself mark each use.
+  - **The user manager is believed only once the system vouches for it.** The session bus lets any
+    program of the user own `org.freedesktop.systemd1` where systemd does not, so its answers are
+    not taken on the name alone. The check resolves the name's owner (`GetNameOwner`), takes its
+    credentials (our own uid, a `ProcessFD` required) and the pid of that pidfd (the `Pid:` line of
+    `/proc/self/fdinfo/<fd>`); then, on the **system** bus, where only root may own
+    `org.freedesktop.systemd1`, it requires that name's owner to run as uid 0, asks it
+    `GetUnitByPIDFD` with the session manager's pidfd, and requires `user@<uid>.service` whose
+    `MainPID` is that pid. Every question goes to the checked unique names, with `NO_AUTO_START`,
+    never to the well-known name; the vouched-for manager is kept with the checked owner and asked
+    again only when it changes. systemd is asked on the session bus, not on its private socket:
+    activation through `SystemdService=` already needs a bus that systemd runs with, and the manager
+    answering there is the one that started the unit.
+  - **The unit must be running the owner.** `ActiveState` must be `active` (while it is
+    `activating`, which a `Type=dbus` unit is until the bus has seen its name taken, the check asks
+    again every 50 ms within its bound), and the unit's `MainPID` must be the owner's pid. Being in
+    the unit's cgroup is not enough: a program of the same user can write its pid to the unit's
+    `cgroup.procs`.
+  - **Bounds.** The whole check has 5 seconds (`OwnerCheck::check`; when they run out the window
+    says "my-drive couldn't check it"); the version read that follows has the window's own limit
+    (10 seconds). `connect` and `connect_on` are bounded as a whole to 25 seconds, the bus's own
+    activation timeout.
+  - **Errors, each a reason the window names** (DESIGN §4.5): no `ProcessFD`, another user, no unit
+    for the process (`NoUnitForPID`), another unit, a transient one, a unit not active, an owner
+    that is not the unit's main process, no unit file, the unit gone while asked, an untrusted file
+    (with its path), no systemd manager on the bus, a manager the system does not vouch for, the
+    system bus unreachable, systemd too old (`UnknownMethod` for `GetUnitByPIDFD`), the check out of
+    time, any other systemd error. A process gone while asked (`UnixProcessIdUnknown`,
+    `NoSuchProcess`) means the daemon is not running. Every other failure, the bus's own included,
+    is "Not our service" with "my-drive couldn't check it", never "isn't answering": the owner was
+    asked nothing. The checked owner is kept per connection by its unique name, which a bus never
+    gives out twice, and carries the bus's id (`GetId`, the server GUID): `check` and
+    `DaemonClient::new` refuse an owner checked on another bus.
+  - **What "root-owned file in the folders" means.** The path systemd names must be absolute and
+    lexically normal (no `.`, `..` or doubled `/`) and lie inside one of the three folders. It is
+    then walked from `/`, one component at a time with `lstat`, following symbolic links (at most
+    40) and judging every step: each folder, link and the file itself owned by root, and no folder
+    or file writable by group or others, except a folder with the sticky bit (as NixOS's
+    `/nix/store`, whose entries only their owner can change). The walk must end on a regular file
+    it judged; a link that ends on a folder (`/`, `.`, `..`) is refused. A link's own mode is never
+    used (Linux ignores it). The walk runs in `spawn_blocking`; any I/O error is a refusal. A user's
+    own `~/.config/systemd/user/my-drived.service` or `my-drived.service.d/` is therefore refused,
+    by design: a drop-in the user can write changes `ExecStart=`. Overrides go in
+    `/etc/systemd/user/my-drived.service.d/`.
+  - **Out of scope: programs of the same user.** The check makes sure the owner is the unit the
+    system installed, as systemd describes it now; it does not make the user's own account
+    trustworthy. A program running unsandboxed as the user can still:
+    - write a drop-in to `~/.config/systemd/user/my-drived.service.d/`, `systemctl --user
+      daemon-reload`, start the unit, then remove the drop-in and reload again: the running process
+      came from the drop-in, but `DropInPaths` no longer names it. Comparing the unit's
+      `ExecMainStartTimestamp` with the manager's last reload would catch this; it is a possible
+      later hardening, not built now.
+    - move its own process into the unit's cgroup (`cgroup.procs`): closed, since the owner must be
+      the unit's `MainPID`.
+    - change the manager's environment (`systemctl --user set-environment`, `environment.d`), and so
+      what runs inside the trusted unit (`LD_PRELOAD`, `PATH`).
+    The check also does not look at `ExecStart=`: a root-owned unit file is trusted as root wrote
+    it, wherever it points. DEVELOPMENT.md's recipe for running the build tree's daemon as the
+    checked unit relies on that, and is a development-only setup removed afterwards.
+  - **Consequences.** A distribution without systemd, or a session without a systemd user manager
+    (a container, a hand-started `dbus-run-session`), is refused for now (the check fails closed):
+    the window shows "This session has no systemd user manager, so my-drive can't check it." The
+    `.rpm` and `.deb` install the unit to `/usr/lib/systemd/user` (packaging/README.md); an install
+    by hand under `/usr/local` uses `/usr/local/lib/systemd/user`.
+  - **Without a systemd user manager: a proposed fallback** (2026-12-15, from the security review,
+    not adopted). Accept an owner that runs as our uid, has a `ProcessFD`, whose `NSpid:` in its
+    fdinfo has a single entry (so it is in our pid namespace, not in a sandbox's), and that carries
+    no confining snap or AppArmor label; the window would say that a weaker check was used. It is
+    adopted only after it has been proven against a real Flatpak squatter started with
+    `--own-name=io.github.dogusp.MyDrive`: the open question is which process and pid namespace
+    `xdg-dbus-proxy` makes the bus report for such an owner. ROADMAP lists it under "Decisions still
+    to make".
+  - **For development only** (decided 2026-12-15): a daemon run from the build tree
+    (`target/debug/my-drived`, by hand or by the build-tree activation file in DEVELOPMENT.md) is
+    refused like any other, because it is not the installed unit. A window or CLI built with
+    **both** debug assertions and the non-default cargo feature `dev-unchecked-daemon`, and started
+    with `MY_DRIVE_DEV_UNCHECKED_DAEMON=1` (exactly `1`), skips the check, logs a warning that it
+    did, and pins to whoever owns the name. Two locks, because packagers can turn debug assertions
+    on in a release build; without either, there is no code for the bypass, and a program that sees
+    the variable logs that it ignores it and checks as always (CI runs the owner check's tests in
+    release with the feature on, and fails when a shipped program's normal build enables it). The
+    variable is read once from the process's own environment at start: only whoever starts the
+    program can set it, and nothing on the bus can change it later.
+  - **Tests** use a fake systemd on their private buses (`my-drive-test-bus`'s `FakeSystemd`, with a
+    unit folder the test owns) and a second private bus standing in for the system bus, whose fake
+    system manager vouches for the first; never the bypass. The constructors that trust a test's
+    folders and buses (`OwnerCheck::systemd_trusting`, `OwnerCheck::with_timeout`,
+    `UnitFiles::trusting`, `SystemBus::at`) exist only with the `test-support` feature, which only
+    dev-dependencies enable. The real path (the session and system buses, the real managers) is run
+    in the systemd desktop test (`tools/desktop-tests`).
+  - **The Flatpak handshake** (`Hello`/`Prove` above) is not built yet; it lands with the Flatpak
+    (ROADMAP), when its open details are settled: the token file's name, the nonce length, the
+    exact, length-prefixed byte layout of each HMAC input, the D-Bus signatures and error names,
+    how the window knows it runs sandboxed, and the `hmac` and `sha2` crates it needs.
 - **Threads:** the daemon is a Tokio runtime. In the window, Qt's main thread draws; a Tokio thread
   holds the D-Bus proxy and delivers its signals to the Qt thread with `qt_thread().queue`.
 
@@ -250,6 +358,117 @@ expire after seven days; the settings page says so.
 (`rustls-platform-verifier`, so corporate proxies with their own root work), with no switch that
 turns verification off. `Authorization` is never sent after a redirect to another host (download
 URLs live on other hosts). The only plain HTTP is the loopback sign-in listener.
+
+**The sign-in code** (`crates/onedrive`, decided 2026-12-15 with M1):
+- **Where it lives.** Microsoft sign-in is in `crates/onedrive` with the Graph client, not in a
+  separate `auth/` crate: everything in it is Microsoft's (the authority, the `AADSTS` codes, the
+  ID token's `tid`, the device code hosts). The parts that are not (PKCE, the loopback listener,
+  the secret types) move to `crates/auth` when Google Drive needs them; until then a crate with
+  one user would only add an interface to keep stable. The crate has no Qt, D-Bus or Secret
+  Service: the daemon opens the browser, stores the refresh token and compares identities.
+- **Scopes:** `openid profile offline_access User.Read Files.ReadWrite.All`. `openid` gives the
+  ID token, whose `tid` tells a personal account (Microsoft's consumer tenant
+  `9188040d-6c67-4c5b-b112-36a304b66dad`) from a work or school one and gives the organisation's
+  tenant id from a structured field; `profile` makes Microsoft put the user's object id (`oid`)
+  in it (corrected 2026-12-15 after review: without `profile` the claim may be missing). `oid` is
+  required and compared for work and school accounts; a personal account's ID token may leave it
+  out, and its identity is then Graph's `/me` alone. The ID token comes straight from the token
+  endpoint over TLS in answer to our own request, so its signature is not checked (OpenID Connect
+  Core §3.1.3.7); its audience, issuer and tenant are. The granted scopes are checked when the
+  token answer carries `scope` (Microsoft's v2 endpoint always sends it): a token that lacks
+  `User.Read` or `Files.ReadWrite.All` is refused at sign-in rather than failing on every later
+  call, and at a refresh it stops the session (only a new sign-in asks for consent again). An
+  answer without `scope` is accepted as granting what was asked (RFC 6749 §5.1: `scope` may be
+  left out when it equals the request); a missing permission then shows as Graph's `403` on the
+  first call that needs it.
+- **The loopback listener** binds `127.0.0.1` on a free port and `::1` on the same one; when
+  `::1` has that port taken by someone else, another port is tried (16 times), because a browser
+  that resolves `localhost` to `::1` would hand the code to that program; without IPv6 on the
+  machine `127.0.0.1` alone is used. It answers only a `GET /` whose `Host` names it and whose
+  `state` matches, with a `code` or an `error`; a request has 10 seconds and 8 KiB for its head.
+  The redirect counts the moment its request is read and checked, before the reply page is
+  written, and that connection is never closed to make room (corrected 2026-12-15 after the
+  security review, which showed a flood of connections could close it first). 32 connections at
+  most are served; a new one closes the oldest still sending its request, then the oldest
+  answering an ignored one, so idle connections cannot lock the browser out. Its pages follow DESIGN §7.3, with a `Content-Security-Policy` that
+  allows only the hash of the page's own style (stricter than `'unsafe-inline'`).
+- **What the browser's error says:** the redirect carries only `error` and `error_description`,
+  so the `AADSTS` number is read from the very start of the description (`AADSTS65001:`) and used
+  only to pick the error row; the token endpoint's structured `error_codes` are used where they
+  exist. Organisation approval: `90094`, `90095`, `900941`, and never for a personal account (no
+  organisation to approve anything); blocked by policy: `50097`, `50105`, `53000`–`53004`,
+  `530003`, `530032`. `65001` ("not consented") is not an administrator's matter: a user who may
+  consent is asked again by signing in, so at a refresh it is "sign in again" and elsewhere
+  Microsoft's error as it is (corrected 2026-12-15 after review). The tenant id and organisation
+  name are never taken from text: on a first sign-in Microsoft gives neither; at a refresh the
+  tenant comes from the session's account and the name from the stored identity (Graph's
+  `organization.displayName`). Every error has a stable code (`Error::code`) for the D-Bus
+  interface and logs, and a "Show details" text (`Error::details_text`), Microsoft's answer when
+  there is one.
+- **Device codes:** the verification address is accepted only as exactly one of Microsoft's
+  known addresses, host and path: `https://microsoft.com/devicelogin` and `/link` (with or
+  without `www.`), `https://login.microsoftonline.com/common/oauth2/deviceauth` and the same on
+  `login.microsoft.com`; no user name, port, query or fragment (tightened 2026-12-15 after the
+  security review: the address is shown for the user to type, and any other path on a Microsoft
+  host could be an open redirect). Microsoft's `message` text is never shown. A poll that cannot
+  connect (nothing was sent) is skipped and polling goes on until the code expires; errors of
+  the device code request itself are classified on their own.
+- **Identity, canonical form:** personal user ids and personal drive ids lowercase and padded
+  to 16 digits (Graph returns the same personal id in either case and sometimes without its
+  leading zero); work user ids (GUIDs) lowercase; work drive ids (`b!…`) kept exactly. A work
+  account's Graph user must be the ID token's `oid`, and the drive type must match the account
+  kind (`personal`, `business`). The same user with another drive (an organisation that
+  recreated the user's OneDrive) is its own error, `DriveReplaced`, not "different account";
+  either way nothing syncs. The organisation's name is only shown: any failure reading it (other
+  than "sign in again") leaves it out instead of failing the identity. Quota is kept raw.
+- **No OneDrive:** `/me/drive` answering `404` is "No OneDrive" for every account; for a work
+  or school account so are `403` with Graph's code `accessDenied` (the organisation gives the
+  user no OneDrive) and `400` with Graph's code `BadRequest` (no SharePoint Online licence: our
+  request is fixed and valid, so a `400` cannot be about it). They are told apart by status and
+  `error.code`, never by the message (decided 2026-12-15). Microsoft does not document these
+  answers for this case: the live tests with the work test account must confirm them, and the
+  fixtures change if they differ.
+- **Refresh:** a `Session` renews the access token five minutes before it expires (halfway for
+  short lifetimes), refreshes once on `401` (concurrent `401`s share one refresh), and hands each
+  rotated refresh token to the caller before using it. The tokens of a sign-in carry the client
+  that got them, so a session cannot be built with another client; a stored refresh token is
+  used only with the client id stored with it (otherwise "sign in again"). Every refresh's ID
+  token must name the session's account (tenant, and `oid` when both sides have one); one that
+  names another account is refused (`AccountMismatch`) and its tokens are not used or stored.
+  For a personal account the ID token can only show the consumer tenant, so the daemon reads the
+  identity from Graph and compares it with the stored one on every start, before any sync. A
+  refresh answer that asking again cannot change (`invalid_grant`, `interaction_required`,
+  admin consent, policy, `invalid_client` and the other OAuth client errors, missing scopes, an
+  account mismatch) stops the session: later calls return the same error without asking
+  Microsoft again. Offline and throttled refreshes are tried again (decided 2026-12-15 after
+  review).
+- **Throttling:** `429` and `503` wait `Retry-After` (seconds or an HTTP date, capped at a day),
+  but at least the back-off step and at least a second, so `Retry-After: 0` cannot make a tight
+  loop; without it they back off with full jitter (1 s doubling to 32 s); `500`, `502`, `504` and
+  connection errors of reads back off too; four attempts at most. A wait of up to five minutes
+  applies to every request of the same account; a longer one is returned at once as `Throttled`
+  for the caller to schedule, and the account's other requests wait five minutes at most, never
+  the whole of it (corrected 2026-12-15 after the security review: a `Retry-After` of years used to
+  freeze every later call). Throttling is per account (Graph and the token endpoint each) and per
+  sign-in attempt, so one account's `429` never holds up another account's refresh or a new
+  sign-in. At most four Graph requests per account are in flight. `POST`s are never repeated after
+  a transport error (a code works once). Each request has 60 seconds to finish; file transfers
+  (M3) set their own limits.
+- **TLS:** rustls with the aws-lc-rs provider (rustls's default, with post-quantum hybrid key
+  exchange; rustls 0.23.48 deprecated its *ring* provider for lacking it) and
+  `rustls-platform-verifier`; redirects are not followed; proxies come from the environment.
+- **Test addresses, never in a shipped program:** the fake server's addresses can be given only
+  through a `test-endpoints` feature that this crate's own dev-dependency enables. Cargo does not
+  carry dev-dependency features into normal builds; test builds of the whole workspace do unify
+  them (once the daemon depends on this crate, its test binaries have the feature too, which ships
+  nothing). CI fails when a normal build of `my-drived` or `my-drive` enables it (`cargo tree`), and
+  it accepts only plain HTTP to `127.0.0.1`, `::1` or `localhost`. An earlier `compile_error!` for
+  builds without debug assertions was removed (2026-12-15): it broke `cargo test --release` and the
+  distributions' `%check`, which build tests in release mode.
+- **Secrets in memory:** tokens, codes, verifiers and device codes are `secrecy` types (zeroised,
+  redacted `Debug`), copied in at their exact size with the string they came from wiped; request bodies and the `Authorization` header are handed to the HTTP client
+  in buffers wiped when it drops them; response bodies are read into zeroising buffers capped at
+  1 MiB. Buffers inside hyper and rustls are beyond our reach.
 
 **Later:** Dropbox, Box, Nextcloud/WebDAV, others, each as one more `Remote`.
 
@@ -407,9 +626,8 @@ Everything goes through freedesktop standards, and through the portal when runni
   - **The trade-off, accepted:** in Flatpak, `--talk-name=org.freedesktop.secrets` lets the app
     reach the whole unlocked keyring, not only its own items, where the Secret portal would isolate
     it. The code searches only items with our schema attribute, talks to the Secret Service over an
-    encrypted (Diffie-Hellman) session, and forces the secrets crate to its D-Bus backend (some,
-    such as `oo7`, pick the portal-backed file inside a sandbox on their own; checked when
-    implemented).
+    encrypted (Diffie-Hellman) session, and speaks only the D-Bus API (our own client, below;
+    crates such as `oo7` pick a portal-backed file inside a sandbox on their own).
   - **No Secret Service** (some tiling setups, a machine without a desktop): sign-in stops with a
     clear message naming the packages that provide one. A session without a desktop works when a
     Secret Service runs in it and is unlocked, for example GNOME Keyring unlocked by PAM at an SSH
@@ -417,7 +635,151 @@ Everything goes through freedesktop standards, and through the portal when runni
     a second store (such as `systemd-creds`), which is the owner's decision (ROADMAP).
   - **Locked keyring** (the daemon started before the user unlocked it): the daemon waits for the
     collection's `Locked` property to change and then continues; it never asks the user to sign in
-    again because of it.
+    again because of it. "Locked" covers what each service shows of it (decided 2026-12-15, after
+    review): GNOME Keyring lists a locked keyring's items as locked, and of a keyring it loaded
+    from disk locked it shows only hashed attributes and a generic schema; KeePassXC shows nothing
+    of a locked database; the spec and KWallet allow single items to be locked. So a search that
+    finds nothing unlocked while the default collection is locked, or while an item that may be
+    ours is locked, answers `Locked`, never "no token" (which would send the user to sign in
+    again). A locked item counts as possibly ours unless its `application` or `account` attribute
+    is readable and different. Only the default collection is checked, not every collection:
+    asking to unlock keyrings my-drive never wrote to would prompt the user for nothing.
+    `unlock` targets the default collection and those locked items, `wait_until_unlocked` waits
+    for both, and both look again every 30 seconds for services that announce nothing.
+  - **No keyring at all** (GNOME Keyring before its first login keyring, KWallet without a
+    wallet): `unlock` asks the service to create the default one (`CreateCollection` with the
+    `default` alias), as libsecret does, which shows the service's own window. Only when the
+    service has no collection besides the session's in-memory one (`ReadAlias("session")`):
+    a service with keyrings but none set as default (a user who removed the alias, KeePassXC
+    sharing databases without a default) is `NoDefaultKeyring`, and my-drive does not create a
+    second database next to the user's; the window asks them to choose a default in their
+    password manager. A KeePassXC that exposes no database at all looks the same as an empty
+    GNOME Keyring over D-Bus; it gets the creation request, and KeePassXC answers it with its own
+    dialog.
+  - **The client** (`crates/secrets`, decided 2026-12-15 with M1): our own client of the Secret
+    Service D-Bus API on the workspace's zbus 6 and the RustCrypto primitives, not a crate.
+    `oo7` 0.7 needs Rust 1.95 (we build with 1.89) and always brings its portal-backed file
+    keyring, which the rule above forbids; `secret-service` 6 panics in library code when the
+    random number generator fails, keeps the session key and decrypted secrets in ordinary memory,
+    uses a big-number library that is not constant-time for the key exchange, and cannot stop
+    waiting for a prompt. The protocol is small, and the tests prove our client against a real
+    GNOME Keyring (below).
+  - **Encrypted sessions only:** `dh-ietf1024-sha256-aes128-cbc-pkcs7` (the spec's one
+    algorithm, offered by GNOME Keyring, KWallet's `ksecretd`, KeePassXC and oo7): Diffie-Hellman
+    over the 1024-bit MODP group of RFC 2409 with a constant-time exponentiation, HKDF-SHA256 to an
+    AES-128 key, a fresh random IV per secret. A service that offers only `plain` is refused
+    (`EncryptionUnsupported`), never used: the session bus is shared with every program of the
+    user, and some bus monitors record message bodies. A session is opened for each operation and
+    closed after it; the key, the shared value and every plaintext are zeroised.
+  - **Items:** in the default collection (`ReadAlias("default")`), labelled for people
+    ("my-drive: OneDrive sign-in for {email}", DESIGN §9.4) and found by the attributes
+    `xdg:schema` = `io.github.dogusp.MyDrive.RefreshToken`, `application` = `my-drive`, `account`
+    = the account key; the token is only ever the secret, never an attribute. Every found item's
+    attributes are checked again (another program's item is never read, replaced or deleted), and
+    deleting needs only the account key, so a sign-out postponed while the store was unreachable
+    ("Remove anyway", DESIGN §9.4) is carried out later without the token; the queue for that is
+    the daemon's. After storing, the item is read back in the same session and compared (in
+    constant time) with the token; one that does not hold it is deleted and the call fails. An
+    item another program deletes between our search and our next call is treated as gone
+    (`NoSuchObject`, `UnknownObject`, `UnknownInterface` or `UnknownMethod`): skipped when
+    reading, counted as deleted when deleting. Of several copies (a crash between two stores)
+    the newest by `Modified` is read, equal times going by the item's number, and a store
+    removes the others.
+  - **What the daemon must do with the store:** store and delete for one account one after the
+    other, never at once, and drop a store still pending (a refresh that rotated the token) for
+    an account being signed out. After every token it loads and every refresh, compare the
+    identity the provider reports (tenant id, user's object id, drive id; §5) with the one
+    recorded for the account: on a mismatch it refuses the token, syncs nothing and asks the
+    user to sign in again (see "Who else can reach the tokens" below).
+  - **What each error becomes** (`SecretStore` errors to the daemon's results; DESIGN §7.3,
+    §9.4, §9.7): `Locked`, `NoKeyring`, `Dismissed` and a cancelled `delete` whose items are
+    still there are `KeyringStillLocked` for `SignOut(refuse)`, and the sign-in step's "Unlock
+    your keyring" / "The keyring is still locked"; `NoService`, `ServiceVanished`, `TimedOut`,
+    `BusClosed`, `Refused`, `Protocol`, `Crypto` and `Bus` are `NoSecretStore` (the cause
+    logged); `EncryptionUnsupported` is `NoSecretStore` with its own sentence (DESIGN has no row
+    for it yet); `SignOut(defer)` queues the deletion for every error. The full table is in
+    `crates/secrets/src/error.rs`.
+  - **Who else can reach the tokens** (recorded 2026-12-15, after review): the Secret Service
+    has no access control between programs of the same user. Any program in the session can
+    read our items from an unlocked keyring, plant an item with our attributes, or, where no
+    Secret Service runs, claim `org.freedesktop.secrets` itself and receive the token when we
+    store it. This is the standard's trust model (the user's session is one security domain)
+    and no client can change it; my-drive does not pretend otherwise. What it does: secrets
+    travel only encrypted, the store never sends a secret to a name it did not just open a
+    session with, and the daemon checks the identity behind every token it loads (above), so
+    a planted token cannot make it sync another account into the user's folders.
+  - **Prompts:** reading never prompts; a locked keyring is reported (`Locked`) and the daemon
+    either asks the service to unlock it (`Unlock`, the service shows its own dialog; one prompt at
+    a time, DESIGN §4.5) or waits until something else unlocks it. A service that answers
+    `Unlock` with no prompt while things stay locked (it unlocks in a window of its own) is
+    waited for like any other unlock; `Dismissed` means only that the service said the prompt
+    was dismissed, and a prompt that ends without that while something is still locked is
+    `Locked`. Cancelling a wait never sends `Prompt.Dismiss`: GNOME Keyring before 51 aborts
+    when an unlock prompt is dismissed ("Fix crash when prompt is dismissed [!110, #37]" in
+    its 51.0 NEWS; Debian 13 ships 48.0, Fedora 45 51.1), which would take down the user's whole
+    keyring, and the service's version is not visible over D-Bus (inside Flatpak not even which
+    service it is). The dialog stays for the user to answer or close, and what they answer still
+    applies; with GNOME Keyring a second request queues behind it (tested), other services may
+    show a second dialog.
+  - **Cancelling and time limits:** every operation that can wait for the user takes a cancel
+    future, which the daemon always passes (the user's Cancel, shutdown); it stops the whole
+    operation wherever it is, releases the one-prompt lock and closes the session, also when the
+    operation's future is just dropped. Every single call to the service or the bus is limited
+    to 25 seconds (`TimedOut`), so a service that hangs cannot hold the daemon; waits for the
+    user have no limit but the cancel. Our own bus connection closing (`BusClosed`) is told
+    from the service quitting or being replaced (`ServiceVanished`).
+  - **Tests** run a real GNOME Keyring (`gnome-keyring-daemon --components=secrets`) on a private
+    bus with a throw-away home folder, and a fake gcr system prompter in place of the desktop's
+    password dialog (`crates/test-bus`, `keyring`); they never reach the user's bus or keyrings.
+    Both CI jobs install `gnome-keyring`; without it the tests fail and name the package. They
+    ran against GNOME Keyring 48.0 (Debian 13, in a container) and 51.1 (Fedora 45). What GNOME
+    Keyring cannot be made to show (KeePassXC's hidden locked database, items locked one by one,
+    unlocking without a prompt, prompts to create or delete an item, items deleted by another
+    program between two calls, a service without encrypted sessions, invalid public keys,
+    replies of the wrong shape, calls never answered) runs against a programmable fake Secret
+    Service on the private bus (`crates/secrets/tests/support`), whose key exchange is written
+    again from the spec rather than borrowed from the client.
+- **The sign-in browser** (`crates/desktop`, `Browser`, decided 2026-12-15 with M1): the daemon
+  opens the sign-in address through the OpenURI portal (`OpenURI` with `ask` false and a
+  `handle_token`, waiting for the request's `Response`), which works inside and outside Flatpak
+  and lets the desktop pick the browser and focus it. Where no portal answers (window-manager
+  sessions without `xdg-desktop-portal`, a portal without an OpenURI backend, a portal error), it
+  runs `xdg-open`, the freedesktop way of opening a URL, as a transient systemd user unit of its
+  own (`app-io.github.dogusp.MyDrive-xdg\x2dopen@<random>.service` in `app.slice`, `Type=exec`,
+  `ExitType=cgroup`): outside the daemon's sandbox and alive after the daemon exits, as the
+  browser must be. Without a systemd user manager (the daemon run by hand) it is a child in its
+  own process group. A user who closes the portal's chooser (`Response` 1) has answered, so
+  nothing else is tried; neither after a portal that took the request and did not answer in a
+  minute, nor after one that quit holding it (`NoReply`): a second browser would only surprise.
+  A portal call that does not return within 20 seconds never reached a chooser, so the fallback
+  runs. Inside Flatpak there is no fallback: `xdg-open` there is a front for the same portal.
+  Every way it can fail is one typed result (`NotOpened`), which the window turns into
+  "my-drive couldn't open a browser" with the address to copy (DESIGN §7.3). Decided after
+  review (2026-12-15):
+  - **Only the authorize endpoint:** `https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize`
+    with `common`, `organizations`, `consumers` or a GUID as the tenant, and only the characters
+    RFC 3986 allows in a path and query (percent escapes well formed), never `$`. Logs never show
+    the query.
+  - **The response is the portal's:** the subscription to `Request.Response` is made before the
+    call and is not tied to a path (a portal older than `handle_token` picks its own and may
+    respond before its reply is read); a response counts only when it comes from the portal's
+    unique name that answered the call and on the request path it returned, so another program
+    cannot end the sign-in with a fake "closed".
+  - **The unit:** the command line goes as `ExecStartEx` with the `no-env-expand` flag, so
+    systemd passes every argument as it is (checked on systemd 262: `ExecStart` set over D-Bus
+    expands `${NAME}`, a word that is `$NAME`, and `$$`; specifiers like `%h` are not expanded
+    in either). A manager without `ExecStartEx` (systemd before 243, older than any distribution
+    we support) refuses the property, and then `ExecStart` is used, which is safe because the
+    address can hold no `$`. The daemon's `DISPLAY` and `WAYLAND_DISPLAY` go with it as
+    `Environment=` (some sessions do not import them into the user manager; the manager sets
+    `XDG_RUNTIME_DIR` itself). `AddRef` keeps the unit and its exit status until the daemon has
+    read it and calls `Unref`; `CollectMode=inactive-or-failed` then removes it, failed or not,
+    so nothing is left in `systemctl --user --failed`. Ran on systemd 262 in a container:
+    success, exit 3, a program that cannot execute (203) and one still running after the grace
+    all reported, no unit left after any of them.
+  - **Tested** against fake portals and a fake systemd manager on a private bus (the fake
+    expands `ExecStart` as systemd does, so a regression shows), and with the real
+    `xdg-desktop-portal` 1.22.1 under GNOME Shell and under KWin in throw-away containers.
 - **The tray icon** is a StatusNotifierItem from the daemon. KDE Plasma, Xfce, Cinnamon, most
   window-manager bars and Ubuntu's GNOME show it; stock GNOME does not. So the tray is a shortcut,
   never the only way in: the window, opened from the application menu or by starting the app again,
@@ -519,7 +881,14 @@ A notification when something needs the user; silence otherwise.
   unprivileged user namespaces (`packaging/systemd/my-drived.service` gives each reason). A crash
   leaves no core dump holding a token for systemd-coredump or
   ABRT to keep or upload.
-- Tokens are held in zeroising, redacting types (`secrecy`), so `{:?}` cannot print them.
+- Tokens are held in zeroising, redacting types (`secrecy`), so `{:?}` cannot print them. The
+  Secret Service client also wipes the session's private exponent, the shared value in each form
+  it holds it, the HKDF input and state, the AES key and every plaintext buffer it fills; copies
+  the arithmetic and cipher crates make in registers or on their stack are beyond its reach.
+- Other programs of the same user are inside the trust boundary of the Secret Service: they can
+  read an unlocked keyring, plant items, or claim `org.freedesktop.secrets` where no service runs
+  (§8, "Who else can reach the tokens"). The daemon therefore checks the identity behind every
+  token it loads or refreshes against the one recorded for the account, and refuses a mismatch.
 - Logging is one shared crate, `crates/log`, used by the daemon, the window and the CLI. Logs go
   to standard error only, which the journal collects under systemd; there is no log file.
   Third-party crates log at `info` at most (spans at `warn`), whatever level the user picks (`MY_DRIVE_LOG`, a level

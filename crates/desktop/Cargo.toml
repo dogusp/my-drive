@@ -1,0 +1,27 @@
+[package]
+name = "my-drive-desktop"
+description = "my-drive on the Linux desktop: freedesktop standards and portals"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+getrandom = "0.4.4"
+futures-util.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "process", "rt", "time"] }
+tracing.workspace = true
+zbus.workspace = true
+
+[dev-dependencies]
+my-drive-test-bus.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "process", "rt", "sync", "time"] }
+
+[lints]
+workspace = true

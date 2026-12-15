@@ -39,6 +39,7 @@ Window {
             case DaemonStatus.Starting: return stopped
             case DaemonStatus.NoBus: return noBus
             case DaemonStatus.NotAnswering: return notAnswering
+            case DaemonStatus.NotOurService: return notOurService
             default: return connecting
             }
         }
@@ -109,6 +110,17 @@ Window {
         id: noBus
 
         NoBusPage {
+            focus: true
+            detail: window.status?.problem ?? ""
+            retrying: window.status?.busy ?? false
+            onRetryRequested: window.status?.startAgain()
+        }
+    }
+
+    Component {
+        id: notOurService
+
+        NotOurServicePage {
             focus: true
             detail: window.status?.problem ?? ""
             retrying: window.status?.busy ?? false

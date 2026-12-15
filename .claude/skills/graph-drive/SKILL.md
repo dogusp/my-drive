@@ -11,8 +11,11 @@ ARCHITECTURE §5 has the design. Check the documentation page of every endpoint 
 ## Sign-in
 Authority `https://login.microsoftonline.com/common/oauth2/v2.0/`, authorisation code + PKCE,
 public client, loopback redirect; the device code flow for the CLI without a browser. Scopes:
-`offline_access User.Read Files.ReadWrite.All`. The client id is ours by default or the user's own
-(an advanced setting, ARCHITECTURE §5); both go through the same code.
+`openid profile offline_access User.Read Files.ReadWrite.All` (`openid` for the ID token's `tid`,
+`profile` for its `oid`; `SCOPES` in `crates/onedrive`). The client id is ours by default or the
+user's own (an advanced setting, ARCHITECTURE §5); both go through the same code. Throttling is
+per account and per sign-in attempt; a `Retry-After` longer than five minutes is returned to the
+caller as `Throttled`, never slept on.
 
 ## Changes
 - `GET /me/drive/root/delta`, follow `@odata.nextLink` to the end, keep `@odata.deltaLink`.
