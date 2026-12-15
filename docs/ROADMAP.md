@@ -64,9 +64,9 @@ involved.
 
 ## Things the owner has to do by hand
 
-- Register this app's own Entra app registration (multi-tenant and personal accounts, public client,
-  redirect `http://127.0.0.1`, or `http://localhost` if Entra refuses it, public client flows
-  allowed for the device code flow) and put its client id in the source.
+- ~~Register this app's own Entra app registration~~: done 2026-12-15, client id
+  `ad35f57e-d23f-4a68-a1fb-42d6b1c559c8`, redirect `http://localhost`, public client flows allowed
+  (ARCHITECTURE §5). It goes into the source with the OneDrive crate in M1.
 - Work and school sign-in: by Microsoft's default, users may not consent to an unverified
   multi-tenant app, and `Files.ReadWrite.All` often needs an administrator's consent even for a
   verified one. Publisher verification needs a Microsoft AI Cloud Partner Program account, which as

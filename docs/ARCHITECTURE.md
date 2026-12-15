@@ -223,6 +223,16 @@ and quota. The engine knows nothing provider-specific.
 - Google's installed-app clients come with a `client_secret` that Google documents as not
   confidential; how that meets the "no client secret" rule is decided before phase 2 (ROADMAP).
 
+**The built-in OneDrive client id** (registered 2026-12-15 by the owner): `ad35f57e-d23f-4a68-a1fb-42d6b1c559c8`,
+a Microsoft Entra app registration for all Microsoft account users (personal, work and school), with
+no client secret, one "Mobile and desktop applications" redirect URI `http://localhost` (Entra
+accepts any port on a loopback redirect, so the daemon listens on a free port of its own) and public
+client flows allowed for the device code flow. A client id is not a secret: every desktop client
+ships its own. Checked against Microsoft's endpoints the same day: the authorize endpoint shows the
+sign-in page for `common`, `consumers` and `organizations` with `http://localhost` and
+`http://127.0.0.1` redirects, and the device code endpoint issues a code for all three. Work and
+school users still meet Microsoft's consent rule for unverified multi-tenant apps (ROADMAP).
+
 **The user's own client id** (decided 2026-12-15): an advanced setting per account lets the user
 sign in with an app registration of their own instead of the built-in one, the way rclone does.
 Only the client id is configurable; the authority, token and API endpoints stay the provider's
