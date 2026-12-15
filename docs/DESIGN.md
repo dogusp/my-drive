@@ -1476,6 +1476,23 @@ only, at `fast`; indeterminate progress and spinners stand still.
   so the window cannot show the Connecting page in that case (found with M0). The daemon and the
   window's own link time out; the Qt side needs an upstream report or a way to start without that
   wait.
+- **"Failed to register with host portal … Connection already associated with an application
+  ID"** (a warning of Qt's, category `qt.qpa.services`, found with M0 on KWin): harmless, and
+  Qt's own. Qt 6.12's `QDesktopUnixServices` (`src/gui/platform/unix/qdesktopunixservices.cpp`)
+  sends `org.freedesktop.host.portal.Registry.Register` when it is created, and again from a
+  `QDBusServiceWatcher` each time `org.freedesktop.portal.Desktop` appears on the bus; its
+  `registered` flag is set only when a reply arrives. When the window is the first program of
+  the session to call the portal, its own calls start the portal through D-Bus activation: the
+  first `Register` waits in the bus until the portal owns its name, the watcher sees the name
+  appear and sends a second `Register` before the first one's reply, and xdg-desktop-portal
+  (`src/registry.c`, 1.22) answers the second with that error because the first already
+  registered the connection. The registration succeeds; only the warning is wrong. It shows once
+  per session at most, on the first start: reproduced every time on a private bus (three runs out
+  of three, two `Register` calls with serials 3 and 19, the first answered with success);
+  plasma-integration is not involved (it happens with the `gtk3` theme too); on GNOME the shell
+  starts the portal first, so it never shows there. No workaround: the only one in our hands is
+  starting the portal before Qt, a blocking call at every start for a warning. Upstream: Qt
+  should not register again while a registration is pending.
 - **Work accounts' recycle bin retention** (§6): the daemon may not be able to read the
   organisation's figure; the wording without a number is the fallback.
 - **The 10 MB metered threshold** (§9.3) is a design default; `sync-engine` confirms it is a

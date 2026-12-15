@@ -110,9 +110,12 @@ TestCase {
     }
 
     function test_an_xml_http_request_in_a_worker_script_is_refused() {
-        // Qt's own warning for every XMLHttpRequest made in a WorkerScript, guard or not (seen
-        // with Qt 6.12's `qml` tool and no guard).
-        ignoreWarning("QObject::connect(QJSEngine, QtObject): invalid nullptr parameter")
+        // Qt's own warning, guard or not, when a WorkerScript's engine starts: its `Qt` object
+        // connects to the engine's QJSEngine, which a worker does not have (qtdeclarative
+        // commit 9d7a32c43ee7, "QtObject: Give uiLanguage a signal in addition to BINDABLE",
+        // first in Qt 6.10). Expected exactly where Qt prints it.
+        if (engineProbe.qtAtLeast(6, 10))
+            ignoreWarning("QObject::connect(QJSEngine, QtObject): invalid nullptr parameter")
         const worker = createTemporaryObject(workerComponent, testCase)
         tryCompare(worker, "ready", true, 5000)
         worker.sendMessage({ url: remote("worker.json") })

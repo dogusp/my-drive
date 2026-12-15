@@ -8,12 +8,14 @@
 #include <QtCore/QCoreApplication>
 #include <QtCore/QEventLoop>
 #include <QtCore/QFileInfo>
+#include <QtCore/QLibraryInfo>
 #include <QtCore/QObject>
 #include <QtCore/QPointer>
 #include <QtCore/QString>
 #include <QtCore/QStringList>
 #include <QtCore/QTimer>
 #include <QtCore/QUrl>
+#include <QtCore/QVersionNumber>
 #include <QtNetwork/QNetworkAccessManager>
 #include <QtNetwork/QNetworkReply>
 #include <QtNetwork/QNetworkRequest>
@@ -71,6 +73,13 @@ public:
             }
         }
         return folders;
+    }
+
+    // Whether the Qt the tests run against (the libraries loaded, not the headers built
+    // against) is `major`.`minor` or later: for Qt's own messages that only some versions print.
+    Q_INVOKABLE bool qtAtLeast(int major, int minor) const
+    {
+        return QLibraryInfo::version() >= QVersionNumber(major, minor);
     }
 
     // The test program's folder, canonical.
