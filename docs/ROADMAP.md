@@ -20,9 +20,10 @@ and this file says so.
 **M0, done 2026-12-15.** CI is green on Debian 13 (Qt 6.8) and Fedora 45 (Qt 6.12). The window ran on
 KDE Plasma 6.8 (Wayland and X11, the owner's machine) and, through `tools/desktop-tests`, on GNOME
 Shell 51 and KWin 6.8 with real key events, light and dark, plus systemd with dbus-broker
-(activation through the unit, failed start, restart rules). Still to check by hand, none of which
-holds M0: a live light/dark or text-size change on a real Plasma session (the container's portal
-does not report changes), a screen reader (Orca) on the connection pages, and X11 on GNOME.
+(activation through the unit, failed start, restart rules). On the owner's own Plasma 6.8 session
+the open window followed a live light/dark switch and a change of the general font size (the
+container's portal cannot show either). Still to check by hand, none of which holds M0: a screen
+reader (Orca) on the connection pages, and X11 on GNOME.
 
 ## Phase 2: Google Drive
 
