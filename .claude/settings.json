@@ -1,0 +1,19 @@
+{
+  "worktree": {
+    "bgIsolation": "none"
+  },
+  "hooks": {
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"$CLAUDE_PROJECT_DIR/.claude/hooks/subagent-report.py\"",
+            "timeout": 20,
+            "statusMessage": "Checking the agent reported back"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -18,7 +18,8 @@ Nothing is "done" until it ran. Report real results, with output when something 
 | App | the daemon and the window, run and used | `cargo run -p my-drived`, `cargo run -p my-drive` on GNOME and KDE Plasma |
 
 Before every commit: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test --workspace`. When a test account is configured, the live tests too.
+`cargo test --workspace`. When `.claude/hooks/` changed:
+`python3 -I -m unittest discover -s .claude/hooks -p 'test_*.py'`. When a test account is configured, the live tests too.
 
 ## Live tests
 Live tests are not optional (the owner's rule, 2026-12-15): a change to a provider client, sign-in

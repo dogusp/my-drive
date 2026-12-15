@@ -12,7 +12,9 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
 - **Never lose a file.** Every change to the sync engine is judged by this first (ARCHITECTURE §6):
   deletes go to recycle bins and trash, conflicts keep both copies, mass deletions stop and ask,
   writes are atomic. A change to the engine comes with tests that try to break it.
-- **Everything is written in English**: code, comments, file names, docs, commit messages.
+- **Everything is written in English**: code, comments, docstrings and rustdoc, file names, docs,
+  test names, log and error messages, commit messages, design mock-ups, and the app itself: its
+  interface is English only, with no translations (the owner's rule, 2026-12-15).
 - **Free and open source, forever** (the owner's rule, 2026-12-14): GPL-3.0-or-later. No paid tier,
   no paid features, no ads, no telemetry, no server of ours. Never add anything that phones home.
 - **Linux only** (the owner's rule, 2026-12-15). No Windows or macOS code, packages, CI jobs or
@@ -62,12 +64,25 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   committing.
 - **Skills** in `.claude/skills/`: `cxx-qt-bridge`, `qml-controls`, `testing`, `release`,
   `graph-drive`, `sync-safety`. Read the relevant one before working in its area.
+- **Everything is developed on `main`** (the owner's rule, 2026-12-15): no feature branches, no
+  worktrees, no agent isolation (`worktree.bgIsolation` is `none` in `.claude/settings.json`). So
+  agents share one working tree, and each one:
+  - stages only its own files, by path; never `git add -A`, `git add .` or `git commit -a`;
+  - reads `git diff --cached` before every commit;
+  - never runs `git stash`, `reset --hard`, `checkout -- .` or `clean` in the shared tree.
+- **`.claude/settings.json` and `.claude/hooks/` run code** on the machine of anyone who opens the
+  repository in Claude Code: changes to them are reviewed like executable code.
+- **Never wait idle on an agent.** Agents run in the background while independent work goes on.
+  The `SubagentStop` hook (`.claude/hooks/subagent-report.py`) blocks, once, an agent that tries
+  to finish without a final report and tells it to write one; it lets the agent go when it cannot
+  tell. Its tests: `python3 -I -m unittest discover -s .claude/hooks -p 'test_*.py'`.
 - **Commit and push to `main` without asking**: the owner's standing approval for this repository
   (2026-12-14). Small commits, each passing the checks above; no AI attribution trailers in commit
   messages. CI must stay green; a red CI is fixed first.
 - **Never release on your own.** No version tag, no GitHub release, no package published
-  (Flathub, .rpm, .deb) until the owner has tested the build on real accounts and says to release
-  (the owner's rule, 2026-12-14). Until then, prepare everything a release needs (changelog,
+  (Flathub, .rpm, .deb) until the work is completely finished, the owner has tested the build
+  on real accounts and says to release (the owner's rule, 2026-12-14, confirmed 2026-12-15:
+  commits and pushes are free, releases come only at the very end). Until then, prepare everything a release needs (changelog,
   packaging, CI) and stop there.
 
 ## Working conventions
@@ -99,5 +114,8 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
 - **Packaging** (2026-12-14, Linux only since 2026-12-15): Flatpak for sync-folder mode, with the
   permissions listed in ARCHITECTURE §9; .rpm and .deb for files on demand (FUSE is not allowed in
   Flatpak's sandbox).
-- **The look**: to be decided by `ux-designer` by industry standards and ease of use, before the
-  first screen is built.
+- **The look** (approved by the owner, 2026-12-15): our own controls with a blue accent, the
+  window frame drawn by the desktop, accounts in a sidebar, a status and settings window of about
+  820×600 that can be resized; no file browser in the app. `ux-designer` writes the details and
+  reasons into `docs/DESIGN.md` (still open in ROADMAP until it exists).
+- **English only** (2026-12-15, the owner): no translations, no language setting (ARCHITECTURE §10).

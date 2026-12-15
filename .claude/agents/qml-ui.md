@@ -29,4 +29,4 @@ ask. When you finish, report what you changed, which commands you ran and their 
 
 ## Done means
 The app builds and runs, the changed screens were run and looked at on GNOME and KDE Plasma (say
-where, and whether Wayland or X11), in light and dark, with keyboard only, in English and Turkish.
+where, and whether Wayland or X11), in light and dark, with keyboard only.

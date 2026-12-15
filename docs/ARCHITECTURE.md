@@ -316,8 +316,9 @@ bundled fonts, keyboard-first, accessible (AT-SPI through Qt). Screens: accounts
 date / syncing / paused / needs attention), recent activity, conflicts, selective sync, settings.
 A notification when something needs the user; silence otherwise.
 
-- **Languages:** English and Turkish from the first screen, Qt's translation system (`qsTr`, `.ts`
-  files). The core returns typed errors; the window turns them into words.
+- **Language: English only** (the owner's decision, 2026-12-15): the interface, notifications,
+  the CLI and every message are in English; no translations and no language setting. The core
+  returns typed errors; the window turns them into words.
 - **Text from content is plain text:** file, folder, account and sharer names and server messages
   are always shown as `Text.PlainText` (our label control's default), so a name that looks like
   HTML cannot load an image from the network. The QML engine gets a network access manager that

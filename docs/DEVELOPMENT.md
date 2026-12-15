@@ -8,7 +8,6 @@ my-drive is built and run on Linux only. The owner develops on Fedora.
 | --- | --- | --- | --- |
 | Rust | latest stable, edition 2024 | `rustup` (https://rustup.rs) | the same |
 | Qt | 6.8 or newer: Qt Quick, Qt Quick Controls | `qt6-qtbase-devel qt6-qtdeclarative-devel` | `qt6-base-dev qt6-declarative-dev`, and the QML modules the app loads at run time: `qml6-module-qtquick`, `qml6-module-qtquick-controls`, `qml6-module-qtquick-templates`, `qml6-module-qtquick-window`, `qml6-module-qtqml-workerscript` |
-| Qt translation tools | `lupdate`, `lrelease` | `qt6-linguist` | `qt6-l10n-tools` |
 | C++ compiler | the one Qt was built with | `gcc-c++` | `g++` |
 | pkg-config | for `fuser`, phase 3 | `pkgconf` | `pkgconf` |
 | Flatpak tooling | `flatpak-builder` | `flatpak-builder` | `flatpak-builder` |

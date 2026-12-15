@@ -9,8 +9,8 @@ and this file says so.
 | # | Milestone | Done when |
 | --- | --- | --- |
 | M0 | **Skeleton** | Cargo workspace builds; `my-drived` owns its D-Bus name and is started by D-Bus activation or by hand; `my-drive` opens a Qt Quick window through `cxx-qt` and shows the daemon's version over D-Bus; CI runs fmt, clippy and tests |
-| M1 | **Sign-in** | add and remove OneDrive accounts (personal, work, school); refresh token in the Secret Service; quota shown; English and Turkish |
-| M2 | **Browse** | the account's files listed in the app from Graph, no sync yet; QuickXorHash implemented and tested |
+| M1 | **Sign-in** | add and remove OneDrive accounts (personal, work, school); refresh token in the Secret Service; quota shown |
+| M2 | **Folder tree** | the account's remote folders read from Graph, kept in the state database and served over the daemon's D-Bus interface as the tree selective sync will use; `my-drive-cli folders` prints it; QuickXorHash implemented and tested; live tests against the test accounts passed. No file browser in the app: browsing files is the file manager's job |
 | M3 | **Download sync** | one-way: the remote tree mirrored into a local folder, with the state database, atomic writes and resume after a restart |
 | M4 | **Two-way sync** | local changes watched (inotify, with scans behind it) and uploaded (upload sessions for large files); renames and moves on both sides; deletes to recycle bin and trash; conflicts keep both; the safety limits; names Linux allows and OneDrive does not reported |
 | M5 | **Selective sync** | choose which folders come down; unchecking one removes the local copy (to the trash) and stops syncing it |
@@ -38,7 +38,8 @@ Taken in the project by industry standards and ease of use, recorded in `docs/DE
 waiting for the owner (CLAUDE.md, "How to work"), except where money or the owner's accounts are
 involved.
 
-- **The look** of the app's windows (before M1's first screen).
+- **The look, in detail** (`docs/DESIGN.md`): the direction is approved (CLAUDE.md, "The look");
+  `ux-designer` is writing the tokens, components and the remaining screens.
 - **Google's scope** (phase 2): full `drive` (restricted: verification and a yearly security
   assessment) or `drive.file` (no assessment, but the app only sees files it created or the user
   picked). Users can always bring their own client id (ARCHITECTURE §5).
