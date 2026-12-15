@@ -1,0 +1,1454 @@
+# Design
+
+How my-drive's window looks, reads and behaves. `qml-ui` builds from this file; `app/qml/Theme.qml`
+holds the same tokens. When the code and this file disagree, one of them is wrong: fix it in the
+same change.
+
+The owner approved the look on 2026-12-15 from mock-ups of the main window on GNOME (light) and on
+KDE Plasma (dark, with the tray menu), the safety stop, and the tokens and controls. Those mock-ups
+are not kept in this repository: **this file is the complete reference**, and everything they
+showed is written out below. The first run, selective sync, settings and conflicts screens were
+designed on the same day by the same rules.
+
+## 1. Principles
+
+1. **Nothing lost, nothing hidden.** Every screen that removes something says where it goes (the
+   trash, the provider's recycle bin) before and after. The first words of a safety screen say
+   what did *not* happen.
+2. **Fewest steps for the common task.** Adding an account is three steps; the default answer to
+   every question is the safe one and is already selected.
+3. **Undo instead of "Are you sure?".** Actions that can be undone show Undo in a toast and wait
+   before they touch anything (§4.5). A confirmation dialog is used only where undo is impossible
+   (signing out, starting a folder again from scratch, leaving unsaved folder choices).
+4. **At home on GNOME and KDE Plasma without copying either.** Our own controls, the desktop's own
+   window frame, folder chooser, notifications and password store.
+5. **The window and notifications are enough.** The tray icon is a shortcut; stock GNOME has none.
+6. **Plain words.** No "sync root", "delta", "token", "tenant" or "OAuth" in the interface.
+   "Sync" is the verb; "folder", "this computer", "OneDrive", "trash", "recycle bin" are the nouns.
+7. **Keyboard first, accessible always.** Every action is reachable by keyboard, every control has
+   an accessible name, every colour pair meets WCAG AA.
+
+## 2. Decisions
+
+Each with its date and one line of reasoning. Headlines are mirrored in `CLAUDE.md`.
+
+### Approved by the owner (2026-12-15)
+
+- **Our own controls with a blue accent** (`#2457D6` light, `#7EA2FF` dark): one look on every
+  desktop; blue is the colour users read as "storage, links, safe".
+- **Inter, bundled**, with the type scale of §3.2: text measures the same on every distribution.
+- **Radius 8 for controls, 10 for cards; controls 38 px high; spacing on a 4 px grid**: calm,
+  roomy desktop proportions between GNOME's and Plasma's.
+- **The window frame is drawn by the desktop** (KWin's server-side decorations on Plasma, Qt's
+  Wayland decoration plugin on GNOME, the window manager on X11): the frame matches every other
+  window on that desktop, and we draw no title bar of our own.
+- **Accounts in a 236 px left sidebar with a status dot each; the main pane shows the selected
+  account** (§4.2, §5): status header (icon, title, one-line detail, Pause, Open folder), cards for
+  folder and storage, recent activity. Several accounts read at a glance, like a mail client's
+  folders.
+- **The safety stop** (§6): "nothing was deleted" first, two choices (bring them back, or move them
+  to the provider's recycle bin), the file list, Esc changes nothing.
+- **The tray is only a shortcut** (§11.2); the window and notifications suffice.
+- **Default window about 820×600, resizable**: a status window, not a workspace.
+- **No file browser in the app**: browsing files is the file manager's job; the remote folder tree
+  exists only for selective sync.
+- **English only** (the owner's decision): no translations and no language setting; every string
+  in this file is the final wording.
+
+### Decided by ux-designer (2026-12-15)
+
+Window and layout
+
+- **Minimum window 640×480**: half of a 1280 px screen when tiled side by side, and the height of
+  the smallest laptop panels still in use.
+- **At small sizes every page scrolls as a whole, bottom bars stay pinned**, the folder tree keeps at
+  least three rows, dialogs shrink to the window and scroll their body: nothing is ever cut off.
+- **Narrow layout below 760 px wide**: the cards stack and the header's buttons move under the
+  title.
+- **The window remembers its size and maximised state** (both HIGs ask for it); Wayland gives no
+  position, so none is stored.
+- **One window, pages inside it**: settings, conflicts, selective sync and the add-account flow open
+  in the main pane. A second top-level window is awkward on tiling window managers and on Wayland,
+  and every page is one Esc away from the account.
+- **Dialogs are in-window sheets over a scrim** (libadwaita and Kirigami both moved to this), for
+  the same reason.
+- **No menu bar, no hamburger menu**: the app has few actions and all of them are visible;
+  Settings sits at the foot of the sidebar.
+
+Wording and keys
+
+- **Sentence case everywhere** ("Open folder", not "Open Folder"): GNOME wants header case on
+  buttons and KDE wants title case, so we take the case both read naturally and OneDrive uses.
+- **Dialog buttons: Cancel on the left, the action on the right**; flow pages: forward at the bottom
+  right. GNOME's order, chosen over KDE's because forward is always bottom-right in the flow.
+- **Ctrl+, opens Settings** (GNOME's shortcut); Ctrl+Shift+, (KDE's) works too.
+- **Ctrl+Q and Ctrl+W close the window; sync carries on.** Stopping the daemon is the explicit
+  "Quit my-drive" in Settings and the tray, so nobody stops syncing by habit.
+- **"Quit my-drive" closes the window too, and the window never starts the daemon again by
+  itself**: only a new start of the app does (§4.5), so a Quit means quit.
+- **Ctrl+Z belongs to a focused text field first**; elsewhere it undoes the toast's action.
+
+Colour and type
+
+- **Our accent stays blue**; the desktop's accent colour is not followed: contrast is checked once
+  and the product looks the same everywhere.
+- **One extra colour, `control`** (§3.1), for the edges that carry a control's state (text field
+  border, unchecked check box, switch track when off): the approved line colours are 1.6:1 and
+  1.9:1 against the surface, below WCAG's 3:1 for such edges.
+- **Success green is never small text in light mode**: `#1E8A4C` is 4.4:1 on white, enough for
+  icons, dots and large text (3:1) but not for body text (4.5:1).
+- **Status words are in `text` or `muted`; the state colour is only for the dot and the icon**,
+  including "Needs attention": one rule, and every pair passes AA.
+- **The state is always written, never only a dot**: the sidebar's second line names it, so colour
+  is never the only carrier (WCAG 1.4.1).
+- **Account avatars**: the first letter of the account's name; accent when selected, neutral
+  otherwise.
+- **Account names**: "Personal" for a personal account, the organisation's name for a work or school
+  account ("Work" if Microsoft gives none); a name already in use gets " 2", " 3"; renamed in
+  Settings › Accounts.
+- **Sizes in the provider's units**: 1024-based labelled KB, MB, GB, TB, at most one decimal, as
+  OneDrive shows them, so "1 TB" matches the user's plan rather than reading "1.1 TB". Speed
+  limits in KB/s use the same KB (1024 bytes).
+- **Icons**: Lucide (ISC licence, GPL-compatible), 2 px stroke, tinted from `Theme`. No provider
+  logos: trademark rules, and a name reads as well.
+- **System text size, reduced motion and high contrast are honoured** (§3.2, §13, §3.1).
+
+Flows
+
+- **No provider step while OneDrive is the only provider**; Google Drive is not mentioned in the
+  interface until it works (no dead buttons, no promises).
+- **Sign-in happens in the system browser**, with a waiting page, a way to copy the address, and
+  Cancel; the password store is checked *before* the browser opens, so nobody signs in for nothing.
+- **The client ID is per account**: two accounts of different organisations may need different
+  ones. "Use your own client ID" lives under Advanced on the sign-in page and opens by itself when
+  Microsoft says the organisation must approve the app.
+- **Signing in again must be the same Microsoft account**: the daemon compares one canonical
+  identity (the Graph `/me` id, plus the tenant id for work or school accounts, plus the `/me/drive`
+  id and drive type) with the stored one and refuses another, keeping the old sign-in and
+  discarding the other account's tokens unstored; otherwise one account's folder could start
+  syncing with another account's files.
+- **"Sign in" is the one word for signing in again** (button, dialog title, notification): one
+  action, one name.
+- **An account exists from the moment sign-in succeeds**, as "Setup not finished" until the folder
+  is chosen: closing the window mid-way loses nothing and leaves no orphan key.
+- **The folder step offers "Use another account"**, not Back: going back to sign-in means dropping
+  this sign-in, and the button says so.
+- **Sync folder: `~/OneDrive` for personal, `~/OneDrive - <organisation>` for work or school**, as
+  Microsoft's own client names them, at most 255 bytes, with bidirectional overrides removed; a
+  taken name gets " (2)". Refused places say why, in one sentence, under the field.
+- **A folder that already holds files is merged, not refused**: re-adding an account over its old
+  folder is common and safe, because conflicts keep both copies.
+- **A missing folder is found again only by its identity**: "Locate folder…" resumes only when the
+  chosen folder has the stored file system id, inode and birth time; any other folder is a new
+  folder merged with OneDrive (nothing deleted there). "Download again" asks first, because the
+  likeliest cause is a disk that isn't connected.
+- **Selective sync stores exclusions**: everything not unchecked syncs, so new folders sync by
+  default (OneDrive's behaviour); files outside folders always sync.
+- **Unchecking a folder never trashes a file that exists only on this computer**: right before
+  trashing, each file is compared with its OneDrive copy; files without one stay and are listed.
+- **Every Undo is a pending change** (§4.5): nothing is touched until the grace period ends; when
+  in doubt (the window closes, the daemon stops, the account signs out) the change is cancelled,
+  because cancelling is the side that keeps files.
+- **Conflicts**: "Keep both" is the default and needs no action; "Keep only this" puts the other
+  copy in the trash and the recycle bin, with Undo.
+- **The safety limit can be changed but never turned off**: 1–90 % of the files in the OneDrive
+  folder and 1–10,000 files; above 90 % it would no longer stop anything real. "Your OneDrive
+  folder itself disappears" (for example a disk that isn't connected) and "OneDrive suddenly looks
+  empty" always stop, whatever the limit.
+- **When OneDrive suddenly looks empty, "Check again" is the answer**, uploading is a secondary
+  choice for someone who knows it was emptied, and deleting here is not offered at all: an empty
+  listing is far more often a fault than a wish.
+- **Approvals cover exactly what was shown**: a safety stop and a conflict carry an id or
+  generation that changes when their files change; an approval for an old list is refused and the
+  page refreshes. A conflict is checked again when its grace period ends.
+- **The safety-stop footnote shows the live limits and links to Settings › Sync**: safety is a
+  section of the Sync page.
+- **The ignore list is global**, edited as rows rather than a text file, and applies both ways.
+  **Ignoring is never a deletion**: a newly ignored item stays on both sides as it is.
+- **Sync folders are checked again at the moment they are used**: the check returns a token bound to
+  the folder's identity, and the daemon repeats every check when setup, locate or move uses it, so a
+  folder swapped in between is caught. Hidden folders in home, `~/bin`, folders on `$PATH`, temporary
+  folders, folders owned by someone else and folders under a parent others can write to are refused.
+  A new sync folder is created private (0700).
+- **A merge says what will be uploaded**: "The {n} files in it will be uploaded to OneDrive", so
+  nobody publishes a folder's contents without being told.
+- **Programs from OneDrive are never opened**: executables, scripts, `.desktop` files, AppImages,
+  Flatpak references and files with an exec bit get **Show in folder** instead of **Open**. A
+  double-click must not run something a stranger shared.
+- **Every name inside a sentence is wrapped in a Unicode isolate** and control and bidirectional
+  override characters are shown escaped, so a name can neither reorder the sentence around it nor
+  hide its real ending.
+- **Conflict copies carry a short computer name the user can see and change** (Settings ›
+  General), not the full host name, which may say more than the user wants on a shared folder.
+- **Notifications only when the user is needed**, never for a finished sync; none while the window
+  is focused on that account (the window tells the daemon what it shows). Notification settings
+  are the desktop's.
+- **Bandwidth limits in whole KB/s**, as every sync client users know.
+- **Signing out asks first** (signing in again takes the browser); it never deletes a file.
+- **Moving the sync folder is one rename on the same file system**: the target is the chosen place
+  plus the folder's current name, and must not exist; another disk or Btrfs subvolume is refused
+  with the way to do it, since a copy across disks is a sync of its own.
+- **Files are opened through the OpenURI portal with a file descriptor**, never by handing a path to
+  another program: the daemon has already checked the file is inside the folder. Without the
+  portal, Show in folder uses `org.freedesktop.FileManager1.ShowItems`, Open folder runs `xdg-open`
+  on the sync folder only, and single files are not opened: the fd is what makes opening safe.
+- **The commands the window offers to copy are built by the daemon**: the watch-limit command
+  names the limit actually reached with a value above the current one; the Flatpak command is built
+  only for paths it can quote safely. A command the user pastes into a root shell must be exact.
+
+## 3. Tokens
+
+All live in `Theme`. Views never write a colour, size or duration inline.
+
+### 3.1 Colour
+
+| Token | Light | Dark | Use |
+| --- | --- | --- | --- |
+| `ground` | `#F4F5F7` | `#1A1C20` | sidebar |
+| `surface` | `#FFFFFF` | `#202328` | main pane, cards, dialogs |
+| `field` | `#FFFFFF` | `#2A2E34` | text fields, combo boxes, secondary buttons |
+| `subtle` | `#F0F2F5` | `#2A2E34` | icon chips, list header bands |
+| `line` | `#E2E4E9` | `#30343B` | card borders, the sidebar edge, progress track |
+| `divider` | `#EDEEF1` | `#2C3036` | separators between list rows |
+| `lineStrong` | `#C9CDD5` | `#4A505A` | secondary button border, dashed "Add account" border, neutral avatar (dark) |
+| `control` | `#7D838E` | `#7A808B` | text field border, unchecked check box, switch track off |
+| `text` | `#1B1C1F` | `#ECEDEF` | body text, titles, status words |
+| `textSoft` | `#2E3138` | `#D5D8DD` | quiet buttons, the action column of lists, paragraphs on cards |
+| `muted` | `#5B606A` | `#A3A8B1` | captions, second lines, placeholders, neutral avatar (light) |
+| `accent` | `#2457D6` | `#7EA2FF` | primary buttons, checked controls, focus ring, selected avatar, syncing dot |
+| `accentHover` | `#1B44A8` | `#96B4FF` | primary button hover |
+| `accentPressed` | `#163A8F` | `#6B8FEB` | primary button pressed |
+| `onAccent` | `#FFFFFF` | `#0E1730` | text and marks on `accent` |
+| `link` | `#2457D6` | `#8FB0FF` | links |
+| `linkHover` | `#1B44A8` | `#B5CBFF` | link hover |
+| `selected` | `#E3EAFB` | `#26324F` | selected sidebar row, selected list row |
+| `success` | `#1E8A4C` | `#4CC38A` | up-to-date dot and icon (light: never small text) |
+| `warning` | `#A65A00` | `#F0A54A` | needs-attention dot and icon, warning lines |
+| `danger` | `#C2362B` | `#FF8A7A` | errors, refusal messages, "Sign out" |
+| `successTint` / `successLine` | `#E3F3EA` / `#A8D5BA` | `#18271F` / `#3A6B52` | up-to-date icon circle, the recommended card on the safety page |
+| `accentTint` / `accentLine` | `#E3EAFB` / `#B7C8F2` | `#22304E` / `#3B5285` | syncing icon circle, info banner |
+| `warningTint` / `warningLine` | `#FBF0E1` / `#E8C79A` | `#3A2C17` / `#6B5129` | attention icon circle, warning banner |
+| `dangerTint` / `dangerLine` | `#FCEBE9` / `#EDB7B1` | `#3B1E1B` / `#6E3A34` | error banner |
+| `hoverOverlay` | `text` at 6 % | `text` at 6 % | laid over any control or row on hover |
+| `pressedOverlay` | `text` at 12 % | `text` at 12 % | laid over any control or row while pressed |
+| `scrim` | `#000000` at 32 % | `#000000` at 50 % | behind dialogs |
+| `shadow` | `0 12 40` black at 28 % | `0 12 40` black at 50 % | dialogs, toasts |
+
+**Contrast** (computed from the values above, WCAG 2.x):
+
+| Pair | Light | Dark | Needs |
+| --- | --- | --- | --- |
+| `text` on `surface` | 17.0 | 13.5 | 4.5 |
+| `text` on `selected` | 14.1 | 10.9 | 4.5 |
+| `muted` on `surface` / `ground` / `selected` | 6.3 / 5.8 / 5.2 | 6.6 / 7.1 / 5.3 | 4.5 |
+| `onAccent` on `accent` | 6.2 | 7.2 | 4.5 |
+| `accent` on `surface` | 6.2 | 6.4 | 4.5 |
+| `link` on `surface` | 6.2 | 7.4 | 4.5 |
+| `warning` on `surface` | 5.1 | 7.6 | 4.5 |
+| `danger` on `surface` | 5.4 | 6.9 | 4.5 |
+| `success` on `surface` | **4.4** (icons, dots and large text only) | 7.1 | 3 / 4.5 |
+| `control` on `surface` / `ground` / `selected` | 3.8 / 3.5 / 3.2 | 4.0 / 4.3 / 3.2 | 3 |
+| `lineStrong` on `surface` | 1.6 | 1.9 | decorative only |
+| focus ring (`accent`) on `surface` | 6.2 | 6.4 | 3 |
+
+**High contrast** (`org.freedesktop.appearance` `contrast` = 1): `line`, `divider` and
+`lineStrong` take the `control` colour, `muted` takes `textSoft`, and the focus ring grows to 3 px.
+
+**Light or dark**: follows the Settings portal's `color-scheme` unless Settings › General says
+otherwise; switches live, without a restart.
+
+### 3.2 Type
+
+Inter, bundled (`app/resources/fonts`, SIL OFL), weights 400, 600, 700. Sizes in pixels at a text
+scale of 1.0.
+
+| Token | Size / weight | Line height | Use |
+| --- | --- | --- | --- |
+| `title` | 24 / 700 | 30 | page and status titles |
+| `dialogTitle` | 18 / 700 | 24 | dialog titles |
+| `heading` | 15 / 700 | 20 | section and card titles (600 for the folder path and storage figure on cards) |
+| `body` | 14 / 400 (600 for names and buttons) | 20 | everything else |
+| `small` | 13 / 400 (600 for links and the "Add account" and "Settings" rows) | 18 | card details, list actions, paragraphs on cards |
+| `caption` | 12 / 400 (600 for card labels) | 16 | second lines, times, sizes, footnotes |
+| `label` | 11 / 600, upper case, tracking 0.06 em | 14 | sidebar section label ("ACCOUNTS") |
+
+Paths and client IDs use the same font; tabular figures (`font.features: { "tnum": 1 }`) for sizes,
+speeds and counts so columns line up.
+
+**Text scale**: every size above is multiplied by the system's text scale (the ratio of the system
+UI font to the desktop's default, as Qt's platform theme reports it), clamped to 1.0–2.0; heights
+of rows that hold text grow with it.
+
+### 3.3 Spacing, sizes, radius
+
+| Token | Value | Use |
+| --- | --- | --- |
+| `space1`…`space8` | 4, 8, 12, 16, 20, 24, 28, 32 | the only gaps and paddings |
+| `pagePadding` | 28 (`space7`) top and bottom, 32 (`space8`) sides | main pane |
+| `flowWidth` | 480 max | first-run and add-account column |
+| `flowTopOffset` | 64 | the flow column's distance from the top |
+| `paragraphWidth` | 560 max | long paragraphs (safety stop) |
+| `sidebarWidth` | 236 | fixed |
+| `controlHeight` | 38 | buttons, text fields, combo boxes, "Add account", "Settings" row |
+| `rowHeight` | 48 | two-line rows: sidebar accounts, activity, file lists with a second line |
+| `rowHeightCompact` | 40 | one-line rows (file lists) |
+| `settingsRowMin` | 56 | settings rows |
+| `tableHeaderHeight` | 32 | header rows of the tree and lists |
+| `treeRowHeight` | 36 | selective sync tree; also combo box popup rows |
+| `treeIndent` | 20 | per level |
+| `treeMinRows` | 3 | the tree card never gets shorter than three rows |
+| `disclosureTarget` | 24 | chevron target in the tree |
+| `columnSize` / `columnTime` / `columnAction` / `columnFolder` | 80 / 70 / 150 / 200 | fixed list columns |
+| `avatar` | 32 | sidebar and settings avatars |
+| `statusDot` | 8 | sidebar status dot |
+| `chip` | 30 | icon chip in list rows |
+| `statusCircle` | 52 | the status icon circle in page headers and error pages |
+| `appIconLarge` | 64 | welcome page |
+| `checkBox` | 18 | check box |
+| `switchTrack` / `switchThumb` / `switchInset` | 40×22 / 16 / 3 | switch |
+| `progressHeight` | 6 | progress bars |
+| `radiusControl` | 8 | buttons, fields, rows, avatars |
+| `radiusCard` | 10 | cards |
+| `radiusDialog` | 12 | dialogs, toasts |
+| `radiusChip` | 7 | icon chips |
+| `radiusCheck` | 5 | check boxes |
+| `radiusSwitch` | 11 | switch track (thumb fully round) |
+| `radiusProgress` | 3 | progress track and fill |
+| `dialogWidth` / `dialogWidthWide` / `dialogWidthLarge` | 440 / 480 / 560 | dialogs; always at most the window width minus 2×`space6` |
+| `toastMaxWidth` | 480 | toasts; always at most the main pane minus 2×`space4` |
+| `focusRing` | 2 px `accent`, 2 px outside the control | every focusable control |
+| `iconSmall` / `icon` / `iconStatus` | 16 / 20 / 28 | buttons and rows / banners / status circle |
+| `pointerTarget` | 32 minimum | every clickable thing (a check box's target is its whole row) |
+| `disabledOpacity` | 0.45 | disabled controls |
+| `spinnerSmall` / `spinnerLarge` | 16 / 24 | spinners in rows and lines / on pages and in cards |
+| `checkBoxBorder` | 1.5 | the unchecked check box's border |
+| `tabUnderline` | 2 | the active tab's underline |
+
+### 3.4 Elevation
+
+Flat by default: cards have a 1 px `line` border and no shadow. Only dialogs and toasts float, with
+`shadow`.
+
+### 3.5 Timing
+
+See §13 for motion. Other timings, also in `Theme`: `checkDelay` 300 ms (the pause after typing
+before a path is checked), `undoGrace` 8 s (a toast's Undo window), `undoHoldLimit` 60 s (the
+daemon's upper limit for a held change, §4.5).
+
+## 4. The window
+
+### 4.1 Frame and size
+
+- The frame and title ("my-drive") are the desktop's. The window title does not change per page.
+- Default 820×600; minimum 640×480; remembers size and maximised state (kept by the window's Rust
+  side under `$XDG_STATE_HOME/my-drive/`, never in the daemon's database).
+- Single instance: starting the app again raises the open window (ARCHITECTURE §4).
+- **Wide layout** (760 px and wider): as described per page. **Narrow layout** (below 760 px): the
+  folder and storage cards stack; the header's buttons wrap to a row under the title; the safety
+  page's two choices stack; the conflict columns stack.
+- **Small heights**: every page scrolls as a whole; bottom bars (flow, selective sync) stay pinned
+  to the bottom of the pane; the tree card keeps at least `treeMinRows` rows and the page scrolls
+  around it; dialogs centre on the whole window, are `min(their width, window − 2×space6)` wide and
+  scroll their body while title and buttons stay put.
+
+### 4.2 Regions and the sidebar
+
+```
+┌──────────── sidebar 236 ────────────┬──────────────── main pane ─────────────────────┐
+│ ACCOUNTS                            │  page (padding 28 / 32)                        │
+│ [P] Personal                      ● │                                                │
+│     OneDrive · up to date           │                                                │
+│ [W] Work                          ● │                                                │
+│     OneDrive · syncing 3 files      │                                                │
+│ [+ Add account]                     │                                                │
+│                                     │                                                │
+│ [⚙ Settings              Ctrl+,]   │                         toast (bottom centre)  │
+└─────────────────────────────────────┴────────────────────────────────────────────────┘
+```
+
+**Sidebar** (`ground`, 1 px `line` on its right edge, padding `space5` top and bottom, `space3`
+sides, rows `space1` apart):
+
+- The label "ACCOUNTS" (`label`, `muted`), `space2` below it.
+- One row per account (`rowHeight`, padding `space2` × `space3`, `radiusControl`): avatar
+  (`avatar`, `radiusControl`, the first letter in `small` 700; `accent` fill with `onAccent` when
+  selected, else `muted` fill with `surface` text in light and `lineStrong` fill with `text` in
+  dark), `space3`, the name (`body` 600, `text`) over the state (`caption`, `muted`), and at the
+  right the `statusDot`. Selected row: `selected` fill. Hover: `hoverOverlay`.
+- `space2` below the last account: **Add account** (`controlHeight`, dashed 1 px `lineStrong`
+  border, `radiusControl`, plus icon `iconSmall`, `small` 600 `textSoft`).
+- A spacer, then **Settings** (`controlHeight`, no border, gear icon, `small` 600 `textSoft`, the
+  shortcut "Ctrl+," at the right in `caption` `muted`).
+- The sidebar is hidden during the first run (no account yet).
+
+**Main pane** (`surface`): one page at a time. Pages: the account page (§5), its sub-pages
+(Activity, Conflicts, Choose folders, the safety stop), Settings, and the add-account flow.
+Sub-pages show a quiet **Back** button (arrow icon) at the top left and the account's name as a
+`caption` above the title.
+
+**Toasts** float at the bottom centre of the main pane (§12.10).
+
+### 4.3 Keyboard, everywhere
+
+| Key | Does |
+| --- | --- |
+| Tab / Shift+Tab | next / previous control; order: sidebar list → Add account → Settings → page, top to bottom, left to right → toast (last, when one shows) |
+| F6 / Shift+F6 | jump between regions: sidebar, page, toast |
+| Up / Down in the sidebar | move between accounts; the page follows (navigation list) |
+| Ctrl+1 … Ctrl+9 | show account 1–9 |
+| Ctrl+, (also Ctrl+Shift+,) | Settings |
+| Ctrl+N | Add account |
+| Ctrl+O | open the current account's folder in the file manager |
+| F5 | check for changes now (current account) |
+| Esc, Alt+Left | back to the account page from a sub-page or Settings; cancel a dialog |
+| Ctrl+Z | in a focused text field: the field's own undo; elsewhere, while an Undo toast shows: Undo |
+| Ctrl+? | the keyboard shortcuts dialog |
+| Ctrl+W, Ctrl+Q | close the window (sync carries on) |
+
+Opening a page moves focus to its first control and the page's accessible name (its title) is
+announced. Focus is always visible (`focusRing`), including on list rows.
+
+### 4.4 Where GNOME and KDE differ, and what we chose
+
+| Topic | GNOME HIG | KDE HIG | my-drive |
+| --- | --- | --- | --- |
+| Capitalisation | header case on buttons | title case | sentence case (§2) |
+| Dialog buttons | Cancel left, action right | OK, Cancel at right | Cancel left, action right |
+| Preferences | separate dialog, applies at once | separate window, often Apply/OK | page in the window, applies at once |
+| Preferences shortcut | Ctrl+, | Ctrl+Shift+, | both |
+| Menus | primary menu in the header bar | menu bar | none needed |
+| Window frame | client-side header bar | server-side title bar | the desktop's own |
+| Tray | none | system tray | a shortcut only (§11.2) |
+| Sizes | decimal (GB = 10⁹) | binary (GiB) | the provider's, 1024-based labelled GB (§14) |
+
+### 4.5 How the window talks to the daemon
+
+These rules apply to every "What the daemon provides" table below. Names there are indicative;
+`crates/ipc` owns the final shapes.
+
+- **Who may call.** The daemon identifies every caller (ARCHITECTURE §4) and refuses the ones it
+  cannot place: no pidfd, a sandbox other than our own app, or (natively) another pid namespace,
+  such as a CLI run inside toolbox or distrobox, which is told to run on the host. In the Flatpak
+  each sandbox has its own pid namespace, so our window and CLI identify themselves once per
+  connection with `Hello(token)`, the random token the daemon wrote at start to
+  `$XDG_RUNTIME_DIR/app/io.github.dogusp.MyDrive/`. Of the callers it admits:
+  - **own**: our own window and CLI only. This guards against mistakes and against other sandboxed
+    apps; it is **not** a wall against the user's own unsandboxed programs, which can run
+    `my-drive-cli` like the user can.
+  - **any**: any admitted caller.
+  - The rule for "own": a call is "own" when it adds, moves or re-points a sync folder; changes a
+    sign-in, a client ID or the safety limits; removes or uploads files (including changing what is
+    ignored); opens a file in another program; renames an account; stops the daemon; or returns
+    remote listings beyond what syncs here (the OneDrive folder tree, safety-stop file lists,
+    conflicts and files that can't sync, who changed a file, Microsoft's messages). Everything else
+    is "any": the names of files that sync, in status and activity, are the user's own files.
+- **What the daemon broadcasts.** Signals and property changes reach every listener on the bus, so
+  the caller check cannot cover them. Signals that carry own-only data (`SignInProgress`, and any
+  other that carries a remote listing, a Microsoft message or another account's e-mail) are sent
+  unicast, only to our own window's and CLI's connections. Own-only properties announce a change
+  with an invalidation only, never their values. The broadcast `*Changed(account)` signals carry
+  ids only.
+- **Bounds, checked in the daemon.** Paths are valid UTF-8 and at most `PATH_MAX` bytes; only a
+  leading `~/` is expanded. List calls take `limit` ≤ 500. `page`, `sort` and every choice are
+  enums. An `excluded` folder list holds at most 10,000 ids, each checked against the account's
+  drive. `grace` is 0…`undoHoldLimit`. Ids handed out (pending changes, check tokens, diagnostic
+  previews, sign-ins) are random 128-bit values bound to the bus connection that received them.
+- **Pending changes (Undo).** An undoable action is sent with a grace period and returns a change
+  id; the daemon applies it when the grace ends, never before. **A grace of 0 applies at once**: the
+  CLI sends 0, since a terminal has no toast.
+  - `HoldPendingChange(id)` / `ReleasePendingChange(id)`: the window holds the change while the
+    toast is hovered or focused, or while a screen reader keeps the toast open. The daemon applies a
+    held change at `undoHoldLimit` (60 s) at the latest, whatever the window says.
+  - `CommitPendingChange(id)`: a newer toast replaces an older one, and the older change is
+    applied at once.
+  - `CancelPendingChange(id)`: Undo.
+  - Hold, Release, Commit and Cancel are accepted only from the bus connection that created the
+    change; any other caller gets "unknown change".
+  - A pending change is **cancelled**, never applied, when the window that made it closes (its bus
+    connection drops), when the daemon stops, or when its account signs out. Cancelling is the safe
+    side: nothing moves. The next time the window opens, the choice is as it was before.
+  - Signal `PendingChangeFinished(id, applied | cancelled | failed{reason})`.
+- **What the window shows.** `ReportView(account?, page, focused)` (own) tells the daemon which
+  account and page the window shows and whether it has focus, so notifications about what the user
+  is already looking at are not sent (§11.1). A dropped connection means "no window".
+- **No automatic restart.** The window starts the daemon (D-Bus activation) only once, when the
+  window itself starts. Every later call is sent with the bus's "no auto-start" flag. When the
+  daemon announces `Quitting` (Quit from the tray, the CLI or Settings), the window closes too. When
+  the daemon disappears without announcing it, the window shows a full-pane page: title **my-drive
+  stopped**, body "The part of my-drive that syncs in the background isn't running, so nothing is
+  syncing.", primary **Start again** (the one explicit way to start it from an open window). The
+  page watches the bus's `NameOwnerChanged` and leaves by itself when the daemon's name has an owner
+  again (for example when systemd restarted it).
+- **One keyring prompt at a time.** The daemon keeps at most one Secret Service unlock prompt open;
+  a second request while one is showing waits for it.
+
+## 5. The account page
+
+### 5.1 Layout
+
+From top to bottom, `space6` between blocks:
+
+1. **Status header** (one row in the wide layout): the `statusCircle` (the state's tint, §5.2) with
+   an `iconStatus` icon in the state's colour; `space4`; the title (`title`, `text`) over the
+   detail (`body`, `muted`); then the state's buttons, `space4` apart, secondary first, primary last.
+2. **A banner**, when something needs a look but sync goes on (§5.3).
+3. **Cards** (two equal columns, `space4` apart; stacked in the narrow layout), each `radiusCard`,
+   1 px `line`, padding `space4`:
+   - **Folder**: label "Folder" (`caption` 600, `muted`); the path (`heading` at 600, `text`,
+     middle-elided); "{kept} of {total} folders on this computer · [Choose folders]" (`small`,
+     `muted`, the link in `link`).
+   - **Storage**: label "Storage"; "{used} of {total} used" (`heading` at 600); a progress bar,
+     `space2` below.
+   While the account is syncing, a single **Transfers** card replaces both: up to three rows, each
+   the file name (`small` 600, `text`) with "{done} of {size}" or "queued" at the right (`small`,
+   `muted`) over a progress bar, `space3` between rows; then "and {n} more" (`caption`) when there
+   are more. The cards come back when syncing ends.
+4. **Recent activity**: heading "Recent activity" (`heading`) with **Show all** (link) at the right;
+   then six rows (`rowHeight`, 1 px `divider` on top of each): an icon `chip` (`subtle`,
+   `radiusChip`, `iconSmall` `muted` icon by kind), `space3`, the name (`body` 600) over the folder
+   (`caption`, `muted`), the action (`small`, `textSoft`, `columnAction` wide), the time
+   (`caption`, `muted`, `columnTime`, right-aligned). Actions: Uploaded · Downloaded · Renamed ·
+   Moved · Moved to trash · Moved to recycle bin · Conflict · both kept · Removed from this
+   computer (in the trash) · Can't sync. A row that has a page (conflict, can't sync) opens it.
+   **Show all** opens the Activity page: the same list, all of it, newest first, loaded as it
+   scrolls. Empty: "Nothing yet. Changes appear here as they sync."
+
+### 5.2 States
+
+| State | Circle / dot | Title | Detail | Buttons (secondary…, primary) |
+| --- | --- | --- | --- | --- |
+| Up to date | success | Up to date | Checked 2 minutes ago | Pause, **Open folder** |
+| Syncing | accent | Syncing | 3 files uploading · 48 MB left | Pause, **Open folder** |
+| Paused | muted | Paused | Nothing syncs until you resume. | Open folder, **Resume** |
+| Metered | muted | Waiting for an unmetered network | Small changes still sync; large files wait. | Sync anyway, **Open folder** |
+| Offline | muted | Offline | Changes will sync when you're back online. | **Open folder** |
+| Safety stop | warning | Syncing stopped to keep your files safe | {n} files would be deleted. Nothing was deleted. | Open folder, **Review** |
+| OneDrive looks empty | warning | Syncing stopped: OneDrive suddenly looks empty | my-drive deleted nothing on this computer. This often passes; my-drive checks again every few minutes. | Review, **Check again** |
+| Signed out | warning | Sign in to keep syncing | Microsoft ended the sign-in for {email}. Your files are safe. | Open folder, **Sign in** |
+| Keyring locked | muted | Waiting for your keyring | Unlock it so my-drive can keep syncing. | **Unlock** |
+| Folder missing | warning | Your OneDrive folder is missing | {path} isn't there. If it's on a disk that isn't connected, connect it. Nothing was deleted on OneDrive. | Download again, **Locate folder…** |
+| Disk full | warning | The disk is full | Free up space on this disk, or choose fewer folders. | Open folder, **Choose folders…** |
+| Setup not finished | muted | Finish setting up | Choose where your files go. | **Continue setup** |
+
+The circle's fill is the matching tint (`successTint`, `accentTint`, `warningTint`; `subtle` for
+muted states).
+
+**Sidebar state line** (`caption`, `muted`, never coloured): "OneDrive · up to date",
+"OneDrive · syncing 3 files", "OneDrive · paused", "OneDrive · waiting for network",
+"OneDrive · offline", "Needs attention" (safety stop, OneDrive looks empty, signed out, folder
+missing, disk full), "OneDrive · waiting for keyring", "Setup not finished". The dot takes the
+state's colour from the table. The row's accessible name is "{name}, {provider}, {state}".
+
+**Sign in** opens a dialog (`dialogWidthWide`) titled **Sign in to {account}** with the Waiting,
+keyring and error states of §7.3, plus one more: if Microsoft returns a different account, the
+dialog shows **That's a different account** — "You signed in as {other}. Sign in as {email} to
+continue." — with **Try again**; the stored sign-in stays as it was and the other account's tokens
+are discarded without being stored. On success the dialog closes and syncing resumes; toast
+"Signed in". The same word, **Sign in**, is used on the account page, in this dialog and in the
+notification (§11.1).
+
+**Locate folder…** opens the desktop's folder chooser; the daemon checks the folder with the rules
+of §7.4 and returns a check token bound to the folder's identity, then:
+- the folder has the stored identity (file system id, inode, birth time): syncing resumes there;
+  toast "Found {path}. Syncing again.";
+- it is another folder: a dialog **Use this folder instead?** — "This isn't the folder my-drive
+  synced before. my-drive will treat it as a new folder and merge it with OneDrive: nothing on
+  OneDrive is deleted, and files that differ are both kept. The {n} files in it will be uploaded to
+  OneDrive." (the last sentence only when it holds files) — **Cancel**, **Use this folder**. The
+  daemon repeats every check when **Use this folder** sends the token back.
+
+**Download again** opens a dialog **Download again into {path}?** — "my-drive creates this folder
+again and downloads your chosen folders into it. If this folder is on a disk that isn't connected,
+connect it instead." — **Cancel** (focused), **Download again**. The path is checked with the rules
+of §7.4 first; the folder starts from an empty record of what was synced, so nothing is deleted on
+OneDrive.
+
+**Review** on "OneDrive looks empty" opens the remote-side safety stop (§6), where **Check again**
+is the recommended action.
+
+### 5.3 Banners
+
+- Conflicts (info): "2 files changed in two places. Both copies were kept." · **Review**
+- Files that can't sync (warning): "3 files can't sync." · **Review**
+- Watch limit (info): "my-drive checks this folder every few minutes, because your system's limit
+  on watched folders is reached. To raise it, run:" then the command the daemon built in a
+  read-only field, · **Copy**. The daemon names the limit that was reached
+  (`fs.inotify.max_user_watches`, `fs.inotify.max_user_instances`, or both), each with an integer
+  above the current value, in one command that writes one file with both lines (for a limit that
+  was not reached, the larger of its current value and the one already in the file, so an earlier
+  setting is never lost):
+  `printf 'fs.inotify.max_user_watches=<integer>\nfs.inotify.max_user_instances=<integer>\n' | sudo tee /etc/sysctl.d/90-my-drive.conf && sudo sysctl --system`
+
+### 5.4 What the daemon provides
+
+| Kind | Name | Caller | Carries |
+| --- | --- | --- | --- |
+| property | `AccountStatus(account)` | any | `{state, detail_values, last_checked, transfers: [{name, done, size, queued}], more_transfers}` |
+| method | `Pause(account)`, `Resume(account)` | any | |
+| method | `SyncAnyway(account)` | any | lets large transfers run on the metered network until the queue is empty |
+| method | `CheckNow(account)` | any | F5 and "Check again" |
+| method | `UnlockKeyring()` | any | asks the Secret Service to unlock (its own prompt shows; one prompt at a time) |
+| method | `ReauthenticateAccount(account)` | own | starts a sign-in as in §7.8; `Failed{DifferentAccount{other_email}}` when the canonical identity (Graph `/me` id, plus the tenant id for work or school, plus the `/me/drive` id and drive type) differs from the stored one; the other account's tokens are discarded, never stored |
+| method | `LocateSyncRoot(account, path)` | own | `SameFolder` (resumes), `OtherFolder{file_count, check_token}`, or `Refused{reason}` |
+| method | `UseSyncRoot(account, check_token)` | own | after the dialog; the daemon repeats every check against the token's folder identity |
+| method | `DownloadAgain(account)` | own | re-checks the path, recreates it (0700), starts from an empty base |
+| method | `Activity(account, offset, limit ≤ 500)` | any | `[{kind, name, folder, time, page?}]`; signal `ActivityAdded(account)` |
+| method | `WatchLimitCommand()` | any | the command of §5.3, integers filled in by the daemon |
+| method | `OpenSyncRoot(account)` | any | opens the folder through the OpenURI portal's `OpenFile` with the folder's fd; without the portal, `xdg-open` on the sync folder |
+| signal | `AccountChanged(account)` | | |
+
+## 6. The safety stop
+
+A sub-page of the account, opened from **Review** or the notification. Layout, top to bottom,
+`space5` between blocks:
+
+1. **Header**: the `statusCircle` in `warningTint` with a shield icon in `warning`; `space4`; the
+   title **Syncing stopped to keep your files safe** (`title`) and a paragraph (`body`, `textSoft`,
+   `paragraphWidth`): "{n} files disappeared on this computer, most of them from **{folder}**. That
+   is {percent} of the files in your OneDrive folder, far more than usual, so my-drive deleted
+   nothing on OneDrive and is waiting for you."
+2. **Two choice cards** side by side (`space4` apart; stacked in the narrow layout), padding
+   `space4`, `space2` between their lines:
+   - **Bring them back** (recommended: `successTint` fill, `successLine` border): `heading`, then
+     "Download the {n} files from OneDrive into this folder again. Choose this if you did not mean
+     to delete them, or a disk was not mounted." (`small`, `textSoft`), then primary **Restore {n}
+     files**.
+   - **Delete them on OneDrive too** (plain card): "They go to the OneDrive recycle bin, where they
+     stay for up to 30 days. Choose this if you removed them on purpose." then secondary **Move to
+     recycle bin**. For work and school accounts the sentence uses the number of days the daemon
+     reports, or "where your organisation keeps them for a while" when it reports none.
+3. **File list card** (`radiusCard`, 1 px `line`, no padding): a `subtle` header band
+   (`tableHeaderHeight` + `space2`, padding `space4` sides) with "Files that would be deleted"
+   (`small` 700) and the link **Review all {n}** at the right; then as many `rowHeightCompact` rows
+   as fit (at least four): name (`small`, `text`), folder (`small`, `muted`, `columnFolder`), size
+   (`small`, `muted`, `columnSize`, right-aligned). **Review all** opens the full list on its own
+   page, sortable by name, folder and size.
+4. **Footnote** (`caption`, `muted`), with the live values: "my-drive stops when one sync would
+   delete more than {percent}% of the files in your OneDrive folder or more than {files} files.
+   Change it in [Settings › Sync] (opens the Safety section). Esc closes, nothing changes."
+
+**The remote-side variant** (files disappeared on OneDrive): paragraph "{n} files disappeared from
+OneDrive, most of them from **{folder}**. That is {percent} of the files in your OneDrive folder,
+far more than usual, so my-drive deleted nothing on this computer and is waiting for you.";
+**Bring them back** — "Upload the {n} files from this computer to OneDrive again. Choose this if
+they were deleted by mistake or on another device." — **Upload {n} files**; **Delete them here
+too** — "They go to the trash on this computer. Choose this if you removed them on purpose." —
+**Move to trash**.
+
+**OneDrive suddenly looks empty** (reason `looks_empty`): title **Syncing stopped: OneDrive
+suddenly looks empty**; paragraph "OneDrive answered as if your files were gone. That is usually a
+passing fault at Microsoft's end, so my-drive deleted nothing on this computer and checks again
+every few minutes." Instead of the two cards: primary **Check again** (recommended, focused) and,
+below it, a plain card **Upload them again** — "Only if you know your OneDrive was emptied. The
+{n} files on this computer are uploaded to OneDrive again." — secondary **Upload {n} files**.
+Deleting the local copies is not offered (the daemon refuses `ApplyDeletions` for this reason).
+Footnote: "my-drive always stops when OneDrive suddenly looks empty. Esc closes, nothing changes."
+
+**The approval covers only what is listed.** The stop's set of files is frozen when the stop is
+raised; deletions that arrive later wait for the next sync cycle and are checked against the
+limits again, so a deletion still in progress cannot keep changing the page. The stop carries a
+`stop_id` that changes only when that frozen set or the limits change. If it changed between
+showing and choosing, the choice is refused, the page reloads and shows the line "The list
+changed. Look at it again." above the cards; nothing is applied.
+
+Focus starts on the recommended button; Esc goes back to the account page with nothing changed; the
+page stays reachable from the header's **Review** until the user picks one. The choice is applied
+at once (no Undo toast: both choices are themselves reversible, from the trash or the recycle bin)
+and the account page shows the result.
+
+| Kind | Name | Caller | Carries |
+| --- | --- | --- | --- |
+| property | `SafetyStop(account)` | any | `{stop_id, side: local\|remote, reason: limit\|looks_empty, count, percent, main_folder, limits: {percent, files}, retention_days?}` |
+| method | `SafetyStopFiles(account, stop_id, offset, limit ≤ 500, sort: name\|folder\|size)` | own | `[{name, folder, size}]` |
+| method | `ResolveSafetyStop(account, stop_id, BringBack \| ApplyDeletions)` | own | `Ok`, `Changed` (the page reloads), `NotOffered` (`ApplyDeletions` for `looks_empty`); applies to exactly the files of that `stop_id` |
+
+## 7. First run and adding an account
+
+### 7.1 Layout
+
+No sidebar on the first run (there is no account); when another account is added, the flow fills
+the main pane and the sidebar stays, with "Add account" shown as selected.
+
+```
+┌───────────────────────────── main pane / window ──────────────────────────────┐
+│                     column, max 480 px, centred, 64 px from the top           │
+│                     STEP 1 OF 3        (caption, muted)                       │
+│                     Title                                                     │
+│                     Body                                                      │
+│                     content (fields, tree card)                               │
+│                                                                               │
+├──────────────────────────── bottom bar, 1 px line on top ─────────────────────┤
+│ Cancel setup (quiet)                          [secondary]   [primary]         │
+└───────────────────────────────────────────────────────────────────────────────┘
+```
+
+The bottom bar has `space4` vertical and `space6` horizontal padding, `line` on top, and stays
+pinned while the column scrolls. The welcome page has no step label and no bottom bar; it is
+centred vertically (a status page, as both HIGs do for empty states).
+
+Steps: **Sign in → Folder → Choose folders**. A provider step appears before "Sign in" only when
+more than one provider is supported (§7.8); then it is a list of providers by name, each a
+`rowHeight` row with a neutral cloud icon.
+
+| Page | Bottom bar left | Bottom bar right | Esc |
+| --- | --- | --- | --- |
+| Welcome | (no bar) | (no bar) | nothing |
+| Sign in, ready | Cancel setup | — (the action is in the column) | Cancel setup |
+| Sign in, waiting or keyring | Cancel setup | — (the page's own **Cancel** stops this attempt) | stop this attempt |
+| Sign in, error pages | Cancel setup | — | Cancel setup |
+| Folder | Cancel setup | Use another account, **Continue** | nothing |
+| Choose folders | Cancel setup | Back, **Start syncing** | Back |
+
+**Cancel setup** is on every page but the welcome page. Before sign-in succeeded it stops any
+attempt and leaves the flow (the first run returns to the welcome page; otherwise the previous
+account shows). After sign-in it removes the half-added account and its key from the password
+store, then leaves the same way; no dialog, as no file exists yet; toast "Setup cancelled". **Use
+another account** does the same removal and returns to Sign in (ready).
+
+### 7.2 Welcome (first run only)
+
+- App icon (`appIconLarge`), title **Welcome to my-drive**.
+- Body: "my-drive keeps a folder on this computer in step with your OneDrive. It works quietly in
+  the background. Anything my-drive removes goes to the trash or the recycle bin first."
+- Primary button **Add account** (focused; Enter).
+- Accessible name of the page: "Welcome to my-drive".
+
+### 7.3 Sign in
+
+**Ready.** Step "Step 1 of 3". Title **Sign in to OneDrive**. Body: "Personal, work and school
+accounts all work. You sign in on Microsoft's own page in your browser; my-drive never sees your
+password." Primary **Sign in with browser** (focused). Below it a collapsed expander **Advanced**
+holding:
+
+- Text field **Your own client ID** (placeholder `00000000-0000-0000-0000-000000000000`), help:
+  "Only needed when your organisation blocks the built-in one. Leave it empty to use my-drive's.
+  It applies to this account only. [How to create one]" (the link opens a read-only help variant of
+  the client ID dialog of §9.4: the same list of Entra settings and the redirect address, with only
+  a **Close** button, since there is no account yet to save it to).
+- Invalid text shows "That isn't a client ID. It looks like 1a2b3c4d-1a2b-1a2b-1a2b-1a2b3c4d5e6f."
+  and disables **Sign in with browser** until fixed or cleared.
+
+Before the browser opens, the daemon checks the password store; if it is missing or stays locked,
+the matching state below shows instead, and no browser opens.
+
+**Waiting.** Title **Continue in your browser**. Body: "A sign-in page from
+login.microsoftonline.com opened in your browser. Come back here when you're done." A spinner
+(accessible name "Waiting for sign-in"). Quiet button **Copy sign-in address** with the caption
+"If no browser opened, paste the address into one." (toast "Address copied"; the clipboard entry is
+marked secret, `x-kde-passwordManagerHint` = `secret`, so clipboard managers do not keep it in
+their history). Secondary button
+**Cancel** (Esc) stops this attempt and returns to Ready. When the browser could not be started at
+all, the body reads "my-drive couldn't open a browser. Copy the sign-in address and paste it into
+one." and the copy button is primary.
+
+**Keyring locked.** Title **Unlock your keyring**. Body: "my-drive keeps your sign-in in your
+system's password store, and it is locked. Unlock it in the window your desktop opened." Spinner,
+**Cancel**. If the user dismisses the unlock prompt: title **The keyring is still locked**, body
+"my-drive can't save your sign-in until it is unlocked.", **Try again** (primary), **Cancel**.
+
+**Success.** No page of its own: the flow moves to the folder step, whose first line reads "Signed
+in as {email} · {personal account | work or school account}".
+
+**Errors.** Same layout: a `statusCircle` with the state's icon (warning or danger tint), a title,
+a body, actions. A quiet **Show details** expander holds Microsoft's message and error code, in
+plain text, selectable, with **Copy details**.
+
+| Error | Title | Body | Actions |
+| --- | --- | --- | --- |
+| No password store | my-drive needs a password store | To keep you signed in, my-drive stores a key in your system's password store (the Secret Service), and none is running. Install one of these, log out and back in, then try again: GNOME Keyring (`gnome-keyring`), KWallet (`kwalletd6`), or KeePassXC with its Secret Service integration turned on. | **Try again** |
+| Organisation must approve | Your organisation has to approve my-drive | {Organisation} lets only approved apps reach work files. Ask your IT administrator to approve my-drive, or use a client ID of your own under Advanced. | **Copy a request for your administrator**, Try again; Advanced opens by itself |
+| Blocked by policy | Your organisation blocked this sign-in | Its rules don't allow signing in from this app or this device. Your IT administrator can tell you why; the details below help them. | Copy details, **Try again**; Advanced opens by itself |
+| Cancelled in the browser | Sign-in was cancelled | Nothing was changed. You can try again whenever you like. | **Try again** |
+| Took too long (10 minutes) | Sign-in took too long | The sign-in page stopped waiting after 10 minutes. Start again to get a new one. | **Try again** |
+| Offline | Can't reach Microsoft | Check your internet connection, then try again. | **Try again** |
+| Already added | This account is already added | {email} already syncs to {path}. | **Show account** |
+| Already added, setup not finished | This account is already added | {email} is already added; its setup isn't finished. | **Continue setup** |
+| Different account (signing in again only) | That's a different account | You signed in as {other}. Sign in as {email} to continue. | **Try again** |
+| Any other | Sign-in didn't work | Microsoft answered with an error. The details below say what it was. | Copy details, **Try again** |
+
+"{Organisation}" comes only from a structured field Microsoft returns (the organisation's display
+name), never parsed out of an error message; without it the sentence starts "Your organisation".
+The administrator request copied to the clipboard is plain text: "Please approve the app my-drive
+(client ID {id}) for our organisation. It syncs OneDrive files on Linux and asks for: read and write
+the user's files, read the user's profile, stay signed in. Approve it here: {admin consent
+address}". The daemon builds that address from fixed parts only,
+`https://login.microsoftonline.com/{tid}/adminconsent?client_id={id}`, with both the tenant id and
+the client id validated as GUIDs; without a valid tenant id the request has no address and says
+"Approve it in the Microsoft Entra admin center under Enterprise applications."
+
+### 7.4 Folder
+
+Step "Step 2 of 3". Above the title, a line in `body` 600 with the account's avatar: "Signed in as
+{email}", and under it "{personal account | work or school account}" (`caption`), so the user sees
+which account the folder is for before anything syncs. Title **Where should your files go?** Body:
+"my-drive keeps a copy of your OneDrive in this folder."
+
+Field **Folder**: an editable text field holding the proposed path (shown with `~` for the home
+folder) and a secondary button **Choose…** that opens the desktop's folder chooser (FileChooser
+portal; GNOME's or Plasma's own dialog). The daemon checks the path `checkDelay` after typing stops
+and at once after **Choose…**; under the field one line shows the result:
+
+| Result | Line (icon, colour) | Continue |
+| --- | --- | --- |
+| Checking | "Checking…" (spinner, `muted`) | disabled |
+| New folder | "my-drive will create this folder, readable only by you." (`muted`) | enabled |
+| Empty folder | "This folder is empty and ready." (success icon, `text`) | enabled |
+| Holds files | Warning banner: "This folder already holds {n} files. They will be merged with your OneDrive: files that exist in both places and differ are both kept, and nothing is overwritten. The {n} files in it will be uploaded to OneDrive." | enabled |
+| Link | "This is a link to {target}; my-drive will use {target}." (`muted`); then the target is checked | per target |
+| Refused | the reason below (danger icon, `danger` text) | disabled |
+
+| Refused because | Wording |
+| --- | --- |
+| It is the home folder | This is your home folder. Choose a folder inside it, such as ~/OneDrive. |
+| It contains the home folder | This folder contains your home folder. Choose a folder inside your home folder. |
+| Settings or programs (`$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, `$XDG_STATE_HOME`, `~/.local/bin`, `~/.var`, inside or around them) | This folder holds settings and programs. Files from the cloud placed here could change what runs when you log in, so my-drive won't sync here. |
+| A hidden folder in home (`~/.*`) or inside one | This is a hidden folder, where settings and programs live. Files from the cloud placed here could change what runs on your computer, so my-drive won't sync here. |
+| `~/bin` or a folder on `$PATH`, inside one, or containing one (the user's login `$PATH` from systemd's user environment, not the sandbox's; empty, relative, `/` and `$HOME` entries ignored) | This folder holds programs you can run by name. Files from the cloud placed here could run in their place, so my-drive won't sync here. |
+| A temporary folder (`/tmp`, `/var/tmp`, `/dev/shm`, or inside one) | This is a temporary folder that the system empties. Choose a folder that stays. |
+| Not owned by you | This folder belongs to another user. Choose a folder of your own. |
+| A parent other users can write to (other than a root-owned folder with the sticky bit) | Other users can change a folder above this one, so they could swap it for another. Choose a folder inside your home folder. |
+| Path not valid UTF-8, or longer than the system allows | my-drive can't use this path: its name isn't valid text, or it is too long. Choose another folder. |
+| Keys (`~/.ssh`, `~/.gnupg`, inside or around them) | This folder holds your private keys. my-drive won't sync here: they would be uploaded, and files from the cloud could replace them. |
+| A trash folder | This is a trash folder. Choose another one. |
+| my-drive's own data | my-drive keeps its own data here. Choose another folder. |
+| Same as another account | This folder is already synced for {account}. |
+| Inside another account's folder | This folder is inside the folder of {account}. |
+| Contains another account's folder | This folder contains the folder of {account}. |
+| Network or virtual file system (NFS, SMB, sshfs, FUSE) | This folder is on a network or virtual drive ({fs}). my-drive can't see changes made to it from elsewhere, so it couldn't keep it safely in step. |
+| FAT, exFAT | This disk uses {fs}, which can't tell files apart the way my-drive needs. Choose a folder on a Linux disk (ext4, Btrfs or XFS). |
+| Not writable | You can't write to this folder. |
+| A file | This is a file, not a folder. |
+| Not a full path | Enter a full path, such as ~/OneDrive. |
+| Outside home in the Flatpak | my-drive can reach only your home folder. To use this place, run this command, then try again: (read-only field with the command the daemon built, **Copy**) |
+| Outside home in the Flatpak, path can't be given safely | my-drive can reach only your home folder, and this path can't be given to Flatpak safely. Choose a folder whose name has no ' \ : or control characters, or one inside your home folder. |
+
+When several reasons apply, the most specific one shows (keys before hidden folders, for example).
+
+The Flatpak command is `flatpak override --user --filesystem='{path}' io.github.dogusp.MyDrive`. The
+daemon builds it only when the path is valid UTF-8, holds no `'`, `\`, `:` or control character,
+and is a path on the host (not a portal document path); otherwise the second Flatpak line shows.
+
+Every check runs in the daemon. `CheckSyncRoot` returns a **check token** bound to the folder's
+identity (file system id, inode, birth time, or the parent's identity for a folder still to be
+created). **Continue** sends the token back, and the daemon repeats every check before it creates or
+uses anything; if the folder changed in between, the line under the field shows the new result and
+the flow stays on this step. A new folder is created private (0700).
+
+**Proposed path**: `~/OneDrive` for a personal account, `~/OneDrive - {organisation}` for work or
+school. The organisation's name loses `/`, NUL, control characters, the bidirectional controls of
+§14 and leading or trailing spaces; the whole folder name, including any " (2)" suffix, is cut to
+at most 255 bytes at a character boundary. If the path belongs to another account, " (2)",
+" (3)"… is added. A folder that exists but belongs to no account is proposed as is (the merge
+banner explains it).
+
+**Use another account** removes this sign-in and returns to Sign in. **Continue** (Enter) goes on.
+
+### 7.5 Choose folders (first run)
+
+Step "Step 3 of 3". Title **Choose what to download**. Body: "Unchecked folders stay on OneDrive and
+are not downloaded. You can change this later." Then the tree card of §8 (fills the remaining
+height, at least `treeMinRows`), with **Select all** and **Clear** as quiet buttons above it, and
+the summary line below it. Everything is checked at first.
+
+When the chosen folder already holds files (a merge), a folder left unchecked that also exists
+locally is not touched: what is on this computer under that name stays, is not uploaded, and is
+listed under "Files that can't sync" (§10.1, "In a folder you don't sync").
+
+**Start syncing** creates the account's folder, stores the choice and starts the first sync; the
+account page opens with the toast "{Account} is ready. Your files are downloading to {path}." On
+the first account only, start at login is turned on at this moment; in the Flatpak the Background
+portal may show the desktop's own question.
+
+### 7.6 Leaving the flow
+
+- Cancel setup, Use another account and Esc: as the table in §7.1.
+- Closing the window mid-flow keeps the account as "Setup not finished"; its row in the sidebar and
+  its page's **Continue setup** resume at the folder step.
+
+### 7.7 Accessibility and focus
+
+Each step's page has the accessible name "Step {n} of 3: {title}". Focus lands on the primary
+button on Sign in, on the folder field on Folder, on the first tree row on Choose folders. Refusal
+and merge lines are linked to the field as its accessible description and announced when they
+change (a polite live region).
+
+### 7.8 What the daemon provides
+
+| Kind | Name | Caller | Carries |
+| --- | --- | --- | --- |
+| property | `Accounts` | any | `[{id, name, provider, kind: personal\|work, email, state, setup_finished}]`; empty means first run |
+| property | `Providers` | any | `[{id, display_name}]`; the provider step shows only with two or more |
+| method | `CheckSecretStore()` | any | `Available \| Locked \| Missing` |
+| method | `BeginSignIn(provider, client_id?)` | own | a sign-in id; refuses a malformed client id; the client id is stored with the new account |
+| method | `CancelSignIn(id)` | own | |
+| signal | `SignInProgress(id, step)` | | `CheckingStore`, `WaitingForKeyring`, `BrowserOpened{host}`, `BrowserFailed`, `Succeeded{account_id}`, `Failed{error}` |
+| method | `SignInAddress(id)` | own | the authorisation address for Copy (it holds the client id, PKCE challenge and state only; nothing pre-authenticated) |
+| enum | `SignInError` | | `NoSecretStore`, `KeyringStillLocked`, `AdminConsentRequired{organisation?, admin_consent_address?}` (address built from fixed parts, §7.3), `BlockedByPolicy`, `CancelledByUser`, `TimedOut`, `Offline`, `AlreadyAdded{account_id, path?}` (no path while setup isn't finished), `DifferentAccount{other_email}`, `Provider{code, message}` (message shown as plain text) |
+| method | `ProposedSyncRoot(account)` | own | the default path (§7.4) |
+| method | `CheckSyncRoot(account, path)` | own | `New{check_token}`, `Empty{check_token}`, `HoldsFiles{count, check_token}`, `Link{target, then}`, `Refused{reason, detail, command?}`; `detail` is the other account's name or the file system type, `command` the Flatpak command |
+| method | `FinishSetup(account, check_token, excluded_folder_ids)` | own | repeats every check, creates the folder (0700) if needed, stores the selection, starts the sync; `Changed{result}` when the folder no longer matches the token |
+| method | `RemoveAccount(account)` | own | Cancel setup, Use another account (and Sign out, §9.7) |
+
+## 8. Selective sync ("Choose folders")
+
+Opened from the folder card's **Choose folders** link, Settings › Accounts, the disk-full state, or
+the first run's last step (§7.5), which uses the same tree.
+
+### 8.1 Layout
+
+Sub-page in the main pane. Top: **Back**, caption "{Account} · {path}", title **Choose folders**,
+body "Checked folders are kept on this computer. Unchecked folders stay on OneDrive only."
+Then a card (`radiusCard`, 1 px `line`) taking the remaining height (at least `treeMinRows` rows),
+containing:
+
+- a header row (`tableHeaderHeight`, `subtle`, `caption` 600): **Folder** on the left, **Size** on
+  the right;
+- the fixed first row: a checked, disabled check box, "Files outside folders", `caption` "always
+  kept · {n} files", size;
+- the tree, scrolling inside the card.
+
+Above the card at the right: quiet buttons **Select all** and **Clear**. Below the card, the
+summary area, then the pinned bottom bar (as §7.1) with **Cancel** and **Apply** (primary; disabled
+while nothing changed or while the choice does not fit).
+
+Tree row (`treeRowHeight`): `treeIndent` per level · disclosure chevron (`iconSmall` in a
+`disclosureTarget`; none for a folder without subfolders) · `checkBox` · `space2` · folder icon
+(`iconSmall`, `muted`) · `space2` · name (`body`, middle-elided) · size (`caption`, `muted`,
+`columnSize`, right-aligned, tabular figures). Selected row: `selected`; hover: `hoverOverlay`.
+
+### 8.2 The check boxes
+
+- **Checked**: the folder and everything in it are kept on this computer, including subfolders
+  created later.
+- **Unchecked**: the folder stays on OneDrive only.
+- **Partly checked** (a dash): some of its subfolders are unchecked. Clicking a partly checked box
+  checks it fully; clicking a checked box unchecks it and all below.
+- The model is a list of **excluded** folders: anything not excluded is kept, so new folders, at
+  the top or inside any kept folder, sync by default.
+
+### 8.3 What unchecking does
+
+The local copy of an unchecked folder goes to the trash and the folder stops syncing; OneDrive keeps
+it. Right before trashing, the daemon compares each file with its OneDrive copy (hash); a file that
+has no OneDrive copy or differs from it — skipped files, links, names OneDrive forbids, failed or
+pending uploads — is **not** trashed: it stays where it is and is listed under "Files that can't
+sync" (§10.1, "In a folder you don't sync"). Pending uploads are uploaded first where they can be.
+
+### 8.4 Summary area
+
+One line in `body`, live as boxes change, then more lines in `caption` when they help:
+
+| Situation | First line | More |
+| --- | --- | --- |
+| First run | Downloads {size} · {free} free on this disk | |
+| Nothing changed | No changes | {kept} of {total} folders are on this computer. |
+| More selected | Downloads {size} more · {free} free on this disk | |
+| Some unchecked | Removes {n} folders ({size}) from this computer | They stay on OneDrive. The copies on this computer go to the trash. |
+| Both | Downloads {size} more and removes {n} folders ({size}) from this computer | They stay on OneDrive. The copies on this computer go to the trash. |
+| Changes not uploaded yet in an unchecked folder | (as above) | Warning line: "{folder} has {n} changes that aren't uploaded yet. my-drive uploads them first, then removes the folder." |
+| Files only on this computer in an unchecked folder | (as above) | Line: "{n} files in {folder} exist only on this computer and stay where they are." |
+| Doesn't fit | Error banner: "Not enough space: {size} to download, {free} free. Uncheck some folders, or move the folder to a bigger disk." | Apply disabled |
+| Tight (less than 10 % of the disk or 2 GB would be left) | Warning line: "This leaves only {left} free on this disk." | Apply enabled |
+
+### 8.5 States of the tree
+
+- **Loading the top level**: the card shows a centred spinner and "Loading your folders…".
+- **Loading a subfolder** (on expand): one indented row with a small spinner, "Loading…".
+- **Size not known yet**: the size column reads "…" with the accessible text "size not known yet".
+- **Empty drive**: in the card, "Your OneDrive has no folders yet. Everything you add later will
+  sync." **Start syncing** / **Apply** stay enabled.
+- **Error (top level)**: in the card, "Couldn't load your folders." with **Try again**, and the
+  reason in `caption`: "You're offline." / "Microsoft didn't answer. Try again in a minute."
+- **Throttled**: in the card (or the row, for a subfolder), "Microsoft asked my-drive to slow down.
+  Trying again in {n} seconds." with a countdown; it retries by itself, and **Try again** is
+  disabled until the time is up.
+- **Error (subfolder)**: an inline row "Couldn't load this folder · Try again".
+- **Applied**: back to the account page; for removals, the toast "Removing {n} folders from this
+  computer · Undo" (`undoGrace`, a pending change, §4.5). Afterwards the activity list shows
+  "Removed from this computer (in the trash)" per folder. Only additions: toast "Downloading
+  {size}" (no Undo; uncheck again to undo).
+- **Leaving with changes** (Back, Esc, Cancel): a dialog **Discard your folder changes?** — "The
+  folders you checked or unchecked stay as they were." — **Keep editing**, **Discard**.
+
+### 8.6 Keyboard
+
+The tree is one tab stop; inside it the WAI-ARIA tree pattern, which GTK and Qt both follow:
+
+| Key | Does |
+| --- | --- |
+| Up / Down | previous / next visible row |
+| Right | expand; if expanded, go to the first child |
+| Left | collapse; if collapsed, go to the parent |
+| Home / End | first / last visible row |
+| Space | toggle the row's check box |
+| Enter | expand or collapse |
+| * (asterisk) | expand all siblings |
+| typing letters | jump to the next visible folder whose name starts with them |
+| Ctrl+Enter | Apply (Start syncing on the first run) |
+| Esc | Back (with the discard question when something changed) |
+
+Tab order: Back → Select all → Clear → tree → Cancel → Apply.
+
+### 8.7 Accessibility
+
+Tree role `Tree`; rows `TreeItem` with `expandable`, `expanded`, `checkable`, `checked` and
+`checkStateMixed`; name "{folder name}", description "{size}, {checked | not checked | partly
+checked}, {n} subfolders". The summary area is a polite live region.
+
+### 8.8 What the daemon provides
+
+| Kind | Name | Caller | Carries |
+| --- | --- | --- | --- |
+| method | `ListRemoteFolders(account, folder_id?)` | own | children `{id, name, size?, has_subfolders}`; empty `folder_id` means the top level; errors `Offline`, `Throttled{retry_after}`, `Provider{…}` |
+| method | `RootFilesSummary(account)` | own | `{count, size}` of files outside folders |
+| property | `Selection(account)` | any | the excluded folder ids |
+| method | `PreviewSelection(account, excluded)` | own | `{download_bytes, remove_folders, remove_bytes, unuploaded: [{folder, count}], local_only: [{folder, count}], free_bytes, disk_bytes, fits, tight}` |
+| method | `SetSelection(account, excluded, grace)` | own | a pending change id (§4.5); `excluded` at most 10,000 ids, each checked against the account's drive |
+| signal | `SelectionChanged(account)` | | |
+
+Sizes come from the provider's folder sizes (recursive on OneDrive), so no listing of every file is
+needed before the tree shows.
+
+## 9. Settings
+
+### 9.1 Layout
+
+A page in the main pane; the sidebar's **Settings** row is selected. Top: title **Settings**, then a
+tab row: **General · Sync · Accounts · About** (Ctrl+PageUp / Ctrl+PageDown switch tabs; Left and
+Right move within the tab row). Content scrolls; groups are cards, each with a `heading` above it;
+each row is at least `settingsRowMin` high: label (`body` 600) and description (`caption`, `muted`)
+on the left, the control on the right, padding `space4`, `divider` between rows. Esc goes back to
+the account that was showing. Every change applies at once; the daemon stores settings.
+
+### 9.2 General
+
+| Row | Control | Description |
+| --- | --- | --- |
+| Start my-drive when you log in | Switch (on after the first account) | Keeps your files in step after you close this window. |
+| Show in the system tray | Switch (on) | Where your desktop has a tray. The window and notifications always work. |
+| Appearance | ComboBox: Follow system · Light · Dark | |
+| Name of this computer in conflict copies | text field (default: the first label of the host name, such as "laptop") | Shown in the names of conflict copies, such as "Recipes (conflict, laptop, 2026-12-15).md". Other people who share the folder can see it. |
+| Quit my-drive | Secondary button **Quit** | Stops syncing and closes this window until you open my-drive or log in again. |
+
+If the desktop refuses start at login (Background portal), the switch goes back off and a line
+under it reads "Your desktop didn't allow my-drive to start at login. You can allow it in your
+desktop's settings for background apps."
+
+There is no notification setting: GNOME and Plasma both let the user silence an app's
+notifications in their own settings.
+
+### 9.3 Sync
+
+**Network**
+
+| Row | Control | Description |
+| --- | --- | --- |
+| Pause large transfers on metered networks | Switch (on) | Files over 10 MB wait for an unmetered network. Small changes still sync. |
+| Limit download speed | Switch (off) + number field "KB/s" (enabled when on, default 1000) | |
+| Limit upload speed | Switch (off) + number field "KB/s" (default 500) | |
+
+Number fields apply on Enter or when focus leaves; outside 10–1,000,000 they show "Enter a number
+from 10 to 1,000,000." and keep the previous value. A KB is 1024 bytes. Accessible names "Download
+limit, kilobytes per second" and "Upload limit, kilobytes per second".
+
+**Safety** (the section the safety stop links to)
+
+Description above the card: "When one sync would delete more than either of these, my-drive
+deletes nothing and asks you first. It also always stops when your OneDrive folder itself
+disappears (for example a disk that isn't connected) or OneDrive suddenly looks empty. These checks
+can't be turned off."
+
+| Row | Control | Description |
+| --- | --- | --- |
+| Share of your files | number field, "%", default 30, range 1–90 | of the files in your OneDrive folder |
+| Number of files | number field, default 500, range 1–10,000 | in one sync |
+
+Out of range: "Enter a number from 1 to 90." / "Enter a number from 1 to 10,000.", the previous
+value kept. Quiet button **Restore defaults** under the card (toast "Safety limits restored ·
+Undo", a pending change).
+
+**Skipped files**
+
+Description: "Files and folders matching these are neither uploaded nor downloaded. Nothing is
+deleted: copies that already exist stay where they are, on this computer and on OneDrive."
+
+**Ignoring is never a deletion.** A newly ignored item stays on both sides exactly as it is; my-drive
+only stops syncing it. Removing a pattern makes matching files sync again, so they may be uploaded.
+
+- One row per pattern: the pattern (plain text), an icon button **Remove** (accessible name
+  "Remove {pattern}"). Removing shows the toast "Files matching {pattern} will sync again. ·
+  Undo" (a pending change).
+- Below: a text field (placeholder "Add a name or pattern, such as *.tmp or node_modules") and a
+  secondary button **Add** (Enter adds). Invalid: "This pattern can't be used: {reason}."
+  Duplicate: "This pattern is already in the list." Too long (over 1,024 bytes): "This pattern is
+  too long." A line break is refused: "A pattern is one line." At 1,000 patterns the field is
+  disabled with "The list is full: at most 1,000 patterns."
+- A collapsed expander **Always skipped** lists the built-in patterns (editor temporary and lock
+  files), read-only, with "my-drive always skips temporary and lock files of common editors."
+- Pattern rules (under the field, `caption`): "`*` matches any characters, `?` one character, `**`
+  any folders. A pattern without `/` matches a name anywhere; with `/` it matches a path from the
+  top of the folder. End it with `/` to match folders only."
+- Empty list: "No patterns yet. Only temporary and lock files are skipped."
+
+### 9.4 Accounts
+
+One card per account, in sidebar order. Card header: avatar, name (`heading`), "{email} ·
+{personal account | work or school account}" (`caption`). Rows:
+
+| Row | Control | Notes |
+| --- | --- | --- |
+| Name | text field | "Shown in the sidebar." Applies on Enter or focus out; spaces at the ends are trimmed. Empty: "Enter a name." Over 64 characters: "Use at most 64 characters." Control or text-direction characters: "A name can't contain control or text-direction characters." |
+| Folder | the path, then secondary **Open** and **Move…** | |
+| Folders on this computer | "{kept} of {total} folders", secondary **Choose folders…** | opens §8 |
+| Storage | "{used} of {total} used" with a progress bar | |
+| Advanced (expander) → Client ID | "Built-in" or this account's own ID, secondary **Change…** | per account |
+| | danger quiet button **Sign out** at the card's foot | |
+
+**Move…** opens the folder chooser to pick *where* the folder goes; the new path is the chosen
+place plus the folder's current name ("Move ~/OneDrive into ~/Cloud" gives `~/Cloud/OneDrive`),
+shown under the chooser's result before anything happens. The daemon checks it with the rules of
+§7.4 (returning a check token, as there) and three more:
+- the new path already exists: "{path} already exists. Choose another place.";
+- the chosen place is the folder itself or inside it: "You can't move the folder into itself.";
+- it is on another disk or another Btrfs subvolume (the rename fails with `EXDEV`): "Moving to
+  another disk isn't possible yet. Sign out, add the account again and choose the new folder; your
+  files stay where they are."
+Otherwise the window sends the check token back, the daemon repeats every check, sync pauses, the
+folder is renamed in one step (`renameat2` with `RENAME_NOREPLACE`), and sync resumes; toast "Moved
+to {path}".
+
+**Change client ID** (dialog, `dialogWidthWide`): title **Use your own client ID**. Body:
+"Register an app in the Microsoft Entra admin center with these settings, then paste its
+Application (client) ID below. It applies to {account} only." A list: "Supported account types:
+accounts in any organizational directory and personal Microsoft accounts" · "Platform: Mobile and
+desktop applications, redirect URI {redirect}" (the value the daemon uses, copyable) · "Allow
+public client flows: Yes" · "API permissions (delegated): Files.ReadWrite.All, User.Read,
+offline_access". Field **Application (client) ID** with the validation of §7.3. Caption: "You'll
+sign in again with the new ID, as {email}. Until that works, the current sign-in keeps syncing."
+Buttons: quiet **Use the built-in ID** (left, shown when an own ID is set), **Cancel**, primary
+**Save and sign in**. The sign-in then runs inside the dialog with the states of §7.3, including
+"That's a different account"; the stored sign-in and ID are replaced only when the new sign-in
+succeeds as the same account.
+
+**Sign out** (dialog): title **Sign out of {account}?** Body: "my-drive stops syncing {path}. The
+files stay on this computer and on OneDrive; nothing is deleted." When changes are waiting to
+upload, a warning line: "{n} changes haven't been uploaded yet. They stay in the folder but won't
+reach OneDrive." Buttons **Cancel** (focused), **Sign out** (danger). Signing out cancels the
+account's pending changes (§4.5) and deletes its key from the password store. The only files it
+removes are the engine's own unfinished temporary downloads: those recorded in its database whose
+identity still matches the record. Nothing else in the folder is touched. Afterwards the next
+account shows, or the welcome page when none is left; toast "Signed out of {account}".
+
+**Empty**: no accounts: "No accounts yet." with primary **Add account**.
+
+### 9.5 About
+
+- my-drive {version}, "{Installed as a Flatpak | Installed from a package}" (`caption`).
+- "Free software under the GNU GPL, version 3 or later. No ads, no tracking, no server of ours."
+- Links: **Source code**, **Report a problem** (open the project's fixed addresses through the
+  OpenURI portal; the address is the link's tooltip and accessible description), **Third-party
+  licences** (a dialog listing bundled components and their licences: Qt, Inter, Lucide, the Rust
+  crates).
+- Group **Diagnostics**: row "Save diagnostics", description "An archive to attach to a problem
+  report. You see what's in it before it's saved; my-drive never sends anything.", secondary
+  **Save diagnostics…**.
+
+**Save diagnostics** (dialog, `dialogWidthLarge`): title **Save diagnostics**; "Preparing…" with a
+spinner while the daemon builds it; then "The archive holds:" and its files with sizes
+(`version.txt`, `system.txt`, `settings.toml`, `log.txt`…), each expandable to a read-only,
+scrollable plain-text preview. Check box **Include file, folder and account names**, off, with
+"Adds file and folder names, account names and email addresses. Helps when one file won't sync;
+anyone who gets the archive can read them." Ticking it rebuilds the preview.
+
+- **Names** (replaced by placeholders unless the box is ticked): file and folder names, sync folder
+  paths (anywhere, in or outside home), account names, email addresses, Microsoft's free-text
+  messages, ignore patterns, and conflict copy names.
+- **Always replaced**, ticked or not: item, tenant and drive IDs, host names, this computer's name
+  (and the conflict-copy name of §9.2), and your user name in paths. A final pass then removes
+  anything shaped like a token or a pre-authenticated address (ARCHITECTURE §10), and a test
+  plants a fake token in every source to prove the archive never holds it.
+- **Never included**: environment variables, the machine id, the state database, and anything from
+  the password store.
+- The preview id is bound to the window's bus connection; only that window can save it.
+
+Buttons **Cancel**, primary **Save…** (the desktop's save dialog,
+suggested name `my-drive-diagnostics-{date}.tar.gz`). Toast "Diagnostics saved · Show in folder".
+
+### 9.6 Keyboard and accessibility
+
+Tab order: tab row → controls in reading order. Each row's control takes the row's label as its
+accessible name and the description as its accessible description. Switches use Qt's switch role
+where the Qt version has one, otherwise check box. The tab row has role `PageTabList`.
+
+### 9.7 What the daemon provides
+
+| Kind | Name | Caller | Carries |
+| --- | --- | --- | --- |
+| property | `Settings` | any | `{start_at_login, show_tray, appearance, conflict_device_name, pause_on_metered, download_limit?, upload_limit?, safety_percent, safety_files, ignore_patterns}`, with change signals |
+| method | `SetConflictDeviceName(name)` | own | 1–64 characters, trimmed, no `/`, control or text-direction characters (the errors of the account name field), and none of the characters OneDrive forbids in names (`" * : < > ? \ \|`), no trailing space or dot; the host-name default is cleaned the same way |
+| method | `SetStartAtLogin(bool)` | any | `Ok \| RefusedByDesktop` |
+| method | `SetShowTray`, `SetAppearance`, `SetPauseOnMetered`, `SetDownloadLimit(kbps?)`, `SetUploadLimit(kbps?)` | any | range-checked in the daemon |
+| method | `SetSafetyLimits(percent, files)`, `RestoreSafetyDefaults(grace)` | own | 1–90 %, 1–10,000; the second returns a pending change id |
+| method | `ValidateIgnorePattern(text)` | any | `Ok \| Invalid{reason} \| TooLong \| HasLineBreak \| ListFull` (at most 1,024 bytes, 1,000 patterns) |
+| method | `AddIgnorePattern(text)` | own | the same checks |
+| method | `RemoveIgnorePattern(text, grace)` | own | a pending change id |
+| property | `BuiltinIgnorePatterns` | any | read-only list |
+| method | `RenameAccount(account, name)` | own | 1–64 characters after trimming, no control or text-direction characters; `Invalid{reason}` with the wording of §9.4 |
+| method | `CheckMoveTarget(account, parent_path)` | own | the results of `CheckSyncRoot` plus `TargetExists`, `IntoItself`; `Ok{target, check_token}` |
+| method | `MoveSyncRoot(account, check_token)` | own | repeats every check; `Changed`, `OtherDisk` (`EXDEV`), `Ok` |
+| method | `SetClientId(account, id?)` | own | starts a sign-in for that account; `DifferentAccount` as in §5.4 |
+| method | `SignOut(account)` | own | cancels pending changes, deletes the key, removes only the engine's recorded temporary downloads whose identity matches |
+| property | `AccountDetails(account)` | any | `{path, kept_folders, total_folders, used, total, client_id: builtin\|own(id), unuploaded_changes}` |
+| property | `RedirectUri` | any | for the client ID help |
+| method | `PrepareDiagnostics(include_names)` | own | a preview `{id, files: [{name, size, text}]}` |
+| method | `SaveDiagnostics(preview_id, fd)` | own | the window passes the file the save dialog returned |
+| method | `Quit()` | own | announces `Quitting`, then stops (§4.5) |
+| property | `Version`, `InstallKind` | any | |
+
+## 10. Conflicts and files that can't sync
+
+### 10.1 Layout
+
+Sub-page of an account, opened from the account page's banner, an activity row ("Conflict · both
+kept"), or a notification. Top: **Back**, caption "{Account}", title **Conflicts**, body "These
+files changed in two places. Both copies were kept; choose one only if you want to." At the right
+of the title, secondary **Keep both for all** (marks every conflict reviewed; toast "Marked {n}
+conflicts as reviewed · Undo").
+
+One card per conflict, newest first:
+
+```
+┌ [file icon] Recipes.md                                   in Notes ────────────────┐
+│ ┌ OneDrive version ─────────────────┐  ┌ This computer's version ──────────────┐ │
+│ │ Recipes.md                         │  │ Recipes (conflict, laptop,            │ │
+│ │ Changed 15 Dec 2026, 10:24 by Alex │  │   2026-12-15).md                      │ │
+│ │ 12 KB                              │  │ Changed 15 Dec 2026, 10:21 on this    │ │
+│ │ [Open]  Keep only this             │  │   computer                            │ │
+│ └────────────────────────────────────┘  │ 14 KB                                 │ │
+│                                          │ [Open]  Keep only this                │ │
+│                                          └───────────────────────────────────────┘ │
+│                                                                   [Keep both]      │
+└────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+- Card title row: file icon, the original name (`heading`), "in {folder}" (`caption`).
+- Two equal columns (stacked in the narrow layout), each a box with 1 px `line`, `radiusControl`,
+  padding `space3`: label (`caption` 600, `muted`) **OneDrive version** / **This computer's
+  version**; the name the copy has now (`body`, middle-elided); "Changed {date, time} by {person}"
+  for OneDrive (person from the provider, plain text; "by someone else" when unknown) and
+  "Changed {date, time} on this computer" for the local copy; size. Buttons: secondary **Open**
+  (opens the file in its default app), quiet **Keep only this**.
+- **Programs are never opened.** For a file that is an executable, a script, a `.desktop` entry, an
+  AppImage, a `.flatpakref` or `.flatpakrepo`, or has an exec bit, **Open** becomes **Show in
+  folder**, with the caption "my-drive doesn't open programs. Show it in its folder instead." The
+  daemon decides this from the file's content type and mode, not from its name alone.
+- Card foot: secondary **Keep both** (marks this one reviewed; the card leaves the list).
+
+Below the conflicts, a second section **Files that can't sync** (only when there are some):
+`rowHeight` rows: name, "in {folder}", the reason (`caption`), and **Show in folder** where the file
+is on this computer.
+
+| Reason | Wording (then the fix as a second sentence) |
+| --- | --- |
+| Character OneDrive forbids | The name has a character OneDrive doesn't allow: {characters}. Rename it, and it will sync. |
+| Name OneDrive forbids | OneDrive doesn't allow this name. Rename it, and it will sync. |
+| Leading or trailing space | The name starts or ends with a space. Rename it, and it will sync. |
+| Differs only in capitals | Another file here has the same name with different capitals: {other}. Rename one of them. |
+| Not valid text | The name isn't valid text (not UTF-8). Rename it, and it will sync. |
+| Symbolic link | Links aren't synced. The file it points to isn't affected. |
+| Special file | Sockets, pipes and device files aren't synced. |
+| In a folder you don't sync | It's in a folder you chose not to sync, so it stays only on this computer. Move it elsewhere, or check that folder in Choose folders. |
+| Local folder named like an unsynced OneDrive folder | This folder has the same name as a OneDrive folder you chose not to sync, so it isn't uploaded. Rename it, or check that folder in Choose folders. |
+| Name my-drive reserves | OneDrive has a name my-drive uses for its own temporary files. Rename it on OneDrive. |
+| Name from OneDrive too long | The name on OneDrive is too long for Linux. Rename it on OneDrive. |
+| Path too long | The folder path is too long for Linux. Move it higher up on OneDrive. |
+| Name from OneDrive not allowed here | The name on OneDrive can't exist on Linux ({detail}). Rename it on OneDrive. |
+| Trash refused | It couldn't be moved to the trash, so it was left in place. Delete it yourself if you meant to. |
+| Unreadable | You don't have permission to read it. |
+
+### 10.2 Actions and what they do
+
+- **Keep both**: nothing moves; the conflict is marked reviewed. This is the default: a conflict
+  that is never reviewed is still safe.
+- **Keep only this** on the OneDrive version: the local conflict copy goes to the trash, and its
+  uploaded twin on OneDrive goes to the recycle bin. Toast: "Kept the OneDrive version. The other
+  copy is going to the trash and the OneDrive recycle bin. · Undo".
+- **Keep only this** on this computer's version: the conflict copy takes the original name (so
+  OneDrive records it as a new version of the same file, keeping its history); the file it replaces
+  goes to the trash, and the conflict copy's twin on OneDrive goes to the recycle bin. Toast: "Kept
+  this computer's version under the original name. The other copy is going to the trash and the
+  OneDrive recycle bin. · Undo".
+- All three are pending changes (§4.5); nothing changes before the grace ends.
+- Each conflict carries a **generation** (each local copy's identity, size and modification time,
+  and the OneDrive copy's eTag). The action sends the generation it was shown; the daemon checks it
+  when the action is sent **and again when the grace period ends**. If either copy changed, the
+  action is refused, nothing moves, the line "This file changed since it was listed. Look at it
+  again." shows on the card, and the card refreshes.
+- If the trash refuses the copy that should go, both copies stay, the conflict stays in the list
+  with the line "The other copy couldn't be moved to the trash, so both are still here.", and the
+  file appears under "Files that can't sync" with the reason "Trash refused".
+
+### 10.3 States
+
+- **Loading**: a spinner in place of the list.
+- **Empty**: icon, **No conflicts**, "When a file changes in two places, my-drive keeps both copies
+  and lists them here."
+- **Error**: "Couldn't read the list of conflicts." with **Try again**.
+
+### 10.4 Keyboard and accessibility
+
+Each card is a group (accessible name "Conflict: {name} in {folder}"); Tab moves through Open, Keep
+only this (OneDrive), Open, Keep only this (this computer), Keep both, then the next card. Up and
+Down move between cards. The buttons' accessible names carry the side: "Open the OneDrive version",
+"Keep only the OneDrive version", and so on. Ctrl+Z undoes while the toast shows.
+
+### 10.5 What the daemon provides
+
+| Kind | Name | Caller | Carries |
+| --- | --- | --- | --- |
+| property | `Conflicts(account)` | own | `[{id, generation, original_name, folder, remote: {name, size, modified, modified_by?}, local: {name, size, modified, openable}}]` (own: `modified_by` comes from OneDrive) |
+| method | `ResolveConflict(id, generation, KeepBoth)`, `MarkAllReviewed(account, grace)` | any | KeepBoth moves nothing; the second returns a pending change id |
+| method | `ResolveConflict(id, generation, KeepRemote \| KeepLocal, grace)` | own | a pending change id; `Changed` when the generation differs, now or when the grace ends; `TrashRefused` |
+| property | `Unsyncable(account)` | own | `[{name, folder, reason, detail?, local: bool}]` (own: it names files that exist only on OneDrive) |
+| method | `OpenFile(account, relative_path)` | own | the daemon resolves the path inside the folder (no links followed), refuses programs (`NotOpenable`), and calls the OpenURI portal's `OpenFile` with the file's fd; without the portal, single files are not opened (`NoPortal`, and the window offers Show in folder) |
+| method | `ShowInFolder(account, relative_path)` | any | the same resolution, then the portal's `OpenDirectory` with the file's fd; without the portal, `org.freedesktop.FileManager1.ShowItems` |
+| signal | `ConflictsChanged(account)`, `UnsyncableChanged(account)` | | |
+
+Names from the provider (files, folders, people) arrive as raw strings; the window's Rust side makes
+the display string (§14: the escaped set, isolates inside sentences) and QML draws it as plain
+text.
+
+## 11. Notifications and the tray
+
+### 11.1 Notifications
+
+Sent by the daemon (notification portal in the Flatpak, `org.freedesktop.Notifications`
+otherwise), only when the user is needed, and not while the window is focused on that account's
+matching page (`ReportView`, §4.5). One notification per kind and account, replaced in place when it
+updates; a burst becomes one ("{n} files…"). The default action opens the window on the matching
+page.
+
+- **Title (summary)**: always plain text; names in it have the §14 escapes and isolates, and the
+  whole title is cut to 100 characters with "…".
+- **Body**: `&`, `<` and `>` are escaped only when the notification server reports the
+  `body-markup` capability (otherwise the text goes as it is, since the server will not parse it);
+  names get the same escapes and isolates.
+- **Actions**: a button press (`ActionInvoked`, or the portal's `ActionInvoked`) is accepted only
+  from the current owner of `org.freedesktop.Notifications` or from the portal, and only for a
+  notification the daemon sent.
+
+| When | Title | Body | Button |
+| --- | --- | --- | --- |
+| Safety stop (this computer) | Syncing stopped to keep your files safe | {n} files would be deleted from OneDrive. Nothing was deleted. | Review |
+| Safety stop (OneDrive) | Syncing stopped to keep your files safe | {n} files would be deleted from this computer. Nothing was deleted. | Review |
+| OneDrive looks empty | Syncing stopped to keep your files safe | OneDrive suddenly looks empty. Nothing was deleted on this computer. | Review |
+| Conflict | {name} changed in two places | Both copies were kept in {folder}. | Review |
+| Conflicts (several) | {n} files changed in two places | Both copies of each were kept. | Review |
+| Signed out | Sign in to keep syncing | Microsoft ended the sign-in for {account}. Your files are safe. | Sign in |
+| Folder missing | Your OneDrive folder is missing | {path} isn't there. Nothing was deleted on OneDrive. | Open my-drive |
+| Disk full | The disk is full | {account} can't download more until there is space. | Open my-drive |
+| Files can't sync | {n} files can't sync | Open my-drive to see why and what to do. | Review |
+| Trash refused | A file couldn't be moved to the trash | {name} was left in place. | Show |
+| Watch limit | my-drive is checking for changes more slowly | Your system's limit on watched folders is reached. | Open my-drive |
+
+No notification for: a finished sync, downloads and uploads, a successful sign-in, going offline.
+
+### 11.2 The tray
+
+Where the desktop shows StatusNotifierItems (Plasma, Xfce, Cinnamon, most bars; not stock GNOME):
+
+- **Icon**: a cloud outline; with an up arrow while syncing, a pause mark when paused, "!" when an
+  account needs attention; monochrome, as tray icons are on both Plasma and the GNOME extensions.
+- **Left click** opens the window (raises it if open).
+- **Menu**: a header "my-drive" (bold) with the overall state below it ("Syncing · 3 files", "Up to
+  date", "Paused", "Needs attention"), a separator, **Open my-drive**, **Pause syncing** /
+  **Resume syncing** (all accounts), **Open {account} folder** (one per account), a separator,
+  **Quit**. The desktop draws the menu.
+
+## 12. Components
+
+All in `app/qml/Controls/`, built on Qt Quick Templates; every state from `Theme`. Common to all:
+disabled = `disabledOpacity`, no hover; focus = `focusRing`; hover and pressed = the overlays over
+the control's own fill; minimum target `pointerTarget`; text is plain text.
+
+| # | Control | Look | States and notes |
+| --- | --- | --- | --- |
+| 12.1 | **Button, primary** | `accent` fill, `onAccent` text, `body` 600, `controlHeight`, padding 0 `space4`, `radiusControl` | hover `accentHover`, pressed `accentPressed`; one per view, the default action (Enter) |
+| 12.2 | **Button, secondary** | `field` fill, 1 px `lineStrong`, `text` | hover/pressed overlays |
+| 12.3 | **Button, quiet** | no fill, `textSoft`, padding 0 `space3` | overlays on hover/pressed; a **danger** variant uses `danger` text |
+| 12.4 | **Icon button** | `pointerTarget` square, `iconSmall` `textSoft`, no fill | tooltip and accessible name always |
+| 12.5 | **Switch** | `switchTrack`, `radiusSwitch`; `switchThumb` at `switchInset` | on: `accent` track, `onAccent` thumb; off: `control` track, `surface` thumb; the label toggles it too; Space toggles; thumb slides (§13) |
+| 12.6 | **CheckBox** | `checkBox`, `radiusCheck` | unchecked: `checkBoxBorder` `control` border on `field`; checked: `accent` fill, `onAccent` check mark; partly: `accent` fill, `onAccent` dash; the label and its row are the target; Space toggles |
+| 12.7 | **TextField** | `controlHeight`, `field` fill, 1 px `control` border, `radiusControl`, padding 0 `space3`, placeholder `muted` | focused: 2 px `accent` border (the ring); error: `danger` border and a message line under it linked as the accessible description; read-only: `subtle` fill, no border; keeps its own Ctrl+Z |
+| 12.8 | **ComboBox** | as TextField with a chevron at the right | popup: `surface`, `shadow`, `radiusControl`, rows `treeRowHeight`, selected row `selected` with a check mark; Up/Down change the value without opening, Alt+Down or Space opens |
+| 12.9 | **ProgressBar** | `progressHeight` track `line`, `radiusProgress`, fill `accent` | indeterminate: a 30 % segment sliding (still with reduced motion); storage bar turns `warning` above 90 %, `danger` at 100 % |
+| 12.10 | **Toast** | inverted: fill `text`, text `surface`, the action in the other theme's `link`; `radiusDialog`, `shadow`, padding `space3` × `space4`, width `min(toastMaxWidth, pane − 2×space4)`, bottom centre, `space4` above the edge | shows for `undoGrace`; hovered or focused, the window holds the pending change (§4.5); one at a time (a newer toast commits the older one's change); reachable by F6 and last in Tab order; Undo also on Ctrl+Z; announced politely to screen readers; **while a screen reader is active, an Undo toast stays until dismissed** (the daemon still applies the change at `undoHoldLimit`, and the toast then says "Done" without Undo) |
+| 12.11 | **Banner** | inside the page, full width, `radiusCard`, 1 px tint line, tint fill, `icon` in the state colour, `body` `text`, action as quiet button at the right | info (accent), warning, error (danger), success; not dismissible while the condition holds |
+| 12.12 | **Card** | `surface`, 1 px `line`, `radiusCard`, padding `space4` | a card that is a recommended choice (safety stop) takes `successTint` / `successLine` |
+| 12.13 | **ListItem** | `rowHeight` (two lines) or `rowHeightCompact`; `chip` (`subtle`, `radiusChip`) with an `iconSmall` icon; name `body` 600, second line `caption` `muted`; trailing columns `small` | rows divided by 1 px `divider`; hover overlay; selected `selected`; navigation lists (sidebar) select on focus, others on Enter |
+| 12.14 | **Dialog** | sheet over `scrim`, centred on the window, `surface`, `radiusDialog`, `shadow`, width `min(dialogWidth…, window − 2×space6)`, padding `space6`; title `dialogTitle`; buttons right-aligned, Cancel then action, `space2` apart; the body scrolls when tall | focus trapped; Esc = Cancel; Enter = the action unless it is destructive (then Enter does nothing until it is focused); opens on the first field, or on Cancel when the action is destructive |
+| 12.15 | **TreeView row** | §8.1 | §8.6, §8.7 |
+| 12.16 | **Expander** | quiet button with a chevron that turns 90° | Space/Enter toggle; `expanded` exposed |
+| 12.17 | **Spinner** | `spinnerSmall` or `spinnerLarge`, a 2 px `accent` arc | one turn per `spinnerTurn`; reduced motion: a still ring, the text beside it does the talking |
+| 12.18 | **TabBar** | text tabs, `body` 600, active tab `text` with a `tabUnderline` `accent` underline, inactive `muted` | Left/Right move, Ctrl+PageUp/PageDown from anywhere on the page |
+
+## 13. Motion
+
+Short and calm, never decorative.
+
+| Token | Value | Use |
+| --- | --- | --- |
+| `fast` | 100 ms | colour changes: hover, press |
+| `base` | 160 ms | switch thumb, expander, check mark |
+| `slow` | 220 ms | page change, dialog and toast in and out |
+| `spinnerTurn` | 1000 ms | one spinner turn |
+| `easeIn` / `easeOut` | in-cubic / out-cubic | leaving / entering |
+| `slideDistance` | 8 px | page changes slide this far in the direction of travel, with a cross-fade |
+| `dialogScaleFrom` | 0.98 | dialogs fade and scale up from this |
+
+**Reduced motion**: read from the Settings portal (`org.freedesktop.appearance` `reduced-motion`;
+where a portal does not have it, GNOME's `enable-animations` and Plasma's `AnimationDurationFactor`
+through the same portal). When reduced: no slides, scales or spins; colour changes and cross-fades
+only, at `fast`; indeterminate progress and spinners stand still.
+
+## 14. Text, names, numbers
+
+- **Plain text always**: file, folder, account and people names and the provider's messages are
+  drawn with `Text.PlainText` (ARCHITECTURE §10).
+- **Escaped characters**: exactly U+202A–U+202E (bidirectional embeddings and overrides),
+  U+2066–U+2069 (bidirectional isolates), U+2028 and U+2029 (line and paragraph separators), the
+  C0 controls (U+0000–U+001F), DEL (U+007F) and the C1 controls (U+0080–U+009F) are shown as
+  `\u{XXXX}`, by the window's Rust side before QML sees them
+  (and by the daemon in notifications and logs). The marks LRM (U+200E), RLM (U+200F) and ALM
+  (U+061C) are left alone: they cannot reorder text outside the name.
+- **Isolates**: every name placed inside a sentence ("{name} changed in two places") is wrapped in
+  FSI (U+2068) … PDI (U+2069), so a right-to-left name cannot reorder the words around it. A name
+  that stands alone in its own label needs none. The order is fixed: a name is escaped first and
+  wrapped second, and nothing escapes the finished sentence, so our own isolates stay isolates.
+- **Eliding**: file names and paths elide in the middle (the extension and the last folder stay);
+  other text at the end. The full text is the tooltip and the accessible name.
+- **Paths** show the home folder as `~`.
+- **Sizes**: 1024-based, labelled bytes, KB, MB, GB, TB; at most one decimal, and a trailing ".0" is
+  dropped ("512 bytes", "12 KB", "1.2 MB", "312 GB", "1 TB"); tabular figures. Speeds use the same
+  KB (1024 bytes per second).
+- **Counts**: with thousands separators ("1,204 files"); singular and plural written out ("1 file",
+  "2 files").
+- **Times**: in lists relative ("now", "2 min", "1 h", "Yesterday", then "12 Dec"); in conflicts and
+  details absolute ("15 Dec 2026, 10:24", in the system's 12 or 24 hour clock). "Checked 2 minutes
+  ago" in the status header.
+- **Conflict copies** are named "{name} (conflict, {device}, {YYYY-MM-DD}){.ext}" (ARCHITECTURE §6),
+  where {device} is the "Name of this computer in conflict copies" of Settings › General (by default
+  the first label of the host name).
+
+## 15. Open points
+
+- **Text scale source**: which value Qt's platform theme reports for the system UI font on GNOME
+  (with and without the `xdgdesktopportal` theme) and on Plasma must be checked when M0 runs; the
+  rule in §3.2 stands, the source may change.
+- **The GNOME window frame**: Qt's Wayland decoration plugin on GNOME is expected to be its
+  Adwaita-style one in Qt 6.8; checked when M0 runs on GNOME. If only the plain default plugin is
+  available, the frame decision goes back to the owner.
+- **Work accounts' recycle bin retention** (§6): the daemon may not be able to read the
+  organisation's figure; the wording without a number is the fallback.
+- **The 10 MB metered threshold** (§9.3) is a design default; `sync-engine` confirms it is a
+  sensible cut for "large".

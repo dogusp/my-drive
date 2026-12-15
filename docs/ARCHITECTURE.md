@@ -47,6 +47,7 @@ crates/
   ipc/                     the D-Bus interface (zbus): types and proxies shared by daemon, window and CLI
   core/                    the engine host: accounts, scheduling, commands in, events out
   vfs/                     FUSE file system (fuser), phase 3
+  test-bus/                for tests only: a private D-Bus session bus (its own dbus-daemon, activatable services)
 daemon/                    my-drived: main.rs, the D-Bus service, wiring the tray icon from desktop/
 app/                       my-drive: the window
   src/                     main.rs, the cxx-qt bridge (D-Bus → Qt models)
@@ -76,19 +77,53 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
   `io.github.dogusp.MyDrive.Daemon`; the application id `io.github.dogusp.MyDrive` belongs to the
   window, which uses it to stay single-instance (starting the app again raises the open window).
   The interface lives in `crates/ipc`: commands as methods, state as properties, events as signals.
+  It is served at `/io/github/dogusp/MyDrive/Daemon` as `io.github.dogusp.MyDrive.Daemon1`; the
+  trailing number is its major version, and a change that breaks clients becomes `Daemon2`, served
+  beside it. M0 has one member, the constant property `Version`.
   It carries file names, states and progress, **never tokens, pre-authenticated URLs or file
   contents**. Every argument is untrusted input: paths are confined to the sync roots and checked
   in the daemon.
 - **Who may call:** the session bus is no boundary against the user's own unsandboxed programs, but
-  sandboxed ones are kept out. The daemon identifies each caller with `GetConnectionCredentials`
-  (the process fd or pid, then its `/proc/<pid>/root/.flatpak-info`), the way portals do, and
-  refuses sandboxed callers other than our own app id. The methods that can hand data out or
-  remove the safety net (approving a stopped mass deletion, adding an account or a sync root,
-  changing the client id, later creating share links) are accepted only from our own window and
-  CLI. The sign-in browser is opened by the daemon; the window never opens a URL or path it
-  received without showing it first.
-- **One daemon per user:** owning the bus name is the lock. The window starts the daemon through
-  D-Bus activation when it is not running; the activation file names
+  sandboxed ones are kept out. The daemon identifies each caller with `GetConnectionCredentials`,
+  through its `ProcessFD` (a pidfd) only, never a bare pid. Natively, a caller counts as unsandboxed
+  only when it shares the daemon's pid, mount and user namespaces, has no `/.flatpak-info` and runs
+  under no confining security label (such as a `snap.*` AppArmor profile); everything else is
+  refused, including a CLI run inside toolbox or distrobox, which gets a clear message to run it on
+  the host. In the Flatpak every `flatpak run` has its own pid namespace, so our window and CLI
+  cannot be recognised by pid: at start the daemon writes a random 128-bit token, mode 0600, to
+  `$XDG_RUNTIME_DIR/app/io.github.dogusp.MyDrive/`, which only our app's sandboxes and the host can
+  read, and the window and CLI present it once per connection (`Hello(token)`), which marks that
+  connection as ours. The bus proxy is the first boundary there (other apps cannot see our name
+  without `--talk-name`); apps with `--socket=session-bus` that cannot present the token are
+  refused. "Own window and CLI" means, natively, that the caller's executable is one of our
+  installed binaries, and in the Flatpak a connection that presented the token: a guard against
+  mistakes and against other sandboxed apps, not against the user's own unsandboxed programs, which
+  can run our CLI. The methods that can hand data out or remove files or the safety net (approving a
+  stopped mass deletion, changing the safety limits, adding an account or a sync root, moving or
+  rebinding a sync root, excluding folders, resolving a conflict by keeping one copy, signing in
+  again, changing the client id, removing an account, preparing diagnostics, listing what is only on
+  OneDrive, changing the skipped-file patterns, opening a file, renaming an account, quitting, later
+  creating share links) are accepted only from our own window and CLI; `docs/DESIGN.md` marks each
+  method's callers. Signals and property changes reach every listener on the bus, so the caller
+  check cannot cover them: signals that carry own-only data are sent only to our own connections,
+  and own-only properties are read through calls and announce a change by name only, never with
+  their values. A change waiting in an Undo window is held, released, committed or cancelled only by
+  the bus connection that made it; change ids are random 128-bit values. Every argument is bounded:
+  lists and pages have a maximum length, ids are checked for shape and for belonging to the caller's
+  account, choices are enums, names are trimmed and have no control or bidirectional characters,
+  paths are UTF-8 and at most `PATH_MAX`. The sign-in browser is opened by the daemon through the
+  OpenURI portal, never as its own child process (that would inherit the unit's sandbox and die with
+  the daemon); the window never opens a URL or path it received without showing it first.
+- **One daemon per user:** owning the bus name is the lock. Another unsandboxed program of the same
+  user could own the name first; D-Bus cannot defend against that, so a daemon that finds the name
+  taken logs who owns it (unique name, pid, cgroup) to make a squatter visible. The daemon serves
+  its object first, then asks for the name without queueing and without allowing replacement, so no
+  other program can take it over; a second daemon exits with status 3 ("already running", never
+  retried), a failure is status 1, a wrong command line status 2. `SIGTERM` and `SIGINT` release the
+  name and exit 0; so does the end of the session bus. The window starts the daemon through D-Bus
+  activation once, when the window itself starts; after the user quits, or the daemon stops while
+  the window is open, the window does not start it again until the user asks (`docs/DESIGN.md` §4.5)
+  and leaves that page by itself when the name has an owner again. The activation file names
   `SystemdService=my-drived.service`, so being activated and starting at login run the same unit.
 - **Threads:** the daemon is a Tokio runtime. In the window, Qt's main thread draws; a Tokio thread
   holds the D-Bus proxy and delivers its signals to the Qt thread with `qt_thread().queue`.
@@ -105,7 +140,10 @@ and quota. The engine knows nothing provider-specific.
   loopback redirect. The refresh token goes to the Secret Service (§8).
   - PKCE with `S256` and a fresh `state`, compared before the code is used.
   - The listener binds `127.0.0.1` only (never `0.0.0.0`) on a random port, accepts one matching
-    request, then closes; it times out. The redirect is registered as `http://127.0.0.1` (RFC 8252
+    request, then closes; it times out. Matching means a `GET` on the exact redirect path with
+    the exact `state`; anything else, an error reply included, is ignored without ending the
+    attempt. The sign-in address is put on the clipboard only on request and marked secret for
+    clipboard managers. The redirect is registered as `http://127.0.0.1` (RFC 8252
     §8.3) if Entra accepts it, otherwise `http://localhost`, and the listener binds `127.0.0.1`
     either way. The reply page is static, loads nothing, and shows any error text escaped.
   - Without a browser on the machine (the CLI): first a flow that keeps PKCE (the CLI prints the
@@ -114,6 +152,17 @@ and quota. The engine knows nothing provider-specific.
     tenants block them, so the CLI only starts one itself and prints the verification address only
     after checking its host is Microsoft's.
   - Authorisation codes, verifiers and tokens are never logged.
+  - When an organisation requires administrator consent, the request the user can copy holds an
+    address the daemon builds from fixed parts (`https://login.microsoftonline.com/{tenant}/adminconsent?client_id={id}`,
+    both validated GUIDs), never one taken from Microsoft's error text; the organisation's name
+    comes only from a structured field.
+  - **Signing in again is for the same account** (2026-12-15): after a sign-out by Microsoft, a
+    changed client id or any re-authentication, the daemon compares the new identity (the Graph
+    `/me` user id and, for work and school accounts, the tenant id, plus the `/me/drive` id and
+    `driveType`; one canonical form, stored at the first sign-in) with the stored one. The other
+    account's tokens are discarded and zeroised, never stored. A different account is
+    refused and the old sign-in kept: a folder bound to one drive must never be compared with
+    another drive, whose items would all look deleted.
   Scopes: `offline_access`, `User.Read`, `Files.ReadWrite.All` (own files and files shared with
   you). SharePoint document libraries need `Sites.ReadWrite.All`, which many organisations reserve
   for administrator approval, so they come later and only when asked for.
@@ -141,7 +190,7 @@ and quota. The engine knows nothing provider-specific.
 - Google's installed-app clients come with a `client_secret` that Google documents as not
   confidential; how that meets the "no client secret" rule is decided before phase 2 (ROADMAP).
 
-**The user's own client id** (decided 2026-12-15): an advanced setting per provider lets the user
+**The user's own client id** (decided 2026-12-15): an advanced setting per account lets the user
 sign in with an app registration of their own instead of the built-in one, the way rclone does.
 Only the client id is configurable; the authority, token and API endpoints stay the provider's
 fixed `https` addresses.
@@ -178,9 +227,25 @@ URLs live on other hosts). The only plain HTTP is the loopback sign-in listener.
 - **Plan, then act:** each cycle builds a plan (downloads, uploads, moves, deletes, conflicts),
   checks it against safety limits, then executes it step by step, recording each step so a crash
   or power cut resumes cleanly.
-- **Safety limits:** if one cycle would delete more than a threshold (a share of the files or a
-  fixed count), it stops and asks the user. A remote folder that suddenly looks empty is treated as a
-  fault, not a mass deletion; so is a local sync folder that vanished (an unmounted disk).
+- **Safety limits:** if one cycle would delete more than a threshold (a share of the files in the
+  sync root, 30 % by default, or a fixed count, 500), it stops and asks the user. The user may
+  change both, within 1–90 % and 1–10,000 files, never turn them off. A remote folder that
+  suddenly looks empty is treated as a fault, not a mass deletion; so is a local sync folder that
+  vanished (an unmounted disk). These two rules cannot be changed.
+- **Rebinding a sync root** (a missing folder located again, or downloaded again): a folder is the
+  same root only when its (file system id, inode, birth time) matches the stored one. Any other
+  folder starts a fresh local base and is merged: nothing is deleted on either side, and files that
+  differ become conflicts with both kept. Moving a root is one `renameat2(RENAME_NOREPLACE)` to a
+  path that does not exist; across file systems or Btrfs subvolumes (`EXDEV`) it is refused.
+- **Excluding a folder** (selective sync) removes only local items whose remote copy matches,
+  checked by hash right before trashing; anything that exists only on this computer (skipped
+  names, links, failed uploads) stays where it is and is reported. Unuploaded changes are uploaded
+  first.
+- **Undo windows:** a change the user can undo (for example excluding folders, resolving a conflict,
+  removing a pattern, restoring the default safety limits) is held by the daemon until its grace
+  period ends; it is cancelled, never committed, when the connection that made it drops, the daemon
+  stops or the account signs out. A grace period of zero applies the change at once: the CLI uses
+  it, since it exits right after the call.
 - **Deletes are never final:** remote deletions go to the provider's recycle bin; local deletions
   go to the trash (§8). When moving to the trash fails (no usable trash directory on that mount,
   the Trash portal refuses), the file stays where it is and the user is told; it is never unlinked.
@@ -192,8 +257,23 @@ URLs live on other hosts). The only plain HTTP is the loopback sign-in listener.
 - **Conflicts keep both:** when both sides changed, the remote version keeps the name and the local
   one is renamed with "(conflict, <device>, <date>)", and the user is told.
 - **Atomic writes:** downloads go to a temporary file in the same folder and are renamed into place
-  after the hash matches. Replacing a file keeps its local permission bits (OneDrive has none); a
-  new file is created 0666 and a new folder 0777, both masked by the umask, never executable.
+  after the hash matches. Replacing a file keeps its local permission bits (OneDrive has none)
+  except setuid, setgid and sticky, which are always cleared; a new file is created 0666 and a new
+  folder 0777, both masked by the umask, never executable; a new sync root itself is created 0700.
+  Temporary files are named in a pattern no synced name can take (it is always skipped, and a remote
+  name matching it cannot sync); they are recorded in the state database, and only recorded ones
+  whose identity still matches are ever unlinked: they are ours, never the user's.
+- **Ignoring is never a deletion:** a newly skipped pattern takes the matching items out of the
+  base on both sides and deletes nothing anywhere; removing a pattern makes them sync again. Items
+  that come back with no base are matched by hash: identical files are linked again without a
+  copy, and only real differences become conflicts.
+  Patterns are at most 1,024 bytes each and 1,000 in all, match in linear time (`globset`) and are
+  written through a TOML serialiser.
+- **Approvals name what was shown:** a safety stop's file set is frozen when it is raised, and it
+  carries an id that changes only when that set or the limits change; approving it covers only the
+  listed items, and deletions that arrive later wait for the next cycle and are checked against
+  the limits again. A conflict carries a generation (local identity, size, mtime, remote
+  eTag), checked again when its Undo window ends.
 - **Symlink-safe file operations:** every operation is relative to an open fd of the sync root
   (`openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, `renameat2`, `unlinkat`); temporary
   files are created with `O_CREAT | O_EXCL | O_NOFOLLOW`. A folder swapped for a symbolic link
@@ -215,10 +295,18 @@ URLs live on other hosts). The only plain HTTP is the loopback sign-in listener.
 ### Where a sync root may be
 
 A sync root is refused when it is `$HOME` itself or one of its parents; when it contains or lies
-inside `$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, `$XDG_STATE_HOME`, `~/.local/bin`, `~/.ssh`, `~/.gnupg`,
-`~/.var`, a trash directory or the app's own data; and when it overlaps another root. Otherwise a
-shared folder could deliver an autostart entry, a systemd unit or a shell start-up file, which runs
-at the next login. The app's own files never live inside a root.
+inside `$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, `$XDG_STATE_HOME`, `~/.local/bin`, `~/.ssh`,
+`~/.gnupg`, `~/.var`, a trash directory or the app's own data; and when it overlaps another root.
+Otherwise a shared folder could deliver an autostart entry, a systemd unit or a shell start-up file,
+which runs at the next login. For the same reason a root may not be, or lie inside, any hidden
+folder of `$HOME` (`~/.bashrc.d`, editor plug-in and browser profile folders run code without an
+exec bit), `~/bin` or a folder on the user's login `$PATH` (from systemd's user environment, not the
+sandbox's; empty, relative, `/` and `$HOME` entries ignored), nor contain one. Outside home a root
+is refused under `/tmp`, `/var/tmp` and `/dev/shm`, when the user does not own it, and when any
+parent is writable by another user (a root-owned sticky folder excepted). The app's own files never
+live inside a root. A folder is checked when chosen, and the check returns a token bound to its
+identity; adding, moving or rebinding a root takes that token, checks everything again, and opens
+the folder with `O_DIRECTORY | O_NOFOLLOW` before comparing its identity.
 
 ### Watching the local side
 
@@ -240,6 +328,8 @@ The sync engine stays the same; only how files appear locally changes. A **FUSE*
 a cache; "always keep on this device" and "free up space" work per file and folder. FUSE is not
 allowed in Flatpak's sandbox, so this mode ships in the native packages (§9). The file system is
 mounted without `allow_other` or `allow_root`, with `default_permissions`; the cache folder is 0700.
+The daemon's unit sets `NoNewPrivileges=yes`, which stops the setuid `fusermount3`, so how the
+mount is made is designed with phase 3.
 
 ## 8. Living on the Linux desktop (`crates/desktop`)
 
@@ -255,6 +345,7 @@ Everything goes through freedesktop standards, and through the portal when runni
 | Sleep | logind: an inhibitor while a transfer must finish, `PrepareForSleep` to know about resume | Inhibit portal; logind on the system bus for resume |
 | Tray icon | StatusNotifierItem, registered under the daemon's unique bus name | the same (`--talk-name=org.kde.StatusNotifierWatcher`) |
 | Light/dark | the Settings portal (`color-scheme`) | the same |
+| Open a file, show it in its folder | the OpenURI portal's `OpenFile` / `OpenDirectory`, passing an fd opened inside the sync root | the same |
 
 - **Trash directories on other mounts** follow the Trash spec strictly: `$topdir/.Trash` only if it
   is a real directory with the sticky bit and not a symbolic link; `$topdir/.Trash-$uid` only if
@@ -323,14 +414,28 @@ A notification when something needs the user; silence otherwise.
   are always shown as `Text.PlainText` (our label control's default), so a name that looks like
   HTML cannot load an image from the network. The QML engine gets a network access manager that
   refuses every request: the window only talks D-Bus. Notification bodies are escaped (`&`, `<`,
-  `>`). Control characters and bidirectional overrides are shown escaped in the window,
-  notifications and logs.
+  `>`) only when the server announces `body-markup`; summaries are plain text and length-capped.
+  Control characters (C0, C1, DEL), bidirectional overrides and isolates (U+202A–U+202E,
+  U+2066–U+2069) and the line and paragraph separators (U+2028, U+2029) are shown escaped in the
+  window, notifications and logs; ordinary marks (LRM, RLM, ALM) are left alone. Every name placed
+  inside a sentence is escaped first and then wrapped in an isolate. A notification's action is
+  accepted only from the notification server or the portal, and only for one the daemon sent.
+- **Opening files from the cloud:** through the OpenURI portal with an fd. Executables, scripts,
+  `.desktop` files, AppImages, `.flatpakref`/`.flatpakrepo` and anything with an exec bit are never
+  opened, only shown in their folder. Without the portal, "show in folder" uses
+  `org.freedesktop.FileManager1.ShowItems`, `xdg-open` is used on a sync root only and never
+  through a shell, and single files are not opened.
 - **Diagnostics:** "Save diagnostics" writes an archive the user can attach to a bug report, built
   from an allow-list of fields: version, distribution, desktop, settings and recent logs. Account
-  e-mail addresses and display names, tenant and drive ids, host names, the device name, the user's
-  name in `/home/<user>` paths, sync root paths and file names are replaced by placeholders unless
-  the user ticks a box. The archive is shown to the user before it is saved; nothing is ever sent
-  by the app.
+  e-mail addresses and display names, sync root paths, file and folder names are replaced by
+  placeholders unless the user ticks a box; item, tenant and drive ids, host names, the device
+  name and the user's name in `/home/<user>` paths are always replaced. Free-text server messages,
+  skipped-file patterns and conflict copy names count as names. Never included: environment
+  variables, the machine id, the state database (it holds pre-authenticated upload URLs) and
+  anything from the keyring. After redaction by field, a final pass removes anything shaped like a
+  token (`eyJ…`), `code=`/`state=` values, `tempauth` and SharePoint or OneDrive content URLs; a
+  test plants a fake token in every source and checks the archive. The archive is shown to the
+  user before it is saved; nothing is ever sent by the app.
 - **The CLI** covers what a headless machine needs: sign in (device code), status, pause and resume,
   selective sync, conflicts.
 
@@ -343,7 +448,12 @@ A notification when something needs the user; silence otherwise.
   middle of a plan, inotify overflow, names one side cannot hold, a reboot that renumbers devices,
   an editor's save by rename, a reused inode, hard links, a failing trash, a save between the scan
   and a replacement or a trashing, a folder swapped for a symbolic link before a write, a refused
-  sync root) and
+  sync root, signing in again as another account, a missing root located as a different folder or
+  downloaded again while its disk is unmounted, excluding a folder that holds files only on this
+  computer, an Undo window interrupted by a quit or a sign-out, a move across Btrfs subvolumes, a
+  pattern added that matches synced files and removed again, a remote file named like our
+  temporary files, a safety stop that grows before it is approved, a conflict copy edited during
+  its Undo window, a folder swapped between its check and its use) and
   **property-based tests** (`proptest`) that apply random changes to both sides and check that a
   sync converges and never loses content.
 - Provider clients are tested with recorded responses (`wiremock`); an opt-in integration test runs
@@ -355,9 +465,17 @@ A notification when something needs the user; silence otherwise.
 ## 12. Secrets in memory, logs and files
 
 - The daemon calls `prctl(PR_SET_DUMPABLE, 0)` at start; the systemd user unit sets `LimitCORE=0`
-  and `NoNewPrivileges=yes`. A crash leaves no core dump holding a token for systemd-coredump or
+  and `NoNewPrivileges=yes`, with a system call filter (`@system-service`), restricted address
+  families and W^X memory; namespace-based options are left out because user units cannot rely on
+  unprivileged user namespaces (`packaging/systemd/my-drived.service` gives each reason). A crash
+  leaves no core dump holding a token for systemd-coredump or
   ABRT to keep or upload.
 - Tokens are held in zeroising, redacting types (`secrecy`), so `{:?}` cannot print them.
-- Third-party crates log at `info` at most, whatever level the user picks: zbus message bodies and
-  HTTP headers never reach our logs.
+- Third-party crates log at `info` at most, whatever level the user picks (`MY_DRIVE_LOG`, a level
+  or `tracing` directives, `info` by default; the cap is applied after the user's directives, so
+  `zbus=trace` cannot raise it, and a test proves it): zbus message bodies and HTTP headers never
+  reach our logs. The log formatter itself escapes every value it writes, the message and every
+  field, ours or a third-party crate's: C0 and C1 controls (line breaks included), DEL, and the
+  bidirectional and line-separator characters, so one event is always one line and text from
+  outside cannot forge a journal entry or hide itself in a terminal.
 - The state database and the logs are created 0600 under `$XDG_STATE_HOME`; the cache 0700.

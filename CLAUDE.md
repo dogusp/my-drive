@@ -102,7 +102,9 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
 - **Linux only** (2026-12-15, the owner): Windows and macOS left the plan (ARCHITECTURE §1).
 - **Two processes** (2026-12-15): the daemon `my-drived` (no Qt) and the window `my-drive`, over
   D-Bus with `zbus`; plus `my-drive-cli` for headless machines (ARCHITECTURE §4).
-- **The user's own client id** as an advanced setting per provider (2026-12-15, ARCHITECTURE §5).
+- **The user's own client id** as an advanced setting per account (2026-12-15, ARCHITECTURE §5).
+- **Signing in again only as the same account**; a sync root is rebound only when its identity
+  matches, otherwise merged with nothing deleted (2026-12-15, ARCHITECTURE §5, §6).
 - **Minimum Qt 6.8** (2026-12-15), the oldest we build against: native packages need Debian 13+,
   Ubuntu 25.04+ or a current Fedora/openSUSE; older releases use the Flatpak (ARCHITECTURE §9).
 - **Local identity by (file system id, inode, birth time)** (2026-12-15), never `st_dev`
@@ -116,6 +118,12 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   Flatpak's sandbox).
 - **The look** (approved by the owner, 2026-12-15): our own controls with a blue accent, the
   window frame drawn by the desktop, accounts in a sidebar, a status and settings window of about
-  820×600 that can be resized; no file browser in the app. `ux-designer` writes the details and
-  reasons into `docs/DESIGN.md` (still open in ROADMAP until it exists).
+  820×600 that can be resized; no file browser in the app. Details and reasons in `docs/DESIGN.md`.
+- **Interface rules** (2026-12-15, `docs/DESIGN.md` §2): one window, pages and in-window dialogs,
+  minimum 640×480; sentence case, Cancel left and the action right; settings apply at once, with
+  Undo where something is removed; an extra `control` colour so control edges reach WCAG 3:1.
+- **Flows** (2026-12-15, `docs/DESIGN.md` §2): no provider step while OneDrive is the only
+  provider; an account exists from sign-in as "Setup not finished"; selective sync stores the
+  excluded folders and waits 8 seconds with Undo before removing local copies; conflicts default
+  to keeping both; the safety limit can be changed but never turned off.
 - **English only** (2026-12-15, the owner): no translations, no language setting (ARCHITECTURE §10).

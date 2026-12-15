@@ -38,8 +38,6 @@ Taken in the project by industry standards and ease of use, recorded in `docs/DE
 waiting for the owner (CLAUDE.md, "How to work"), except where money or the owner's accounts are
 involved.
 
-- **The look, in detail** (`docs/DESIGN.md`): the direction is approved (CLAUDE.md, "The look");
-  `ux-designer` is writing the tokens, components and the remaining screens.
 - **Google's scope** (phase 2): full `drive` (restricted: verification and a yearly security
   assessment) or `drive.file` (no assessment, but the app only sees files it created or the user
   picked). Users can always bring their own client id (ARCHITECTURE §5).
