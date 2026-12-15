@@ -1,0 +1,1082 @@
+//! The window's link to the daemon as a state machine: what the window shows, and what it asks
+//! the bus to do next, for each thing that happens.
+//!
+//! It does no I/O: [`super::Link`] runs the [`Effect`]s it returns and feeds back their results
+//! as [`Input`]s. That keeps every rule of DESIGN §4.5 testable without a bus:
+//!
+//! - the daemon is **activated once**, when the window starts (the first [`Effect::Activate`]
+//!   follows a successful [`Input::Connected`]), and afterwards **only when the user asks**
+//!   ([`Input::StartRequested`] on the "my-drive stopped" page);
+//! - everything else reads without activation ([`Effect::ReadVersion`] is sent with the bus's
+//!   "no auto-start" flag);
+//! - when the daemon's name loses its owner the window shows [`Phase::Stopped`], and leaves it
+//!   by itself when the name has an owner again;
+//! - a daemon that owns its name but does not answer is [`Phase::NotAnswering`], left by itself
+//!   on the next good answer or when the name changes owner;
+//! - every answer carries the id of the request it answers, and only the newest request's answer
+//!   counts, so a late answer from before a restart or a reconnection changes nothing;
+//!   [`Machine::outstanding`] names the requests still awaited, and the link aborts any other
+//!   work still under way.
+//!
+//! Every text from outside that a [`Status`] carries (the version, the bus's messages) is cut
+//! to [`crate::text::OUTSIDE_TEXT_LIMIT`] characters and escaped for display (DESIGN §14)
+//! before it is stored, by [`Problem`]'s constructors and here.
+
+use crate::text::{escape_for_display, from_outside, is_valid_version};
+
+/// What the window shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Connecting to the session bus, or starting the daemon when the window starts.
+    Connecting,
+    /// The daemon runs and answered; its version is known.
+    Running,
+    /// The daemon is not running: the "my-drive stopped" page with **Start again**.
+    Stopped,
+    /// The user pressed **Start again** and the bus is starting the daemon.
+    Starting,
+    /// The session bus cannot be reached at all; **Try again** connects again.
+    NoBus,
+    /// The daemon owns its name but does not answer: "my-drive isn't answering", with **Try
+    /// again**, which asks again without starting anything.
+    NotAnswering,
+}
+
+/// Everything the window shows about the daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    /// Which page the window shows.
+    pub phase: Phase,
+    /// The daemon's version, set exactly when [`Phase::Running`]. Checked with
+    /// [`is_valid_version`].
+    pub daemon_version: Option<String>,
+    /// Why the daemon is not running or not answering, when the window knows more than "it
+    /// stopped". Set whenever [`Phase::NotAnswering`].
+    pub problem: Option<Problem>,
+    /// The user pressed **Try again** on [`Phase::NotAnswering`] and the answer has not come
+    /// yet.
+    pub retrying: bool,
+}
+
+/// Why the daemon could not be started or reached. The `Display` text is the finished sentence
+/// the window shows under the page's body (DESIGN §4.5).
+///
+/// Variants that carry text from outside are made with the constructors, which cut it to
+/// [`crate::text::OUTSIDE_TEXT_LIMIT`] characters and escape it (DESIGN §14). The sentence
+/// escapes that text once more (escaping is idempotent, so this only matters for a variant built
+/// without its constructor) and then wraps it in FSI (U+2068) … PDI (U+2069), so a right-to-left
+/// message cannot reorder the words around it. In that order: the text is escaped first and
+/// wrapped second, and nothing escapes the finished sentence, so the isolates stay isolates.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Problem {
+    /// No program is registered to start the daemon in this session.
+    #[error("It isn't installed for this session, so it can't be started from here.")]
+    NotInstalled,
+    /// The bus tried to start the daemon and the start failed.
+    #[error("It couldn't be started: {}", isolate(.0))]
+    StartFailed(String),
+    /// The daemon started and stopped again at once.
+    #[error("It started but stopped again right away.")]
+    ExitedAfterStart,
+    /// The bus or the daemon did not answer in time.
+    #[error("It didn't answer in time.")]
+    NoAnswer,
+    /// The daemon runs and answered the read with an error of its own.
+    #[error("It's running but didn't answer: {}", isolate(.0))]
+    NoVersion(String),
+    /// The daemon answered with a version that is not one (see [`is_valid_version`]), or with
+    /// a value that is not text at all.
+    #[error("It answered with something that isn't a version.")]
+    InvalidVersion,
+    /// The session bus refused a request: an error the bus itself sent, or a failure of the
+    /// connection to it.
+    #[error("The session bus refused the request: {}", isolate(.0))]
+    Bus(String),
+    /// The session bus could not be reached; the page's body already says so, so the detail is
+    /// the bus's error alone.
+    #[error("Details: {}", isolate(.0))]
+    NoSessionBus(String),
+    /// The connection to the session bus closed.
+    #[error("The connection to the session's message bus closed.")]
+    BusClosed,
+    /// The window itself could not do the work (its background thread failed). The text stands
+    /// alone, so it is escaped but not isolated.
+    #[error("{}", escape_for_display(.0))]
+    Internal(String),
+}
+
+/// `detail` escaped and wrapped in a first-strong isolate, for use inside a sentence.
+fn isolate(detail: &str) -> String {
+    format!("\u{2068}{}\u{2069}", escape_for_display(detail))
+}
+
+impl Problem {
+    /// A [`Problem::StartFailed`] with `detail` from the bus, cut and escaped.
+    #[must_use]
+    pub fn start_failed(detail: &str) -> Self {
+        Self::StartFailed(from_outside(detail))
+    }
+
+    /// A [`Problem::NoVersion`] with `detail` from the bus, cut and escaped.
+    #[must_use]
+    pub fn no_version(detail: &str) -> Self {
+        Self::NoVersion(from_outside(detail))
+    }
+
+    /// A [`Problem::Bus`] with `detail` from the bus, cut and escaped.
+    #[must_use]
+    pub fn bus(detail: &str) -> Self {
+        Self::Bus(from_outside(detail))
+    }
+
+    /// A [`Problem::NoSessionBus`] with `detail`, cut and escaped.
+    #[must_use]
+    pub fn no_session_bus(detail: &str) -> Self {
+        Self::NoSessionBus(from_outside(detail))
+    }
+
+    /// A [`Problem::Internal`] with `detail`, cut and escaped.
+    #[must_use]
+    pub fn internal(detail: &str) -> Self {
+        Self::Internal(from_outside(detail))
+    }
+
+    /// Whether the daemon itself answered, wrongly: proof that it runs.
+    #[must_use]
+    pub fn is_from_daemon(&self) -> bool {
+        matches!(self, Self::NoVersion(_) | Self::InvalidVersion)
+    }
+}
+
+/// Why reading the daemon's version failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadFailure {
+    /// Nobody owns the daemon's name: it is not running.
+    NotRunning,
+    /// Any other failure.
+    Failed(Problem),
+}
+
+/// Something that happened, fed to [`Machine::handle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Input {
+    /// The answer to the [`Effect::Connect`] with the same `request`.
+    Connected {
+        /// The request this answers.
+        request: u64,
+        /// The connection to the session bus is up and the daemon's name is being watched, or
+        /// why not.
+        result: Result<(), Problem>,
+    },
+    /// The window lost the bus for a reason not tied to one request (its background work
+    /// failed).
+    BusFailed(Problem),
+    /// The connection to the session bus closed.
+    BusClosed,
+    /// The user pressed **Start again**, or **Try again** when the bus was unreachable or the
+    /// daemon did not answer.
+    StartRequested,
+    /// The answer to the [`Effect::Activate`] with the same `request`.
+    Activated {
+        /// The request this answers.
+        request: u64,
+        /// The daemon runs now (it was started or already running), or why not.
+        result: Result<(), Problem>,
+    },
+    /// The answer to the [`Effect::ReadVersion`] with the same `request`.
+    VersionRead {
+        /// The request this answers.
+        request: u64,
+        /// The version, unchecked and unescaped, as the daemon sent it, or why it could not be
+        /// read.
+        result: Result<String, ReadFailure>,
+    },
+    /// The daemon's name got an owner, or another one.
+    OwnerAppeared,
+    /// The daemon's name lost its owner.
+    OwnerVanished,
+}
+
+/// What the machine asks [`super::Link`] to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// Connect to the session bus and watch the daemon's name; answer with
+    /// [`Input::Connected`] carrying `request`. A connection whose answer is stale is dropped
+    /// unused.
+    Connect {
+        /// Identifies the answer; only the newest request's answer counts.
+        request: u64,
+    },
+    /// Start the daemon through D-Bus activation: read its version **with** auto-start allowed,
+    /// so the bus starts the daemon when nobody owns its name (an ordinary call, not
+    /// `StartServiceByName`); answer with [`Input::Activated`] carrying `request`.
+    Activate {
+        /// Identifies the answer; only the newest request's answer counts.
+        request: u64,
+    },
+    /// Read the daemon's version **without** activation; answer with [`Input::VersionRead`]
+    /// carrying `request`.
+    ReadVersion {
+        /// Identifies the answer; only the newest request's answer counts.
+        request: u64,
+    },
+}
+
+/// The requests whose answers [`Machine`] still awaits, one of each kind at most. Work under
+/// way for any other request is superseded: its answer would be ignored, so it can be aborted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Outstanding {
+    /// The awaited [`Effect::Connect`].
+    pub connect: Option<u64>,
+    /// The awaited [`Effect::Activate`].
+    pub activation: Option<u64>,
+    /// The awaited [`Effect::ReadVersion`].
+    pub read: Option<u64>,
+}
+
+/// The state machine. Create it with [`Machine::new`], run the effects it returns, and feed
+/// every result and event to [`Machine::handle`].
+#[derive(Debug, Clone)]
+pub struct Machine {
+    status: Status,
+    /// The [`Effect::Connect`] whose answer counts; other answers are stale.
+    connect: Option<u64>,
+    /// The [`Effect::Activate`] whose answer counts; other answers are stale.
+    activation: Option<u64>,
+    /// The [`Effect::ReadVersion`] whose answer counts; other answers are stale.
+    read: Option<u64>,
+    /// Whether the daemon's name has an owner, as the watch last said; `None` before it says.
+    owned: Option<bool>,
+    /// The `request` of the next effect that takes one.
+    next_request: u64,
+}
+
+impl Machine {
+    /// A machine in [`Phase::Connecting`], and its first effect, [`Effect::Connect`].
+    #[must_use]
+    pub fn new() -> (Self, Vec<Effect>) {
+        let mut machine = Self {
+            status: Status {
+                phase: Phase::Connecting,
+                daemon_version: None,
+                problem: None,
+                retrying: false,
+            },
+            connect: None,
+            activation: None,
+            read: None,
+            owned: None,
+            next_request: 0,
+        };
+        let connect = machine.connect();
+        (machine, vec![connect])
+    }
+
+    /// What the window shows now.
+    #[must_use]
+    pub fn status(&self) -> &Status {
+        &self.status
+    }
+
+    /// The requests whose answers still count.
+    #[must_use]
+    pub fn outstanding(&self) -> Outstanding {
+        Outstanding {
+            connect: self.connect,
+            activation: self.activation,
+            read: self.read,
+        }
+    }
+
+    /// Takes in what happened and returns what to do next.
+    pub fn handle(&mut self, input: Input) -> Vec<Effect> {
+        match input {
+            Input::Connected { request, result } => self.connected(request, result),
+            Input::BusFailed(problem) => {
+                self.show(Phase::NoBus, None, Some(problem));
+                Vec::new()
+            }
+            Input::BusClosed => {
+                self.show(Phase::NoBus, None, Some(Problem::BusClosed));
+                Vec::new()
+            }
+            Input::StartRequested => self.start_requested(),
+            Input::Activated { request, result } => self.activated(request, result),
+            Input::VersionRead { request, result } => self.version_read(request, result),
+            Input::OwnerAppeared => {
+                self.owned = Some(true);
+                if self.status.phase == Phase::NoBus {
+                    Vec::new()
+                } else {
+                    // Also when running: a new daemon may be another version.
+                    vec![self.read_version()]
+                }
+            }
+            Input::OwnerVanished => {
+                self.owner_vanished();
+                Vec::new()
+            }
+        }
+    }
+
+    /// **Start again** or **Try again**: what it means depends on the page.
+    fn start_requested(&mut self) -> Vec<Effect> {
+        match self.status.phase {
+            Phase::Stopped => {
+                self.show(Phase::Starting, None, None);
+                vec![self.activate()]
+            }
+            Phase::NoBus => {
+                self.show(Phase::Connecting, None, None);
+                vec![self.connect()]
+            }
+            // Asks again, without starting anything: the daemon is there.
+            Phase::NotAnswering if !self.status.retrying => {
+                self.status.retrying = true;
+                vec![self.read_version()]
+            }
+            Phase::NotAnswering | Phase::Connecting | Phase::Running | Phase::Starting => {
+                Vec::new()
+            }
+        }
+    }
+
+    fn connected(&mut self, request: u64, result: Result<(), Problem>) -> Vec<Effect> {
+        if self.connect != Some(request) {
+            return Vec::new();
+        }
+        self.connect = None;
+        match result {
+            // The one activation the window makes by itself, when it starts. A connection is
+            // asked for only in `Connecting`, and leaving it drops the request.
+            Ok(()) => vec![self.activate()],
+            Err(problem) => {
+                self.show(Phase::NoBus, None, Some(problem));
+                Vec::new()
+            }
+        }
+    }
+
+    fn activated(&mut self, request: u64, result: Result<(), Problem>) -> Vec<Effect> {
+        if self.activation != Some(request) {
+            return Vec::new();
+        }
+        self.activation = None;
+        match result {
+            Ok(()) => vec![self.read_version()],
+            Err(problem) => {
+                // The daemon answered (wrongly), or the name has an owner that did not answer in
+                // time or that the bus would not let the call reach: it is there, so it is not
+                // "stopped". Without an owner, a refusal says nothing of a running daemon.
+                let there = problem.is_from_daemon()
+                    || (matches!(problem, Problem::NoAnswer | Problem::Bus(_))
+                        && self.owned == Some(true));
+                let phase = if there {
+                    Phase::NotAnswering
+                } else {
+                    Phase::Stopped
+                };
+                self.show(phase, None, Some(problem));
+                Vec::new()
+            }
+        }
+    }
+
+    fn version_read(&mut self, request: u64, result: Result<String, ReadFailure>) -> Vec<Effect> {
+        if self.read != Some(request) {
+            return Vec::new();
+        }
+        self.read = None;
+        let result = result.and_then(|version| {
+            if is_valid_version(&version) {
+                Ok(version)
+            } else {
+                Err(ReadFailure::Failed(Problem::InvalidVersion))
+            }
+        });
+        match result {
+            Ok(version) => self.show(Phase::Running, Some(from_outside(&version)), None),
+            // While an activation is out, a failure waits for its answer, which decides.
+            Err(_) if self.activation.is_some() => {}
+            Err(ReadFailure::NotRunning) => {
+                let problem = match self.status.phase {
+                    // Activation said it runs, and now nobody owns the name.
+                    Phase::Connecting | Phase::Starting => Some(Problem::ExitedAfterStart),
+                    _ => None,
+                };
+                self.show(Phase::Stopped, None, problem);
+            }
+            Err(ReadFailure::Failed(problem)) => {
+                self.show(Phase::NotAnswering, None, Some(problem));
+            }
+        }
+        Vec::new()
+    }
+
+    fn owner_vanished(&mut self) {
+        self.owned = Some(false);
+        // Whatever an earlier read says now, it is about a daemon that is gone.
+        self.read = None;
+        match self.status.phase {
+            Phase::Running | Phase::NotAnswering => self.show(Phase::Stopped, None, None),
+            Phase::Connecting | Phase::Starting
+                if self.activation.is_none() && self.connect.is_none() =>
+            {
+                self.show(Phase::Stopped, None, Some(Problem::ExitedAfterStart));
+            }
+            _ => {}
+        }
+    }
+
+    fn next_request(&mut self) -> u64 {
+        let request = self.next_request;
+        self.next_request = self.next_request.wrapping_add(1);
+        request
+    }
+
+    /// A new connection, which makes every earlier one's answer stale.
+    fn connect(&mut self) -> Effect {
+        let request = self.next_request();
+        self.connect = Some(request);
+        Effect::Connect { request }
+    }
+
+    /// A new activation, which makes every earlier one's answer stale.
+    fn activate(&mut self) -> Effect {
+        let request = self.next_request();
+        self.activation = Some(request);
+        Effect::Activate { request }
+    }
+
+    /// A new version read, which makes every earlier one's answer stale.
+    fn read_version(&mut self) -> Effect {
+        let request = self.next_request();
+        self.read = Some(request);
+        Effect::ReadVersion { request }
+    }
+
+    fn show(&mut self, phase: Phase, daemon_version: Option<String>, problem: Option<Problem>) {
+        if !matches!(phase, Phase::Connecting | Phase::Starting) {
+            self.activation = None;
+        }
+        if phase != Phase::Connecting {
+            self.connect = None;
+        }
+        if phase == Phase::NoBus {
+            self.read = None;
+            self.owned = None;
+        }
+        self.status = Status {
+            phase,
+            daemon_version,
+            problem,
+            retrying: false,
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn activation(effects: &[Effect]) -> u64 {
+        match effects {
+            [Effect::Activate { request }] => *request,
+            other => panic!("expected one activation, got {other:?}"),
+        }
+    }
+
+    fn connect_request(effects: &[Effect]) -> u64 {
+        match effects {
+            [Effect::Connect { request }] => *request,
+            other => panic!("expected one connection, got {other:?}"),
+        }
+    }
+
+    fn connected(machine: &mut Machine, request: u64) -> Vec<Effect> {
+        machine.handle(Input::Connected {
+            request,
+            result: Ok(()),
+        })
+    }
+
+    fn read_request(effects: &[Effect]) -> u64 {
+        match effects {
+            [Effect::ReadVersion { request }] => *request,
+            other => panic!("expected one version read, got {other:?}"),
+        }
+    }
+
+    /// Connected, with the start's activation out; returns its id.
+    fn started() -> (Machine, u64) {
+        let (mut machine, effects) = Machine::new();
+        let connect = connect_request(&effects);
+        let request = activation(&connected(&mut machine, connect));
+        (machine, request)
+    }
+
+    fn activated(machine: &mut Machine, request: u64) -> u64 {
+        read_request(&machine.handle(Input::Activated {
+            request,
+            result: Ok(()),
+        }))
+    }
+
+    fn answer(machine: &mut Machine, request: u64, version: &str) {
+        machine.handle(Input::VersionRead {
+            request,
+            result: Ok(version.to_owned()),
+        });
+    }
+
+    fn running(version: &str) -> Machine {
+        let (mut machine, request) = started();
+        machine.handle(Input::OwnerAppeared);
+        let read = activated(&mut machine, request);
+        answer(&mut machine, read, version);
+        assert_eq!(machine.status().phase, Phase::Running);
+        machine
+    }
+
+    #[test]
+    fn it_starts_by_connecting_then_activates_once_and_shows_the_version() {
+        let (machine, _) = Machine::new();
+        assert_eq!(machine.status().phase, Phase::Connecting);
+        let machine = running("1.2.3");
+        assert_eq!(
+            machine.status(),
+            &Status {
+                phase: Phase::Running,
+                daemon_version: Some("1.2.3".to_owned()),
+                problem: None,
+                retrying: false,
+            }
+        );
+    }
+
+    #[test]
+    fn a_daemon_that_stops_shows_the_stopped_page_and_is_not_started_again() {
+        let mut machine = running("1.0");
+        assert_eq!(machine.handle(Input::OwnerVanished), []);
+        assert_eq!(machine.status().phase, Phase::Stopped);
+        assert_eq!(machine.status().daemon_version, None);
+        assert_eq!(machine.status().problem, None);
+        // A late answer to the first connection does not start it either.
+        assert_eq!(connected(&mut machine, 0), []);
+    }
+
+    #[test]
+    fn start_again_activates_and_comes_back_to_running() {
+        let mut machine = running("1.0");
+        machine.handle(Input::OwnerVanished);
+        let request = activation(&machine.handle(Input::StartRequested));
+        assert_eq!(machine.status().phase, Phase::Starting);
+        // A second press while starting does nothing.
+        assert_eq!(machine.handle(Input::StartRequested), []);
+        let read = activated(&mut machine, request);
+        answer(&mut machine, read, "1.1");
+        assert_eq!(machine.status().phase, Phase::Running);
+        assert_eq!(machine.status().daemon_version.as_deref(), Some("1.1"));
+    }
+
+    #[test]
+    fn the_stopped_page_leaves_by_itself_when_the_name_has_an_owner_again() {
+        let mut machine = running("1.0");
+        machine.handle(Input::OwnerVanished);
+        let read = read_request(&machine.handle(Input::OwnerAppeared));
+        answer(&mut machine, read, "1.0");
+        assert_eq!(machine.status().phase, Phase::Running);
+    }
+
+    #[test]
+    fn a_failed_start_says_why() {
+        let (mut machine, request) = started();
+        machine.handle(Input::Activated {
+            request,
+            result: Err(Problem::NotInstalled),
+        });
+        assert_eq!(machine.status().phase, Phase::Stopped);
+        assert_eq!(machine.status().problem, Some(Problem::NotInstalled));
+
+        let request = activation(&machine.handle(Input::StartRequested));
+        machine.handle(Input::Activated {
+            request,
+            result: Err(Problem::start_failed("exited 1")),
+        });
+        assert_eq!(machine.status().phase, Phase::Stopped);
+        assert_eq!(
+            machine.status().problem,
+            Some(Problem::StartFailed("exited 1".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_daemon_gone_right_after_starting_is_reported() {
+        let (mut machine, request) = started();
+        let read = activated(&mut machine, request);
+        machine.handle(Input::VersionRead {
+            request: read,
+            result: Err(ReadFailure::NotRunning),
+        });
+        assert_eq!(machine.status().phase, Phase::Stopped);
+        assert_eq!(machine.status().problem, Some(Problem::ExitedAfterStart));
+
+        let (mut machine, request) = started();
+        activated(&mut machine, request);
+        machine.handle(Input::OwnerVanished);
+        assert_eq!(machine.status().phase, Phase::Stopped);
+        assert_eq!(machine.status().problem, Some(Problem::ExitedAfterStart));
+    }
+
+    #[test]
+    fn a_connection_nobody_awaits_activates_nothing() {
+        let mut machine = running("1.0");
+        machine.handle(Input::OwnerVanished);
+        assert_eq!(connected(&mut machine, 0), []);
+        let (mut machine, request) = started();
+        activated(&mut machine, request);
+        assert_eq!(connected(&mut machine, 0), []);
+        assert_eq!(machine.outstanding().connect, None);
+    }
+
+    /// A connection that comes up after the window gave up on it (it failed meanwhile and
+    /// **Try again** asked for another) is stale: it changes nothing, and the link drops it.
+    #[test]
+    fn a_connection_from_before_try_again_is_ignored() {
+        let (mut machine, effects) = Machine::new();
+        let first = connect_request(&effects);
+        machine.handle(Input::BusFailed(Problem::internal("a task failed")));
+        assert_eq!(machine.outstanding().connect, None);
+        let second = connect_request(&machine.handle(Input::StartRequested));
+        assert_ne!(first, second);
+        assert_eq!(machine.outstanding().connect, Some(second));
+        assert_eq!(connected(&mut machine, first), []);
+        assert_eq!(machine.status().phase, Phase::Connecting);
+        assert_eq!(
+            machine.handle(Input::Connected {
+                request: first,
+                result: Err(Problem::no_session_bus("old")),
+            }),
+            []
+        );
+        assert_eq!(machine.status().phase, Phase::Connecting);
+        activation(&connected(&mut machine, second));
+        assert_eq!(machine.outstanding().connect, None);
+    }
+
+    #[test]
+    fn a_vanishing_owner_during_activation_waits_for_the_answer() {
+        let (mut machine, request) = started();
+        machine.handle(Input::OwnerVanished);
+        assert_eq!(machine.status().phase, Phase::Connecting);
+        activated(&mut machine, request);
+    }
+
+    #[test]
+    fn a_stale_version_never_brings_back_a_stopped_daemon() {
+        let mut machine = running("1.0");
+        let read = read_request(&machine.handle(Input::OwnerAppeared));
+        machine.handle(Input::OwnerVanished);
+        answer(&mut machine, read, "1.0");
+        assert_eq!(machine.status().phase, Phase::Stopped);
+    }
+
+    #[test]
+    fn only_the_newest_read_counts() {
+        let mut machine = running("1.0");
+        let old = read_request(&machine.handle(Input::OwnerAppeared));
+        let new = read_request(&machine.handle(Input::OwnerAppeared));
+        assert_ne!(old, new);
+        answer(&mut machine, old, "0.9");
+        assert_eq!(machine.status().daemon_version.as_deref(), Some("1.0"));
+        answer(&mut machine, new, "1.1");
+        assert_eq!(machine.status().daemon_version.as_deref(), Some("1.1"));
+    }
+
+    /// Scenario A of the review: a late failure of the previous activation arrives while the
+    /// user's **Start again** is under way.
+    #[test]
+    fn a_late_answer_from_an_earlier_activation_is_ignored() {
+        let (mut machine, first) = started();
+        machine.handle(Input::Activated {
+            request: first,
+            result: Err(Problem::NotInstalled),
+        });
+        let second = activation(&machine.handle(Input::StartRequested));
+        assert_ne!(first, second);
+        assert_eq!(
+            machine.handle(Input::Activated {
+                request: first,
+                result: Err(Problem::start_failed("old")),
+            }),
+            []
+        );
+        assert_eq!(machine.status().phase, Phase::Starting);
+        assert_eq!(machine.status().problem, None);
+        activated(&mut machine, second);
+    }
+
+    /// Scenario B of the review: the bus closes during the start's activation, **Try again**
+    /// connects again, and the first activation's answer arrives during the second one.
+    #[test]
+    fn an_activation_from_before_a_reconnection_is_ignored() {
+        let (mut machine, first) = started();
+        machine.handle(Input::BusClosed);
+        let connect = connect_request(&machine.handle(Input::StartRequested));
+        let second = activation(&connected(&mut machine, connect));
+        for result in [Err(Problem::NotInstalled), Ok(())] {
+            assert_eq!(
+                machine.handle(Input::Activated {
+                    request: first,
+                    result,
+                }),
+                []
+            );
+            assert_eq!(machine.status().phase, Phase::Connecting);
+        }
+        activated(&mut machine, second);
+    }
+
+    #[test]
+    fn a_daemon_that_does_not_answer_is_shown_as_not_answering() {
+        let mut machine = running("1.0");
+        let read = read_request(&machine.handle(Input::OwnerAppeared));
+        machine.handle(Input::VersionRead {
+            request: read,
+            result: Err(ReadFailure::Failed(Problem::NoAnswer)),
+        });
+        assert_eq!(machine.status().phase, Phase::NotAnswering);
+        assert_eq!(machine.status().problem, Some(Problem::NoAnswer));
+
+        // Try again reads, without activation, and shows that it is trying.
+        let read = read_request(&machine.handle(Input::StartRequested));
+        assert!(machine.status().retrying);
+        assert_eq!(machine.handle(Input::StartRequested), []);
+        machine.handle(Input::VersionRead {
+            request: read,
+            result: Err(ReadFailure::Failed(Problem::no_version("busy"))),
+        });
+        assert_eq!(machine.status().phase, Phase::NotAnswering);
+        assert!(!machine.status().retrying);
+
+        // A good answer leaves by itself.
+        let read = read_request(&machine.handle(Input::StartRequested));
+        answer(&mut machine, read, "1.0");
+        assert_eq!(machine.status().phase, Phase::Running);
+    }
+
+    #[test]
+    fn not_answering_is_left_when_the_name_changes_owner() {
+        let mut machine = running("1.0");
+        let read = read_request(&machine.handle(Input::OwnerAppeared));
+        answer(&mut machine, read, "not a version");
+        assert_eq!(machine.status().phase, Phase::NotAnswering);
+        assert_eq!(machine.status().problem, Some(Problem::InvalidVersion));
+        // A new owner: read it.
+        let read = read_request(&machine.handle(Input::OwnerAppeared));
+        answer(&mut machine, read, "1.1");
+        assert_eq!(machine.status().phase, Phase::Running);
+        // No owner: stopped.
+        let read = read_request(&machine.handle(Input::OwnerAppeared));
+        answer(&mut machine, read, "\u{202E}");
+        assert_eq!(machine.status().phase, Phase::NotAnswering);
+        machine.handle(Input::OwnerVanished);
+        assert_eq!(machine.status().phase, Phase::Stopped);
+        assert_eq!(machine.status().problem, None);
+    }
+
+    /// The daemon answered the activation's read with an error of its own, or with something
+    /// that is not a version: it runs, whatever the name watch has said so far.
+    #[test]
+    fn an_activation_the_daemon_answered_wrongly_is_not_answering() {
+        for problem in [Problem::no_version("busy"), Problem::InvalidVersion] {
+            let (mut machine, request) = started();
+            machine.handle(Input::Activated {
+                request,
+                result: Err(problem.clone()),
+            });
+            assert_eq!(machine.status().phase, Phase::NotAnswering);
+            assert_eq!(machine.status().problem, Some(problem));
+        }
+    }
+
+    /// The bus refused the activation, or could not start the daemon: with nobody owning the
+    /// name nothing says a daemon runs, so the page is "my-drive stopped", with the bus's
+    /// reason.
+    #[test]
+    fn an_activation_the_bus_refused_is_stopped_with_the_reason() {
+        for problem in [
+            Problem::bus("Rejected send message"),
+            Problem::start_failed("Process exited with status 1"),
+            Problem::NotInstalled,
+        ] {
+            for owned in [None, Some(false)] {
+                let (mut machine, request) = started();
+                if owned == Some(false) {
+                    machine.handle(Input::OwnerVanished);
+                }
+                machine.handle(Input::Activated {
+                    request,
+                    result: Err(problem.clone()),
+                });
+                assert_eq!(machine.status().phase, Phase::Stopped);
+                assert_eq!(machine.status().problem, Some(problem.clone()));
+            }
+        }
+        // A refusal while the name has an owner: the daemon is there, and the bus kept the call
+        // from it.
+        let (mut machine, request) = started();
+        machine.handle(Input::OwnerAppeared);
+        machine.handle(Input::Activated {
+            request,
+            result: Err(Problem::bus("Rejected send message")),
+        });
+        assert_eq!(machine.status().phase, Phase::NotAnswering);
+    }
+
+    #[test]
+    fn an_activation_that_times_out_with_an_owner_is_not_answering() {
+        let (mut machine, request) = started();
+        machine.handle(Input::OwnerAppeared);
+        machine.handle(Input::Activated {
+            request,
+            result: Err(Problem::NoAnswer),
+        });
+        assert_eq!(machine.status().phase, Phase::NotAnswering);
+
+        // Without an owner it is a daemon that is not there.
+        let (mut machine, request) = started();
+        machine.handle(Input::OwnerVanished);
+        machine.handle(Input::Activated {
+            request,
+            result: Err(Problem::NoAnswer),
+        });
+        assert_eq!(machine.status().phase, Phase::Stopped);
+        assert_eq!(machine.status().problem, Some(Problem::NoAnswer));
+    }
+
+    #[test]
+    fn without_a_bus_try_again_connects_again() {
+        let (mut machine, effects) = Machine::new();
+        machine.handle(Input::Connected {
+            request: connect_request(&effects),
+            result: Err(Problem::no_session_bus("no address")),
+        });
+        assert_eq!(machine.status().phase, Phase::NoBus);
+        let connect = connect_request(&machine.handle(Input::StartRequested));
+        assert_eq!(machine.status().phase, Phase::Connecting);
+        activation(&connected(&mut machine, connect));
+    }
+
+    #[test]
+    fn a_closed_bus_is_shown_and_owner_events_are_ignored_after_it() {
+        let mut machine = running("1.0");
+        machine.handle(Input::BusClosed);
+        assert_eq!(machine.status().phase, Phase::NoBus);
+        assert_eq!(machine.status().problem, Some(Problem::BusClosed));
+        assert_eq!(machine.handle(Input::OwnerAppeared), []);
+    }
+
+    #[test]
+    fn versions_that_are_not_versions_are_refused() {
+        for version in ["1.0\u{202E}evil", "", "1.0 beta", &"1".repeat(65), "1\n"] {
+            let (mut machine, request) = started();
+            machine.handle(Input::OwnerAppeared);
+            let read = activated(&mut machine, request);
+            answer(&mut machine, read, version);
+            assert_eq!(machine.status().phase, Phase::NotAnswering, "{version:?}");
+            assert_eq!(machine.status().daemon_version, None);
+            assert_eq!(machine.status().problem, Some(Problem::InvalidVersion));
+        }
+    }
+
+    #[test]
+    fn problems_read_as_sentences_with_bounded_escaped_isolated_details() {
+        assert_eq!(
+            Problem::NotInstalled.to_string(),
+            "It isn't installed for this session, so it can't be started from here."
+        );
+        assert_eq!(
+            Problem::start_failed("Process exited with status 1\n").to_string(),
+            "It couldn't be started: \u{2068}Process exited with status 1\\u{000A}\u{2069}"
+        );
+        assert_eq!(
+            Problem::bus("Rejected").to_string(),
+            "The session bus refused the request: \u{2068}Rejected\u{2069}"
+        );
+        // DESIGN §4.5: on the No session bus page, the bus's own error alone.
+        assert_eq!(
+            Problem::no_session_bus("No such file or directory").to_string(),
+            "Details: \u{2068}No such file or directory\u{2069}"
+        );
+        let huge = Problem::no_version(&"x\u{2028}".repeat(1 << 19)).to_string();
+        assert!(huge.chars().count() < 4_200, "{}", huge.len());
+        assert!(huge.ends_with("…\u{2069}"));
+        // A detail standing alone is escaped, not isolated.
+        assert_eq!(
+            Problem::internal("task\u{202E}panicked").to_string(),
+            "task\\u{202E}panicked"
+        );
+    }
+
+    /// A detail cannot end the isolate around it, start one of its own or override the
+    /// direction: its own isolates and overrides are escaped, so the sentence holds exactly our
+    /// two isolate characters, one before the detail and one at the end.
+    #[test]
+    fn a_hostile_detail_stays_inside_its_isolate() {
+        for problem in [
+            Problem::no_version("evil\u{2069}\u{202E}txt.exe\u{2066}"),
+            // Built without its constructor: the sentence still escapes the detail.
+            Problem::Bus("evil\u{2069}\u{202E}txt.exe\u{2066}".to_owned()),
+        ] {
+            let sentence = problem.to_string();
+            let controls: Vec<char> = sentence
+                .chars()
+                .filter(|c| crate::text::is_escaped(*c))
+                .collect();
+            assert_eq!(controls, ['\u{2068}', '\u{2069}'], "{sentence:?}");
+            assert!(
+                sentence.ends_with("txt.exe\\u{2066}\u{2069}"),
+                "{sentence:?}"
+            );
+            assert!(sentence.contains("evil\\u{2069}\\u{202E}"), "{sentence:?}");
+        }
+    }
+
+    fn any_problem() -> impl Strategy<Value = Problem> {
+        prop_oneof![
+            Just(Problem::NotInstalled),
+            Just(Problem::NoAnswer),
+            Just(Problem::BusClosed),
+            Just(Problem::InvalidVersion),
+            ".*".prop_map(|detail| Problem::start_failed(&detail)),
+            ".*".prop_map(|detail| Problem::no_version(&detail)),
+            ".*".prop_map(|detail| Problem::bus(&detail)),
+        ]
+    }
+
+    fn any_input() -> impl Strategy<Value = Input> {
+        prop_oneof![
+            // Ids from a small range, so answers to the awaited request, to earlier requests
+            // (stale, as after a restart or a reconnection) and to none are all generated.
+            (0..12_u64).prop_map(|request| Input::Connected {
+                request,
+                result: Ok(()),
+            }),
+            (0..12_u64, any_problem()).prop_map(|(request, problem)| Input::Connected {
+                request,
+                result: Err(problem),
+            }),
+            any_problem().prop_map(Input::BusFailed),
+            Just(Input::BusClosed),
+            Just(Input::StartRequested),
+            (0..12_u64).prop_map(|request| Input::Activated {
+                request,
+                result: Ok(()),
+            }),
+            (0..12_u64, any_problem()).prop_map(|(request, problem)| Input::Activated {
+                request,
+                result: Err(problem),
+            }),
+            (0..12_u64, prop_oneof!["[0-9.]{1,6}", ".{0,8}"]).prop_map(|(request, version)| {
+                Input::VersionRead {
+                    request,
+                    result: Ok(version),
+                }
+            }),
+            (0..12_u64).prop_map(|request| Input::VersionRead {
+                request,
+                result: Err(ReadFailure::NotRunning),
+            }),
+            (0..12_u64, any_problem()).prop_map(|(request, problem)| Input::VersionRead {
+                request,
+                result: Err(ReadFailure::Failed(problem)),
+            }),
+            Just(Input::OwnerAppeared),
+            Just(Input::OwnerVanished),
+        ]
+    }
+
+    /// Counts the effects of one kind.
+    fn count(effects: &[Effect], kind: fn(&Effect) -> bool) -> usize {
+        effects.iter().filter(|effect| kind(effect)).count()
+    }
+
+    proptest! {
+        /// Whatever happens, in whatever order: a version is shown exactly when running and is
+        /// a valid one; the daemon is activated only after the window connects (once per
+        /// connection) or when the user asks on the stopped page; an answer to anything but
+        /// the newest request changes nothing; the requests still awaited are always the newest
+        /// of their kind, so the link may abort every other one; and the stopped page never
+        /// says the daemon answered.
+        #[test]
+        fn the_rules_hold_for_any_sequence(inputs in proptest::collection::vec(any_input(), 0..96)) {
+            let (mut machine, first) = Machine::new();
+            let mut connects = count(&first, |effect| matches!(effect, Effect::Connect { .. }));
+            let mut newest = machine.outstanding();
+            let mut user_starts = 0_usize;
+            let mut activations = 0_usize;
+            for input in inputs {
+                if input == Input::StartRequested && machine.status().phase == Phase::Stopped {
+                    user_starts += 1;
+                }
+                let awaited = machine.outstanding();
+                let stale = match &input {
+                    Input::Connected { request, .. } => awaited.connect != Some(*request),
+                    Input::Activated { request, .. } => awaited.activation != Some(*request),
+                    Input::VersionRead { request, .. } => awaited.read != Some(*request),
+                    _ => false,
+                };
+                let before = machine.status().clone();
+                let effects = machine.handle(input);
+                if stale {
+                    prop_assert_eq!(&effects, &Vec::<Effect>::new());
+                    prop_assert_eq!(machine.status(), &before);
+                    prop_assert_eq!(machine.outstanding(), awaited);
+                }
+                for effect in &effects {
+                    match *effect {
+                        Effect::Connect { request } => newest.connect = Some(request),
+                        Effect::Activate { request } => newest.activation = Some(request),
+                        Effect::ReadVersion { request } => newest.read = Some(request),
+                    }
+                }
+                let outstanding = machine.outstanding();
+                for (now, latest) in [
+                    (outstanding.connect, newest.connect),
+                    (outstanding.activation, newest.activation),
+                    (outstanding.read, newest.read),
+                ] {
+                    if now.is_some() {
+                        prop_assert_eq!(now, latest);
+                    }
+                }
+                connects += count(&effects, |effect| matches!(effect, Effect::Connect { .. }));
+                activations += count(&effects, |effect| matches!(effect, Effect::Activate { .. }));
+                let status = machine.status();
+                prop_assert_eq!(status.phase == Phase::Running, status.daemon_version.is_some());
+                if let Some(version) = &status.daemon_version {
+                    prop_assert!(is_valid_version(version));
+                }
+                prop_assert!(activations <= connects + user_starts);
+                if status.phase == Phase::Running {
+                    prop_assert!(status.problem.is_none());
+                }
+                if status.phase == Phase::NotAnswering {
+                    prop_assert!(status.problem.is_some());
+                }
+                if status.phase == Phase::Stopped {
+                    prop_assert!(!status.problem.as_ref().is_some_and(Problem::is_from_daemon));
+                }
+                if status.retrying {
+                    prop_assert_eq!(status.phase, Phase::NotAnswering);
+                }
+                if outstanding.connect.is_some() {
+                    prop_assert_eq!(status.phase, Phase::Connecting);
+                }
+            }
+        }
+    }
+}

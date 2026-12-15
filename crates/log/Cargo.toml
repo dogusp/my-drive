@@ -1,0 +1,29 @@
+[package]
+name = "my-drive-log"
+description = "Logging for my-drive's programs: one escaped, bounded line per event, journal aware"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+# `fstat` of standard error, to tell whether it is the journal stream.
+rustix = { workspace = true, features = ["fs"] }
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["std", "fmt", "env-filter", "registry"] }
+
+[dev-dependencies]
+# Checks the generated Unicode tables (invisible characters, enclosing and combining marks)
+# against Unicode's own property data, so a code point missing from them fails a test.
+icu_properties.workspace = true
+proptest.workspace = true
+# The chain of zbus's errors, whose messages hold their causes.
+tokio = { workspace = true, features = ["macros", "rt"] }
+zbus.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,525 @@
+# Continuous integration: every push and every pull request, Linux only.
+#
+# - debian-13: Debian 13 with its own Qt 6.8, the oldest Qt we support (ARCHITECTURE §9, §11),
+#              plus a check with the oldest Rust the workspace declares (`rust-version`).
+# - fedora:    the current Fedora release with its own Qt, the newest we build against.
+# - deny:      cargo-deny (advisories, licences, bans, sources), policy in deny.toml.
+# - licenses:  THIRD-PARTY-LICENSES matches Cargo.lock (cargo-about, about.toml,
+#              packaging/licenses/generate.py), and the generator's own tests.
+# - packaging: the files in packaging/ that packages install (desktop entry, icons, systemd user
+#              unit, D-Bus activation file) validated with their own tools, and the names that
+#              tie them to each other and to the code checked to agree; and shellcheck on every
+#              `run:` script of the workflows (.github/scripts/shellcheck_workflows.py), because
+#              actionlint skips the steps that run under the build jobs' `setpriv` shell.
+# - hooks:     the tests of the Claude Code hooks in .claude/hooks (they run code on the
+#              machine of whoever opens the repository, so they are tested like code).
+#
+# Both build jobs install packages as root, then build and test as an unprivileged user `ci`:
+# tests that check process and file ownership (PR_SET_DUMPABLE, /proc) prove nothing as root, and
+# nobody runs my-drive as root. The bus tests start a private dbus-daemon and fail, not skip,
+# without it, so both jobs install it.
+#
+# The Flatpak build joins this workflow together with its manifest (packaging/flatpak, M6/R1).
+#
+# Every third-party action is pinned to a full commit SHA, its version in a comment; Dependabot
+# (.github/dependabot.yml) proposes updates. Tools downloaded by a step are pinned by version and
+# SHA-256.
+
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Incremental artefacts are useless in a fresh CI build and only bloat the cache.
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  debian-13:
+    name: Debian 13 (Qt 6.8)
+    runs-on: ubuntu-24.04
+    container: docker.io/library/debian:trixie
+    timeout-minutes: 60
+    env:
+      # Rust lives outside root's home so the unprivileged user can own and use it.
+      CARGO_HOME: /opt/cargo
+      RUSTUP_HOME: /opt/rustup
+      # The window's tests run without a display.
+      QT_QPA_PLATFORM: offscreen
+      # The images default to the C locale; Qt wants UTF-8 and warns on every start without it.
+      LC_ALL: C.UTF-8
+    defaults:
+      run:
+        # Every step runs as the unprivileged user `ci` unless it says `shell: bash`.
+        shell: setpriv --reuid=ci --regid=ci --init-groups env HOME=/home/ci USER=ci LOGNAME=ci bash --noprofile --norc -eo pipefail {0}
+    steps:
+      - name: Install system packages
+        shell: bash
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        # lld: cxx-qt's build script links Qt programs with lld (or gold or mold) because GNU
+        # ld.bfd, the distributions' default, fails to link them.
+        run: |
+          apt-get update
+          apt-get install --yes --no-install-recommends \
+            ca-certificates curl git tar zstd util-linux passwd \
+            g++ lld pkgconf dbus-daemon \
+            qt6-base-dev qt6-declarative-dev \
+            qml6-module-qtquick qml6-module-qtquick-controls \
+            qml6-module-qtquick-templates qml6-module-qtquick-window \
+            qml6-module-qtqml-workerscript
+          useradd --create-home --user-group ci
+
+      - name: Show the Qt version
+        run: qmake6 -query QT_VERSION
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (stable and the declared minimum)
+        shell: bash
+        run: |
+          curl --proto '=https' --tlsv1.2 --retry 3 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --no-modify-path --profile minimal \
+                --default-toolchain stable --component clippy,rustfmt
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+          # The minimum is read from Cargo.toml, so this job follows every change of it.
+          msrv="$(sed -n 's/^rust-version = "\([0-9.]*\)"$/\1/p' Cargo.toml)"
+          test -n "$msrv"
+          "$CARGO_HOME/bin/rustup" toolchain install "$msrv" --profile minimal
+          echo "MSRV=$msrv" >> "$GITHUB_ENV"
+
+      - name: Show the Rust version
+        run: |
+          rustc --version
+          cargo --version
+          echo "declared minimum: $MSRV"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main writes the cache, so pull requests cannot fill or poison it.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # The checkout, the toolchain and the restored cache belong to root; the build runs as `ci`.
+      - name: Hand the tree and the toolchain to the unprivileged user
+        shell: bash
+        run: chown -R ci:ci "$GITHUB_WORKSPACE" "$CARGO_HOME" "$RUSTUP_HOME"
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --workspace --no-deps
+
+      - name: Test
+        run: cargo test --locked --workspace
+
+      - name: Check with the declared minimum Rust
+        run: cargo "+$MSRV" check --locked --workspace --all-targets
+
+  fedora:
+    name: Fedora 45 (current Qt)
+    runs-on: ubuntu-24.04
+    # The current numbered release, not `latest`: a red build then always comes from a change in
+    # this repository or from the deliberate bump to the next release (each April and October,
+    # see the release skill), never from a base image that moved overnight.
+    container: registry.fedoraproject.org/fedora:45
+    timeout-minutes: 60
+    env:
+      CARGO_HOME: /opt/cargo
+      RUSTUP_HOME: /opt/rustup
+      QT_QPA_PLATFORM: offscreen
+      LC_ALL: C.UTF-8
+    defaults:
+      run:
+        # Every step runs as the unprivileged user `ci` unless it says `shell: bash`.
+        shell: setpriv --reuid=ci --regid=ci --init-groups env HOME=/home/ci USER=ci LOGNAME=ci bash --noprofile --norc -eo pipefail {0}
+    steps:
+      - name: Install system packages
+        shell: bash
+        # lld: see the debian-13 job.
+        run: |
+          dnf install --assumeyes --setopt=install_weak_deps=False \
+            ca-certificates git-core tar zstd util-linux shadow-utils \
+            gcc-c++ lld pkgconf dbus-daemon \
+            qt6-qtbase-devel qt6-qtdeclarative-devel
+          useradd --create-home --user-group ci
+
+      - name: Show the Qt version
+        run: qmake6 -query QT_VERSION
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        shell: bash
+        run: |
+          curl --proto '=https' --tlsv1.2 --retry 3 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --no-modify-path --profile minimal \
+                --default-toolchain stable --component clippy,rustfmt
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Show the Rust version
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Hand the tree and the toolchain to the unprivileged user
+        shell: bash
+        run: chown -R ci:ci "$GITHUB_WORKSPACE" "$CARGO_HOME" "$RUSTUP_HOME"
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --workspace --no-deps
+
+      - name: Test
+        run: cargo test --locked --workspace
+
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      DENY_VERSION: "0.22.3"
+      DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # cargo-deny reads the dependency graph through `cargo metadata`.
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          cargo --version
+
+      # The release binary, pinned by version and checksum (the official action downloads it
+      # without checking one).
+      - name: Install cargo-deny
+        run: |
+          archive="cargo-deny-${DENY_VERSION}-x86_64-unknown-linux-musl"
+          curl --proto '=https' --tlsv1.2 --retry 3 -sSfL -o "$RUNNER_TEMP/$archive.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${DENY_VERSION}/$archive.tar.gz"
+          echo "${DENY_SHA256}  $RUNNER_TEMP/$archive.tar.gz" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/$archive.tar.gz" -C "$RUNNER_TEMP/bin" --strip-components=1 \
+            "$archive/cargo-deny"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Check advisories, licences, bans and sources
+        run: cargo deny --locked check --show-stats
+
+  licenses:
+    name: Third-party licences
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      # Must equal CARGO_ABOUT_VERSION in packaging/licenses/generate.py, which refuses any other.
+      ABOUT_VERSION: "0.9.3"
+      ABOUT_SHA256: 3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # cargo-about reads the dependency graph through `cargo metadata`.
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          cargo --version
+
+      # The release binary, pinned by version and checksum, like cargo-deny.
+      - name: Install cargo-about
+        run: |
+          archive="cargo-about-${ABOUT_VERSION}-x86_64-unknown-linux-musl"
+          curl --proto '=https' --tlsv1.2 --retry 3 -sSfL -o "$RUNNER_TEMP/$archive.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-about/releases/download/${ABOUT_VERSION}/$archive.tar.gz"
+          echo "${ABOUT_SHA256}  $RUNNER_TEMP/$archive.tar.gz" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/$archive.tar.gz" -C "$RUNNER_TEMP/bin" --strip-components=1 \
+            "$archive/cargo-about"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Test the generator
+        run: python3 -I -m unittest discover -s packaging/licenses -p 'test_*.py' -v
+
+      # Regenerates the file from Cargo.lock (offline after one `cargo fetch --locked`) and fails
+      # with the difference when the committed one is out of date.
+      - name: Check that THIRD-PARTY-LICENSES is up to date
+        run: python3 -I packaging/licenses/generate.py --check
+
+  packaging:
+    name: Packaging files and workflow scripts
+    runs-on: ubuntu-24.04
+    # The same pinned image as the fedora job (bumped with it); the tools come from its packages,
+    # except shellcheck (below).
+    container: registry.fedoraproject.org/fedora:45
+    timeout-minutes: 15
+    env:
+      LC_ALL: C.UTF-8
+      SHELLCHECK_VERSION: "0.12.0"
+      SHELLCHECK_SHA256: 11b3672390576d2dc9d7172d52d51a90f917100b07e0f840a1a96bcc6bc9294e
+    defaults:
+      run:
+        # Every step runs as the unprivileged user `ci` unless it says `shell: bash`: the files are
+        # meant for a user session, and `systemd-analyze --user` should run as a user.
+        shell: setpriv --reuid=ci --regid=ci --init-groups env HOME=/home/ci USER=ci LOGNAME=ci bash --noprofile --norc -eo pipefail {0}
+    steps:
+      # desktop-file-utils: desktop-file-validate. libxml2: xmllint. systemd: systemd-analyze, and
+      # the user units the daemon's unit refers to (background.slice). dbus-common: dbus.socket,
+      # which Type=dbus requires. librsvg2-tools: rsvg-convert. python3-pyyaml: the workflow
+      # parser of shellcheck_workflows.py.
+      - name: Install system packages
+        shell: bash
+        run: |
+          dnf install --assumeyes --setopt=install_weak_deps=False \
+            git-core tar gzip util-linux shadow-utils \
+            desktop-file-utils libxml2 systemd dbus-common librsvg2-tools \
+            python3 python3-pyyaml
+          useradd --create-home --user-group ci
+
+      # The upstream release binary, pinned by version and SHA-256 like cargo-deny, so the result
+      # does not move with a distribution's package. The checksum equals the digest GitHub lists
+      # for the release asset.
+      - name: Install shellcheck
+        shell: bash
+        run: |
+          archive="shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.gz"
+          curl --proto '=https' --tlsv1.2 --retry 3 -sSfL -o "/tmp/$archive" \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/$archive"
+          echo "${SHELLCHECK_SHA256}  /tmp/$archive" | sha256sum --check --strict
+          tar -xzf "/tmp/$archive" -C /usr/local/bin --strip-components=1 \
+            "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+
+      - name: Show the tool versions
+        run: |
+          desktop-file-validate --version
+          xmllint --version 2>&1 | sed -n 1p
+          systemd-analyze --version | sed -n 1p
+          rsvg-convert --version
+          shellcheck --version | sed -n 2p
+          python3 --version
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Hand the tree to the unprivileged user
+        shell: bash
+        run: chown -R ci:ci "$GITHUB_WORKSPACE"
+
+      # The validator exits 0 on warnings and hints, so any output at all fails the step. --warn-kde:
+      # the entry must not lean on KDE extensions (the same product on every desktop).
+      - name: Desktop entry
+        run: |
+          out="$(desktop-file-validate --warn-kde packaging/desktop/*.desktop 2>&1)" || {
+            printf '%s\n' "$out"
+            exit 1
+          }
+          if [ -n "$out" ]; then
+            printf '%s\n' "$out"
+            echo "::error::desktop-file-validate reported problems"
+            exit 1
+          fi
+
+      # Well-formed XML; nothing that loads or runs anything (icon themes are read by every program
+      # on the desktop, some of them with renderers that follow links); the sizes packaging/README.md
+      # documents; and a real renderer draws each one at the hicolor sizes.
+      - name: Icons
+        run: |
+          xmllint --noout packaging/icons/*.svg
+          if grep -n -i -E 'href|<image|data:|<script|<foreignObject|@import|url\([^#]|[[:space:]]on[a-z]+[[:space:]]*=' \
+              packaging/icons/*.svg; then
+            echo "::error::an icon references or embeds content, or carries a script"
+            exit 1
+          fi
+          view_box() {
+            local actual
+            actual="$(xmllint --xpath 'string(/*[local-name()="svg"]/@viewBox)' "$1")"
+            if [ "$actual" != "$2" ]; then
+              echo "::error file=$1::viewBox is '$actual', expected '$2'"
+              return 1
+            fi
+          }
+          view_box packaging/icons/io.github.dogusp.MyDrive.svg "0 0 128 128"
+          view_box packaging/icons/io.github.dogusp.MyDrive-symbolic.svg "0 0 16 16"
+          out="$(mktemp -d)"
+          for size in 16 22 24 32 48 64 128 256; do
+            for icon in packaging/icons/*.svg; do
+              png="$out/$(basename "$icon" .svg)-$size.png"
+              rsvg-convert --width "$size" --height "$size" --output "$png" "$icon"
+              test -s "$png"
+            done
+          done
+
+      # verify needs the ExecStart binary to exist. Rather than build my-drived here (a Rust
+      # toolchain and a full build in a job that checks text files; the build jobs already prove
+      # the daemon builds), a copy of the unit runs a stand-in: the same file with only ExecStart
+      # pointed at an executable named my-drived in a temporary directory. The real path,
+      # /usr/bin/my-drived, is a promise of the packages and is checked in "Names agree" below.
+      # verify exits 0 on unknown keys and unparsable values, so any output at all fails the step.
+      - name: systemd user unit
+        run: |
+          unit=packaging/systemd/my-drived.service
+          if [ "$(grep -c '^ExecStart=' "$unit")" != 1 ] \
+              || ! grep -q -x 'ExecStart=/usr/bin/my-drived' "$unit"; then
+            echo "::error file=$unit::expected exactly one ExecStart=, ExecStart=/usr/bin/my-drived"
+            exit 1
+          fi
+          # verify accepts any slice name (systemd creates a missing slice on the fly), so a typo
+          # would silently cost the daemon its background priority: Slice= must name a slice
+          # systemd ships.
+          slice="$(sed -n 's/^Slice=//p' "$unit")"
+          if [ -n "$slice" ] && [ ! -f "/usr/lib/systemd/user/$slice" ]; then
+            echo "::error file=$unit::Slice=$slice is not a slice systemd ships for user units"
+            exit 1
+          fi
+          # The user manager systemd-analyze simulates needs a runtime directory.
+          XDG_RUNTIME_DIR="$(mktemp -d)"
+          export XDG_RUNTIME_DIR
+          work="$(mktemp -d)"
+          mkdir "$work/bin" "$work/unit"
+          install -m 0755 /usr/bin/true "$work/bin/my-drived"
+          sed "s|^ExecStart=/usr/bin/my-drived\$|ExecStart=$work/bin/my-drived|" \
+            "$unit" > "$work/unit/my-drived.service"
+          out="$(systemd-analyze --user verify "$work/unit/my-drived.service" 2>&1)" || {
+            printf '%s\n' "$out"
+            exit 1
+          }
+          if [ -n "$out" ]; then
+            printf '%s\n' "$out"
+            echo "::error::systemd-analyze verify reported problems"
+            exit 1
+          fi
+
+      # The exposure score of the unit's hardening (0 best, 10 worst). It still counts the options a
+      # user unit cannot use (capability sets, Protect*=, Private*=; the unit file says which and
+      # why), so the score is a regression guard, not a grade: the threshold is the score today,
+      # 6.1 on Fedora 45's systemd 262, and removing a protection fails the step. Lower it when
+      # hardening is added; re-measure it when the Fedora image is bumped.
+      - name: systemd unit hardening
+        run: |
+          XDG_RUNTIME_DIR="$(mktemp -d)"
+          export XDG_RUNTIME_DIR
+          systemd-analyze --user security --offline=yes --threshold=61 \
+            packaging/systemd/my-drived.service || {
+            echo "::error file=packaging/systemd/my-drived.service::the unit's exposure rose above 6.1: a protection was removed"
+            exit 1
+          }
+
+      # The names that tie the pieces together, each read from the file that owns it.
+      - name: Names agree
+        run: |
+          # The value of a key that must appear exactly once. Called inside $(…), so the error
+          # goes to stderr to be seen.
+          one() {
+            local values
+            values="$(sed -n "$1" "$2")"
+            if [ -z "$values" ] || [ "$(printf '%s\n' "$values" | wc -l)" != 1 ]; then
+              echo "::error file=$2::expected exactly one match of $1" >&2
+              return 1
+            fi
+            printf '%s\n' "$values"
+          }
+          same() {
+            if [ "$2" != "$3" ]; then
+              echo "::error::$1: '$2' != '$3'"
+              return 1
+            fi
+            echo "ok: $1 = $2"
+          }
+          unit=packaging/systemd/my-drived.service
+          activation=packaging/dbus/io.github.dogusp.MyDrive.Daemon.service
+          desktop=packaging/desktop/io.github.dogusp.MyDrive.desktop
+
+          bus_name="$(one 's/^BusName=//p' "$unit")"
+          exec_start="$(one 's/^ExecStart=//p' "$unit")"
+          name="$(one 's/^Name=//p' "$activation")"
+          exec="$(one 's/^Exec=//p' "$activation")"
+          systemd_service="$(one 's/^SystemdService=//p' "$activation")"
+          ipc_bus_name="$(one 's/^pub const BUS_NAME: &str = "\(.*\)";$/\1/p' crates/ipc/src/lib.rs)"
+          app_id="$(one 's/^pub const APP_ID: &str = "\(.*\)";$/\1/p' app/src/lib.rs)"
+          daemon_bin="$(one '/^\[\[bin\]\]$/,/^$/s/^name = "\(.*\)"$/\1/p' daemon/Cargo.toml)"
+          window_bin="$(one '/^\[\[bin\]\]$/,/^$/s/^name = "\(.*\)"$/\1/p' app/Cargo.toml)"
+          desktop_exec="$(one 's/^Exec=//p' "$desktop")"
+          icon="$(one 's/^Icon=//p' "$desktop")"
+
+          # The daemon's bus name: the unit waits for it, the bus activates it, the code owns it.
+          same "unit BusName= and activation Name=" "$bus_name" "$name"
+          same "activation Name= and BUS_NAME in crates/ipc" "$name" "$ipc_bus_name"
+          same "activation file name" "$(basename "$activation")" "$name.service"
+          # The activation starts the unit, or runs the same program without systemd.
+          same "activation SystemdService= and the unit's file name" "$systemd_service" "$(basename "$unit")"
+          same "activation Exec= and unit ExecStart=" "$exec" "$exec_start"
+          same "unit ExecStart= and the daemon's installed path" "$exec_start" "/usr/bin/$daemon_bin"
+          # The window: desktop file id, Wayland app_id and icon names are all the app id.
+          same "desktop file name and APP_ID" "$(basename "$desktop")" "$app_id.desktop"
+          same "desktop Icon= and APP_ID" "$icon" "$app_id"
+          same "desktop Exec= and the window's binary" "$desktop_exec" "$window_bin"
+          for icon in "packaging/icons/$app_id.svg" "packaging/icons/$app_id-symbolic.svg"; do
+            if [ ! -f "$icon" ]; then
+              echo "::error::the icon $icon named after APP_ID is missing"
+              exit 1
+            fi
+            echo "ok: $icon exists"
+          done
+
+      - name: Test the workflow script checker
+        run: python3 -I -m unittest discover -s .github/scripts -p 'test_*.py' -v
+
+      # actionlint (run by hand, see the release skill) shellchecks only the steps whose shell it
+      # recognises and skips every step under a `setpriv ...` default shell. This checks every
+      # `run:` script of every workflow with its effective shell; a shell that is not bash or sh
+      # fails the step until the checker is taught it.
+      - name: Shellcheck every workflow script
+        run: python3 -I .github/scripts/shellcheck_workflows.py
+
+  hooks:
+    name: Claude Code hooks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the hooks
+        run: python3 -I -m unittest discover -s .claude/hooks -p 'test_*.py' -v

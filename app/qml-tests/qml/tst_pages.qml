@@ -1,0 +1,348 @@
+// The pages the window shows for each state of the daemon, at the smallest window size, with
+// the keyboard.
+import QtQuick
+import QtTest
+import io.github.dogusp.MyDrive
+
+TestCase {
+    id: testCase
+
+    name: "Pages"
+    width: Theme.windowMinWidth
+    height: Theme.windowMinHeight
+    visible: true
+    when: windowShown
+
+    Component {
+        id: stoppedComponent
+
+        StoppedPage {
+            anchors.fill: parent
+        }
+    }
+
+    Component {
+        id: runningComponent
+
+        RunningPage {
+            anchors.fill: parent
+            appVersion: "1.2.3"
+            daemonVersion: "1.2.4"
+        }
+    }
+
+    Component {
+        id: noBusComponent
+
+        NoBusPage {
+            anchors.fill: parent
+        }
+    }
+
+    Component {
+        id: notAnsweringComponent
+
+        NotAnsweringPage {
+            anchors.fill: parent
+        }
+    }
+
+    Component {
+        id: connectingComponent
+
+        ConnectingPage {
+            anchors.fill: parent
+        }
+    }
+
+    SignalSpy {
+        id: requests
+    }
+
+    function cleanup() {
+        requests.clear()
+        Theme.textScale = 1
+    }
+
+    function texts(item) {
+        let found = []
+        if (item.textFormat !== undefined && item.visible)
+            found.push(item.text)
+        for (const child of item.children)
+            found = found.concat(texts(child))
+        return found
+    }
+
+    function test_the_stopped_page_says_what_happened_and_offers_start_again() {
+        const page = createTemporaryObject(stoppedComponent, testCase)
+        const shown = texts(page)
+        verify(shown.indexOf("my-drive stopped") >= 0, shown)
+        verify(shown.indexOf("The part of my-drive that syncs in the background isn't running, "
+                             + "so nothing is syncing.") >= 0, shown)
+        compare(page.Accessible.name, "my-drive stopped")
+        // The window gives the page focus (Main.qml); the page hands it to its action.
+        page.forceActiveFocus()
+        const button = findChild(page, "startAgain")
+        compare(button.text, "Start again")
+        verify(button.activeFocus, "Start again does not have the focus")
+        requests.target = page
+        requests.signalName = "startRequested"
+        keyClick(Qt.Key_Return)
+        compare(requests.count, 1)
+        mouseClick(button)
+        compare(requests.count, 2)
+    }
+
+    function test_the_detail_line_shows_only_when_there_is_one() {
+        const page = createTemporaryObject(stoppedComponent, testCase)
+        const before = texts(page).length
+        page.detail = "It couldn't be started: exited with status 1"
+        const shown = texts(page)
+        compare(shown.length, before + 1)
+        verify(shown.indexOf("It couldn't be started: exited with status 1") >= 0)
+    }
+
+    function test_starting_shows_progress_on_the_button() {
+        const page = createTemporaryObject(stoppedComponent, testCase, { starting: true })
+        const button = findChild(page, "startAgain")
+        compare(button.text, "Starting…")
+        verify(button.busy)
+    }
+
+    function test_the_running_page_shows_both_versions() {
+        const page = createTemporaryObject(runningComponent, testCase)
+        compare(findChild(page, "appVersion").text, "1.2.3")
+        compare(findChild(page, "daemonVersion").text, "1.2.4")
+        compare(findChild(page, "daemonVersion").Accessible.name, "Background service version 1.2.4")
+        compare(page.Accessible.name, "my-drive is running")
+    }
+
+    function test_without_a_bus_try_again_is_offered() {
+        const page = createTemporaryObject(noBusComponent, testCase)
+        page.forceActiveFocus()
+        const button = findChild(page, "tryAgain")
+        verify(button.activeFocus)
+        requests.target = page
+        requests.signalName = "retryRequested"
+        keyClick(Qt.Key_Space)
+        compare(requests.count, 1)
+    }
+
+    function test_connecting_says_so() {
+        const page = createTemporaryObject(connectingComponent, testCase)
+        verify(texts(page).indexOf("Connecting to my-drive…") >= 0)
+        compare(page.Accessible.name, "Connecting to my-drive…")
+    }
+
+    // At the smallest window everything fits inside the page, centred, and nothing is cut off.
+    function test_pages_fit_the_smallest_window_data() {
+        return [
+            { tag: "stopped", component: stoppedComponent, text: "my-drive stopped" },
+            { tag: "running", component: runningComponent, text: "my-drive is running" },
+            { tag: "no bus", component: noBusComponent, text: "my-drive can't be reached" },
+            { tag: "not answering", component: notAnsweringComponent,
+              text: "my-drive isn't answering" }
+        ]
+    }
+
+    function test_pages_fit_the_smallest_window(data) {
+        const page = createTemporaryObject(data.component, testCase)
+        waitForRendering(page)
+        const items = []
+        const collect = item => {
+            if (item.visible && item.width > 0 && (item.textFormat !== undefined
+                                                   || item.objectName !== ""))
+                items.push(item)
+            for (const child of item.children)
+                collect(child)
+        }
+        collect(page)
+        verify(items.length > 0)
+        for (const item of items) {
+            const box = item.mapToItem(page, 0, 0, item.width, item.height)
+            verify(box.x >= 0 && box.x + box.width <= page.width + 0.5,
+                   (item.text ?? item.objectName) + " is cut off horizontally: " + JSON.stringify(box))
+            verify(box.y >= 0 && box.y + box.height <= page.height + 0.5,
+                   (item.text ?? item.objectName) + " is cut off vertically: " + JSON.stringify(box))
+        }
+        // The card and the buttons are centred.
+        for (const name of ["startAgain", "tryAgain", "appVersion"]) {
+            const item = findChild(page, name)
+            if (!item)
+                continue
+            const centred = name === "appVersion" ? item.parent.parent : item
+            const box = centred.mapToItem(page, 0, 0, centred.width, centred.height)
+            fuzzyCompare(box.x + box.width / 2, page.width / 2, 1)
+        }
+    }
+
+    function test_a_daemon_that_does_not_answer_is_told_and_try_again_asks_again() {
+        const page = createTemporaryObject(notAnsweringComponent, testCase,
+                                           { detail: "It didn't answer in time." })
+        const shown = texts(page)
+        verify(shown.indexOf("my-drive isn't answering") >= 0, shown)
+        verify(shown.indexOf("The part of my-drive that syncs in the background is running but "
+                             + "doesn't answer.") >= 0, shown)
+        verify(shown.indexOf("It didn't answer in time.") >= 0, shown)
+        page.forceActiveFocus()
+        const button = findChild(page, "tryAgain")
+        verify(button.activeFocus)
+        requests.target = page
+        requests.signalName = "retryRequested"
+        keyClick(Qt.Key_Return)
+        compare(requests.count, 1)
+        page.retrying = true
+        compare(button.text, "Trying again…")
+        verify(button.busy)
+    }
+
+    // Announcements made as pages are created, before a SignalSpy could be attached to them.
+    property var announcedOnShow: []
+
+    Component {
+        id: announcingStoppedComponent
+
+        StoppedPage {
+            anchors.fill: parent
+            onAnnounced: text => testCase.announcedOnShow.push(text)
+        }
+    }
+
+    Component {
+        id: announcingNotAnsweringComponent
+
+        NotAnsweringPage {
+            anchors.fill: parent
+            detail: "It didn't answer in time."
+            onAnnounced: text => testCase.announcedOnShow.push(text)
+        }
+    }
+
+    SignalSpy {
+        id: announcements
+
+        signalName: "announced"
+    }
+
+    // What a screen reader is told: the title, and the detail when there is one.
+    function test_each_page_announces_its_title_and_detail() {
+        const page = createTemporaryObject(stoppedComponent, testCase)
+        compare(page.announcement, "my-drive stopped")
+        page.detail = "It started but stopped again right away."
+        compare(page.announcement, "my-drive stopped. It started but stopped again right away.")
+    }
+
+    // The page is announced as it appears, with its detail.
+    function test_a_page_is_announced_when_it_appears() {
+        announcedOnShow = []
+        createTemporaryObject(announcingStoppedComponent, testCase)
+        compare(announcedOnShow, ["my-drive stopped"])
+        createTemporaryObject(announcingNotAnsweringComponent, testCase)
+        compare(announcedOnShow, ["my-drive stopped",
+                                  "my-drive isn't answering. It didn't answer in time."])
+    }
+
+    // A new detail is announced; a detail and the end of the action that change together are
+    // announced once.
+    function test_a_new_detail_is_announced_once() {
+        const page = createTemporaryObject(stoppedComponent, testCase, { starting: true })
+        announcements.clear()
+        announcements.target = page
+        page.detail = "It couldn't be started: exited"
+        page.starting = false
+        announcements.wait(1000)
+        compare(announcements.count, 1)
+        compare(announcements.signalArguments[0][0],
+                "my-drive stopped. It couldn't be started: exited")
+        wait(50)
+        compare(announcements.count, 1)
+    }
+
+    // Try again that fails the same way changes neither the page nor its detail: its end is
+    // still announced, or a screen reader user would hear nothing.
+    function test_the_end_of_an_action_without_a_change_is_announced() {
+        const page = createTemporaryObject(notAnsweringComponent, testCase,
+                                           { detail: "It didn't answer in time." })
+        announcements.clear()
+        announcements.target = page
+        page.retrying = true
+        wait(50)
+        compare(announcements.count, 0)
+        page.retrying = false
+        announcements.wait(1000)
+        compare(announcements.count, 1)
+        compare(announcements.signalArguments[0][0],
+                "my-drive isn't answering. It didn't answer in time.")
+    }
+
+    Component {
+        id: plainLabelComponent
+
+        Label {
+            textStyle: Theme.Small
+            strong: true
+        }
+    }
+
+    // A version reads as text ("0.1.0-dev"), not as figures in a column: tabular figures
+    // (Inter's `tnum`) also widen its hyphen and dots, which then stand apart.
+    function test_a_version_is_set_as_plain_text() {
+        const page = createTemporaryObject(runningComponent, testCase,
+                                           { daemonVersion: "0.1.0-dev" })
+        const label = findChild(page, "daemonVersion")
+        verify(!("tnum" in label.font.features), JSON.stringify(label.font.features))
+        const plain = createTemporaryObject(plainLabelComponent, testCase, { text: "0.1.0-dev" })
+        compare(label.implicitWidth, plain.implicitWidth)
+        const tabular = createTemporaryObject(plainLabelComponent, testCase,
+                                              { text: "0.1.0-dev", tabular: true })
+        verify(tabular.implicitWidth > plain.implicitWidth,
+               tabular.implicitWidth + " vs " + plain.implicitWidth)
+    }
+
+    function test_a_long_version_is_elided() {
+        const page = createTemporaryObject(runningComponent, testCase,
+                                           { daemonVersion: "1.0.0-" + "x".repeat(58) })
+        waitForRendering(page)
+        const label = findChild(page, "daemonVersion")
+        verify(label.width <= Theme.versionWidth, label.width)
+        verify(label.truncated)
+    }
+
+    // At twice the text size in the smallest window, the page scrolls, and its action is
+    // scrolled into view when it has the focus.
+    function test_large_text_scrolls_to_the_focused_action_data() {
+        return [
+            { tag: "stopped", component: stoppedComponent, button: "startAgain",
+              signal: "startRequested" },
+            { tag: "no bus", component: noBusComponent, button: "tryAgain",
+              signal: "retryRequested" },
+            { tag: "not answering", component: notAnsweringComponent, button: "tryAgain",
+              signal: "retryRequested" }
+        ]
+    }
+
+    function test_large_text_scrolls_to_the_focused_action(data) {
+        Theme.textScale = 2
+        const page = createTemporaryObject(data.component, testCase,
+                                           { detail: "A detail long enough to take a few "
+                                                     + "lines of its own at twice the size "
+                                                     + "of the usual text, as a long message "
+                                                     + "from the bus would." })
+        waitForRendering(page)
+        const scroller = findChild(page, "scroller")
+        verify(scroller.contentHeight > scroller.height,
+               "the page does not need to scroll at text scale 2; make the detail longer")
+        verify(scroller.interactive)
+        page.forceActiveFocus()
+        const button = findChild(page, data.button)
+        tryVerify(() => button.activeFocus)
+        tryVerify(() => {
+            const box = button.mapToItem(page, 0, 0, button.width, button.height)
+            return box.y >= 0 && box.y + box.height <= page.height
+        }, 2000, "the focused button is not scrolled into view")
+        requests.target = page
+        requests.signalName = data.signal
+        keyClick(Qt.Key_Space)
+        compare(requests.count, 1)
+    }
+}

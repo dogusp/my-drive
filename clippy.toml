@@ -1,0 +1,5 @@
+# Tests may unwrap and print: a panic is how a test fails, and its output is for the person
+# running it. Library and binary code may not (CLAUDE.md, the workspace lints).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true

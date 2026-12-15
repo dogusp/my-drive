@@ -1,0 +1,57 @@
+[package]
+name = "my-drive-qml-tests"
+description = "The QML tests of the my-drive window, run by Qt Quick Test"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# A crate of its own so that Qt Quick Test is linked into the test runner only, never into the
+# `my-drive` binary.
+
+[lib]
+path = "src/lib.rs"
+
+[[test]]
+# Qt Quick Test has its own `main` and its own output, so libtest is not used.
+name = "qml"
+path = "tests/qml.rs"
+harness = false
+
+[dependencies]
+cxx.workspace = true
+cxx-qt.workspace = true
+cxx-qt-lib.workspace = true
+my-drive.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time"] }
+zbus.workspace = true
+
+[dev-dependencies]
+my-drive-log.workspace = true
+my-drive-test-bus.workspace = true
+tempfile.workspace = true
+
+[build-dependencies]
+cxx-qt-build.workspace = true
+
+# As `app/Cargo.toml`: the workspace's lints with `unsafe_code` at `deny` instead of `forbid`,
+# for the `cxx::bridge` to Qt Quick Test, the only place that allows it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+dbg_macro = "warn"
+print_stdout = "warn"
+print_stderr = "warn"

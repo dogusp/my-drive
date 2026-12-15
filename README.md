@@ -4,8 +4,10 @@ A native cloud drive client **for Linux**, written in **Rust** with a **Qt Quick
 OneDrive, Google Drive and more in one app, the same on every distribution and every desktop.
 Free and open source for good.
 
-> **Status: planning.** There is no code yet. The plan is written down in
-> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
+> **Status: early development (milestone M0, the skeleton).** Nothing syncs yet. The plan is
+> written down in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
+> [docs/ROADMAP.md](docs/ROADMAP.md); how to build and test is in
+> [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 ## Why
 
@@ -40,4 +42,5 @@ service) · Qt 6 Qt Quick (the window, drawn by our own controls) · `cxx-qt` (t
 
 ## Licence
 
-GPL-3.0-or-later. See [LICENSE](LICENSE).
+GPL-3.0-or-later. See [LICENSE](LICENSE). The notices of the crates, fonts and icons built into
+the programs are in [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES).

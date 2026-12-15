@@ -1,0 +1,15 @@
+# Keeps the commit-SHA pins of the GitHub Actions in .github/workflows current. One grouped pull
+# request a month; CI runs on it like on any other change. Crate updates are not proposed here:
+# they are done by hand with `cargo update`, with cargo-deny in CI catching advisories meanwhile.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "CI:"

@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Session-bus activation of the my-drive daemon (docs/ARCHITECTURE.md §4). Native packages install
+# this file as /usr/share/dbus-1/services/io.github.dogusp.MyDrive.Daemon.service.
+#
+# With systemd (dbus-broker, or dbus-daemon started with systemd activation) the bus asks the user
+# manager to start my-drived.service, so an activated daemon and one started at login run the same
+# hardened unit. Exec= is used only by a dbus-daemon without systemd activation.
+[D-BUS Service]
+Name=io.github.dogusp.MyDrive.Daemon
+Exec=/usr/bin/my-drived
+SystemdService=my-drived.service

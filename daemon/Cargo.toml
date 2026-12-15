@@ -1,0 +1,38 @@
+[package]
+name = "my-drived"
+description = "The my-drive daemon: runs the sync engine and serves it over D-Bus"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+name = "my_drived"
+path = "src/lib.rs"
+
+[[bin]]
+name = "my-drived"
+path = "src/main.rs"
+
+[dependencies]
+my-drive-ipc.workspace = true
+my-drive-log.workspace = true
+rustix.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "signal", "time", "macros", "fs"] }
+tracing.workspace = true
+# zbus's own log lines, capped at `info` by our filter (ARCHITECTURE §12).
+zbus = { workspace = true, features = ["tracing"] }
+
+[dev-dependencies]
+my-drive-test-bus.workspace = true
+proptest.workspace = true
+rustix = { workspace = true, features = ["process"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+
+[lints]
+workspace = true

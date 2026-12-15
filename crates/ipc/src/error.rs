@@ -1,0 +1,132 @@
+//! The errors of this crate's own functions. Calls made through the generated
+//! [`crate::DaemonProxy`] return [`zbus::Error`] instead, as zbus generates them.
+
+/// What can go wrong when connecting to the daemon or serving its interface.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// The D-Bus session bus could not be reached: `DBUS_SESSION_BUS_ADDRESS` is unset or wrong,
+    /// or no bus runs in this session.
+    #[error("cannot connect to the D-Bus session bus")]
+    SessionBus(#[source] zbus::Error),
+
+    /// The proxy for the daemon's interface could not be created on the connection.
+    #[error("cannot create a proxy for the my-drive daemon")]
+    Proxy(#[source] zbus::Error),
+
+    /// Another process already owns [`crate::BUS_NAME`]: a daemon already runs in this session.
+    #[error("the my-drive daemon is already running in this session")]
+    AlreadyRunning,
+
+    /// The daemon's object could not be registered at [`crate::OBJECT_PATH`].
+    #[error("cannot register the daemon's D-Bus object")]
+    Register(#[source] zbus::Error),
+
+    /// The bus refused or failed the request for [`crate::BUS_NAME`] for a reason other than
+    /// another owner.
+    #[error("cannot request the daemon's bus name")]
+    RequestName(#[source] zbus::Error),
+
+    /// Releasing [`crate::BUS_NAME`] or removing the daemon's object failed.
+    #[error("cannot release the daemon's bus name")]
+    Release(#[source] zbus::Error),
+
+    /// The bus says this connection did not own [`crate::BUS_NAME`] when it released it: the
+    /// name was lost or released earlier, so it was not this release that freed it.
+    #[error("the daemon's bus name was not owned by this connection when it was released")]
+    NotOwner,
+
+    /// No daemon runs and the bus did not start one. With [`crate::Activation::Never`] the bus
+    /// answered that nobody owns [`crate::BUS_NAME`]; with [`crate::Activation::Allow`] it
+    /// answered `org.freedesktop.DBus.Error.ServiceUnknown`: no daemon is installed as a D-Bus
+    /// service (the bus has no service file for the name).
+    #[error("the my-drive daemon is not running")]
+    NotRunning,
+
+    /// With [`crate::Activation::Allow`], the bus tried to start the daemon and the start
+    /// failed: the program could not be executed, or it exited or crashed before taking its
+    /// name. The source is the bus's answer, with its message: dbus-daemon's
+    /// `org.freedesktop.DBus.Error.Spawn.*`, a `org.freedesktop.systemd1.*` error when systemd
+    /// starts the service, or dbus-broker's `org.freedesktop.DBus.Error.NameHasNoOwner`
+    /// ("Could not activate remote peer …"), which is how it reports every failed activation.
+    #[error("the bus could not start the my-drive daemon")]
+    ActivationFailed(#[source] zbus::Error),
+
+    /// The bus refused or failed the call before the daemon saw it: an
+    /// `org.freedesktop.DBus.Error.*` answer such as `AccessDenied` (its policy),
+    /// `LimitsExceeded`, `NoMemory`, `TimedOut` or `Failed`. The answers a service's object
+    /// server gives to a call it does not understand (`UnknownMethod`, `UnknownObject`,
+    /// `UnknownInterface`, `UnknownProperty`, `PropertyReadOnly`, `InvalidArgs`,
+    /// `InvalidSignature`, `NotSupported`) and `NoReply`, the bus's answer when the daemon
+    /// disconnected during the call or did not answer in time, are [`Error::Call`] instead.
+    #[error("the session bus refused the call to the my-drive daemon")]
+    Refused(#[source] zbus::Error),
+
+    /// The call reached the daemon and failed there, or failed on our side: the daemon's own
+    /// error (named under [`crate::ERROR_PREFIX`]), an answer it gives to a call it does not
+    /// understand (a daemon older than the client), the bus's `NoReply` (the daemon
+    /// disconnected during the call or did not answer in time), a reply that does not match,
+    /// the connection's method timeout, or the connection closing.
+    #[error("a call to the my-drive daemon failed")]
+    Call(#[source] zbus::Error),
+
+    /// Watching who owns [`crate::BUS_NAME`] could not be set up.
+    #[error("cannot watch the daemon's bus name")]
+    Watch(#[source] zbus::Error),
+}
+
+/// The `org.freedesktop.DBus.Error.*` answers a service's own object server gives to a call it
+/// does not understand: they come from the daemon, not the bus.
+pub(crate) const SERVICE_ANSWERS: &[&str] = &[
+    "org.freedesktop.DBus.Error.UnknownMethod",
+    "org.freedesktop.DBus.Error.UnknownObject",
+    "org.freedesktop.DBus.Error.UnknownInterface",
+    "org.freedesktop.DBus.Error.UnknownProperty",
+    "org.freedesktop.DBus.Error.PropertyReadOnly",
+    "org.freedesktop.DBus.Error.InvalidArgs",
+    "org.freedesktop.DBus.Error.InvalidSignature",
+    "org.freedesktop.DBus.Error.NotSupported",
+];
+
+/// The D-Bus error name of `error`, when it is an error reply.
+pub(crate) fn error_name(error: &zbus::Error) -> Option<String> {
+    match error {
+        zbus::Error::FDO(fdo_error) => Some(zbus::DBusError::name(&**fdo_error).to_string()),
+        zbus::Error::MethodError(name, _, _) => Some(name.to_string()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+    use std::error::Error as _;
+
+    #[test]
+    fn messages_name_the_failure_and_keep_the_cause() {
+        let error = Error::SessionBus(zbus::Error::InvalidReply);
+        assert_eq!(error.to_string(), "cannot connect to the D-Bus session bus");
+        assert!(error.source().is_some());
+
+        let error = Error::AlreadyRunning;
+        assert_eq!(
+            error.to_string(),
+            "the my-drive daemon is already running in this session"
+        );
+        assert!(error.source().is_none());
+
+        let error = Error::Refused(zbus::Error::InvalidReply);
+        assert_eq!(
+            error.to_string(),
+            "the session bus refused the call to the my-drive daemon"
+        );
+        assert!(error.source().is_some());
+
+        let error = Error::ActivationFailed(zbus::Error::InvalidReply);
+        assert_eq!(
+            error.to_string(),
+            "the bus could not start the my-drive daemon"
+        );
+        assert!(error.source().is_some());
+    }
+}

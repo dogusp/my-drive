@@ -1,0 +1,65 @@
+[package]
+name = "my-drive"
+description = "The my-drive window: a Qt Quick client of the my-drive daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+name = "my_drive"
+path = "src/lib.rs"
+
+[[bin]]
+name = "my-drive"
+path = "src/main.rs"
+
+[dependencies]
+cxx.workspace = true
+cxx-qt.workspace = true
+cxx-qt-lib = { workspace = true, features = ["qt_gui", "qt_qml"] }
+futures-util.workspace = true
+my-drive-ipc.workspace = true
+my-drive-log.workspace = true
+rustix = { workspace = true, features = ["fs", "process"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
+tracing.workspace = true
+zbus.workspace = true
+
+[build-dependencies]
+cxx-qt-build.workspace = true
+
+[dev-dependencies]
+# The daemon's library, for its version; the tests run its binary (built by the tests).
+my-drived.workspace = true
+my-drive-test-bus.workspace = true
+proptest.workspace = true
+rustix = { workspace = true, features = ["process"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
+
+# The workspace's lints, except `unsafe_code = "forbid"`: the cxx-qt bridge declares `unsafe
+# extern "C++"` blocks and its generated code implements unsafe traits. The lint stays `deny`, so
+# hand-written unsafe code is still refused; only the bridge modules allow it (`src/bridge/`).
+# Keep every other entry identical to `[workspace.lints]` in the root `Cargo.toml`.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+dbg_macro = "warn"
+print_stdout = "warn"
+print_stderr = "warn"

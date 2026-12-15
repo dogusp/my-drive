@@ -1,0 +1,70 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ipc",
+    "crates/log",
+    "crates/test-bus",
+    "daemon",
+    "app",
+    "app/qml-tests",
+]
+
+[workspace.package]
+version = "0.1.0-dev"
+edition = "2024"
+# The oldest toolchain that builds the whole workspace: zbus 6.6 needs Rust 1.89, the newest
+# requirement among our dependencies (edition 2024 alone needs 1.85). CI builds with the latest
+# stable; this field makes an older toolchain fail with a clear message instead of odd errors.
+rust-version = "1.89"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/dogusp/my-drive"
+authors = ["The my-drive contributors"]
+publish = false
+
+[workspace.dependencies]
+my-drive-ipc = { path = "crates/ipc" }
+my-drive-log = { path = "crates/log" }
+my-drive-test-bus = { path = "crates/test-bus" }
+my-drive = { path = "app" }
+my-drived = { path = "daemon" }
+
+# The window's bridge to Qt; one version of each across the window's crates.
+cxx = "1.0.206"
+cxx-qt = "0.10.0"
+cxx-qt-build = "0.10.0"
+cxx-qt-lib = { version = "0.10.0", default-features = false }
+
+futures-core = { version = "0.3.34", default-features = false, features = ["std"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+# Development only: the Unicode properties the log escaping table is checked against.
+icu_properties = "2.4"
+proptest = "1.12"
+rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
+tempfile = "3.27"
+thiserror = "2.0"
+tokio = { version = "1.54", default-features = false }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.24", default-features = false }
+zbus = { version = "6.6", default-features = false, features = ["tokio", "proxy", "service"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# `unwrap` and `expect` are allowed only in tests and where a comment proves the invariant
+# (CLAUDE.md); clippy enforces the first half everywhere else.
+unwrap_used = "warn"
+expect_used = "warn"
+dbg_macro = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

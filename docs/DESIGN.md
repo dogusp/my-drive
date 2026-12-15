@@ -40,7 +40,10 @@ Each with its date and one line of reasoning. Headlines are mirrored in `CLAUDE.
 - **Radius 8 for controls, 10 for cards; controls 38 px high; spacing on a 4 px grid**: calm,
   roomy desktop proportions between GNOME's and Plasma's.
 - **The window frame is drawn by the desktop** (KWin's server-side decorations on Plasma, Qt's
-  Wayland decoration plugin on GNOME, the window manager on X11): the frame matches every other
+  Wayland decoration plugin on GNOME, the window manager on X11). On GNOME Qt picks its Adwaita
+  decoration plugin by itself (checked with M0 on GNOME Shell 51): it follows dark mode and shows
+  only a close button, as GNOME does; Fedora installs it with GNOME and Debian 13's `qt6-wayland`
+  ships it, so the packages need not depend on it: the frame matches every other
   window on that desktop, and we draw no title bar of our own.
 - **Accounts in a 236 px left sidebar with a status dot each; the main pane shows the selected
   account** (§4.2, §5): status header (icon, title, one-line detail, Pause, Open folder), cards for
@@ -218,7 +221,7 @@ All live in `Theme`. Views never write a colour, size or duration inline.
 | `accent` | `#2457D6` | `#7EA2FF` | primary buttons, checked controls, focus ring, selected avatar, syncing dot |
 | `accentHover` | `#1B44A8` | `#96B4FF` | primary button hover |
 | `accentPressed` | `#163A8F` | `#6B8FEB` | primary button pressed |
-| `onAccent` | `#FFFFFF` | `#0E1730` | text and marks on `accent` |
+| `textOnAccent` | `#FFFFFF` | `#0E1730` | text and marks on `accent` (not `onAccent`: QML reads a property named `on` + capital as a signal handler) |
 | `link` | `#2457D6` | `#8FB0FF` | links |
 | `linkHover` | `#1B44A8` | `#B5CBFF` | link hover |
 | `selected` | `#E3EAFB` | `#26324F` | selected sidebar row, selected list row |
@@ -241,7 +244,7 @@ All live in `Theme`. Views never write a colour, size or duration inline.
 | `text` on `surface` | 17.0 | 13.5 | 4.5 |
 | `text` on `selected` | 14.1 | 10.9 | 4.5 |
 | `muted` on `surface` / `ground` / `selected` | 6.3 / 5.8 / 5.2 | 6.6 / 7.1 / 5.3 | 4.5 |
-| `onAccent` on `accent` | 6.2 | 7.2 | 4.5 |
+| `textOnAccent` on `accent` | 6.2 | 7.2 | 4.5 |
 | `accent` on `surface` | 6.2 | 6.4 | 4.5 |
 | `link` on `surface` | 6.2 | 7.4 | 4.5 |
 | `warning` on `surface` | 5.1 | 7.6 | 4.5 |
@@ -277,7 +280,9 @@ speeds and counts so columns line up.
 
 **Text scale**: every size above is multiplied by the system's text scale (the ratio of the system
 UI font to the desktop's default, as Qt's platform theme reports it), clamped to 1.0–2.0; heights
-of rows that hold text grow with it.
+of rows that hold text grow with it. Its source, checked with M0: on GNOME the
+`text-scaling-factor` setting (1.5 reaches the window as 1.5, with no double scaling; GNOME Shell
+51), on Plasma the general font size divided by 10 (15 pt gives 1.5; KWin 6.8).
 
 ### 3.3 Spacing, sizes, radius
 
@@ -371,7 +376,7 @@ sides, rows `space1` apart):
 
 - The label "ACCOUNTS" (`label`, `muted`), `space2` below it.
 - One row per account (`rowHeight`, padding `space2` × `space3`, `radiusControl`): avatar
-  (`avatar`, `radiusControl`, the first letter in `small` 700; `accent` fill with `onAccent` when
+  (`avatar`, `radiusControl`, the first letter in `small` 700; `accent` fill with `textOnAccent` when
   selected, else `muted` fill with `surface` text in light and `lineStrong` fill with `text` in
   dark), `space3`, the name (`body` 600, `text`) over the state (`caption`, `muted`), and at the
   right the `statusDot`. Selected row: `selected` fill. Hover: `hoverOverlay`.
@@ -430,8 +435,9 @@ These rules apply to every "What the daemon provides" table below. Names there a
   cannot place: no pidfd, a sandbox other than our own app, or (natively) another pid namespace,
   such as a CLI run inside toolbox or distrobox, which is told to run on the host. In the Flatpak
   each sandbox has its own pid namespace, so our window and CLI identify themselves once per
-  connection with `Hello(token)`, the random token the daemon wrote at start to
-  `$XDG_RUNTIME_DIR/app/io.github.dogusp.MyDrive/`. Of the callers it admits:
+  connection by proving they hold the random token the daemon wrote at start to
+  `$XDG_RUNTIME_DIR/app/io.github.dogusp.MyDrive/` (a mutual `Hello`/`Prove` handshake that never
+  sends the token itself, ARCHITECTURE §4). Of the callers it admits:
   - **own**: our own window and CLI only. This guards against mistakes and against other sandboxed
     apps; it is **not** a wall against the user's own unsandboxed programs, which can run
     `my-drive-cli` like the user can.
@@ -479,6 +485,28 @@ These rules apply to every "What the daemon provides" table below. Names there a
   syncing.", primary **Start again** (the one explicit way to start it from an open window). The
   page watches the bus's `NameOwnerChanged` and leaves by itself when the daemon's name has an owner
   again (for example when systemd restarted it).
+- **The connection pages.** Until the first answer, and whenever the daemon cannot be reached, the
+  main pane holds one centred status page (§4.2's sidebar is hidden on these pages):
+
+  | Page | Title | Body | Action |
+  | --- | --- | --- | --- |
+  | Connecting | Connecting to my-drive… | (a spinner) | none |
+  | my-drive stopped | my-drive stopped | The part of my-drive that syncs in the background isn't running, so nothing is syncing. | **Start again** (reads "Starting…" while it starts) |
+  | my-drive isn't answering | my-drive isn't answering | The part of my-drive that syncs in the background is running but doesn't answer. | **Try again** (asks again, never starts anything; the page leaves by itself on an answer or when the daemon changes) |
+  | No session bus | my-drive can't be reached | The window talks to the part of my-drive that syncs over your session's message bus, and the bus can't be reached. | **Try again** |
+
+  Under the body, one detail line says why, in plain text, with any text from the bus escaped
+  (§14): "It isn't installed for this session, so it can't be started from here.", "It couldn't be
+  started: {error}", "It started but stopped again right away.", "It didn't answer in time.",
+  "It's running but didn't answer: {error}", "The session bus refused the request: {error}",
+  "The connection to the session's message bus closed.", and on the No session bus page the bus's
+  own error alone ("Details: {error}"), since the body already says the bus can't be reached.
+  **Try again** reconnects and then starts the daemon, like **Start again**: both are explicit
+  user actions, so they may start a daemon the user had quit. Text from the bus is cut to 512
+  characters before it is escaped, and the version is shown only when it looks like a version
+  (letters, digits, `.`, `+`, `-`, at most 64 characters); anything else counts as no answer.
+  Until the account pages exist (M1), the page shown while the daemon runs is "my-drive is
+  running", with the window's and the background service's versions in a card.
 - **One keyring prompt at a time.** The daemon keeps at most one Secret Service unlock prompt open;
   a second request while one is showing waits for it.
 
@@ -801,7 +829,7 @@ and at once after **Choose…**; under the field one line shows the result:
 | --- | --- |
 | It is the home folder | This is your home folder. Choose a folder inside it, such as ~/OneDrive. |
 | It contains the home folder | This folder contains your home folder. Choose a folder inside your home folder. |
-| Settings or programs (`$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, `$XDG_STATE_HOME`, `~/.local/bin`, `~/.var`, inside or around them) | This folder holds settings and programs. Files from the cloud placed here could change what runs when you log in, so my-drive won't sync here. |
+| Settings or programs (`$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, `$XDG_STATE_HOME`, `$XDG_CACHE_HOME`, `~/.local/bin`, `~/.var`, inside or around them) | This folder holds settings and programs. Files from the cloud placed here could change what runs when you log in, so my-drive won't sync here. |
 | A hidden folder in home (`~/.*`) or inside one | This is a hidden folder, where settings and programs live. Files from the cloud placed here could change what runs on your computer, so my-drive won't sync here. |
 | `~/bin` or a folder on `$PATH`, inside one, or containing one (the user's login `$PATH` from systemd's user environment, not the sandbox's; empty, relative, `/` and `$HOME` entries ignored) | This folder holds programs you can run by name. Files from the cloud placed here could run in their place, so my-drive won't sync here. |
 | A temporary folder (`/tmp`, `/var/tmp`, `/dev/shm`, or inside one) | This is a temporary folder that the system empties. Choose a folder that stays. |
@@ -1373,12 +1401,12 @@ the control's own fill; minimum target `pointerTarget`; text is plain text.
 
 | # | Control | Look | States and notes |
 | --- | --- | --- | --- |
-| 12.1 | **Button, primary** | `accent` fill, `onAccent` text, `body` 600, `controlHeight`, padding 0 `space4`, `radiusControl` | hover `accentHover`, pressed `accentPressed`; one per view, the default action (Enter) |
+| 12.1 | **Button, primary** | `accent` fill, `textOnAccent` text, `body` 600, `controlHeight`, padding 0 `space4`, `radiusControl` | hover `accentHover`, pressed `accentPressed`; one per view, the default action (Enter) |
 | 12.2 | **Button, secondary** | `field` fill, 1 px `lineStrong`, `text` | hover/pressed overlays |
 | 12.3 | **Button, quiet** | no fill, `textSoft`, padding 0 `space3` | overlays on hover/pressed; a **danger** variant uses `danger` text |
 | 12.4 | **Icon button** | `pointerTarget` square, `iconSmall` `textSoft`, no fill | tooltip and accessible name always |
-| 12.5 | **Switch** | `switchTrack`, `radiusSwitch`; `switchThumb` at `switchInset` | on: `accent` track, `onAccent` thumb; off: `control` track, `surface` thumb; the label toggles it too; Space toggles; thumb slides (§13) |
-| 12.6 | **CheckBox** | `checkBox`, `radiusCheck` | unchecked: `checkBoxBorder` `control` border on `field`; checked: `accent` fill, `onAccent` check mark; partly: `accent` fill, `onAccent` dash; the label and its row are the target; Space toggles |
+| 12.5 | **Switch** | `switchTrack`, `radiusSwitch`; `switchThumb` at `switchInset` | on: `accent` track, `textOnAccent` thumb; off: `control` track, `surface` thumb; the label toggles it too; Space toggles; thumb slides (§13) |
+| 12.6 | **CheckBox** | `checkBox`, `radiusCheck` | unchecked: `checkBoxBorder` `control` border on `field`; checked: `accent` fill, `textOnAccent` check mark; partly: `accent` fill, `textOnAccent` dash; the label and its row are the target; Space toggles |
 | 12.7 | **TextField** | `controlHeight`, `field` fill, 1 px `control` border, `radiusControl`, padding 0 `space3`, placeholder `muted` | focused: 2 px `accent` border (the ring); error: `danger` border and a message line under it linked as the accessible description; read-only: `subtle` fill, no border; keeps its own Ctrl+Z |
 | 12.8 | **ComboBox** | as TextField with a chevron at the right | popup: `surface`, `shadow`, `radiusControl`, rows `treeRowHeight`, selected row `selected` with a check mark; Up/Down change the value without opening, Alt+Down or Space opens |
 | 12.9 | **ProgressBar** | `progressHeight` track `line`, `radiusProgress`, fill `accent` | indeterminate: a 30 % segment sliding (still with reduced motion); storage bar turns `warning` above 90 %, `danger` at 100 % |
@@ -1418,7 +1446,8 @@ only, at `fast`; indeterminate progress and spinners stand still.
 - **Escaped characters**: exactly U+202A–U+202E (bidirectional embeddings and overrides),
   U+2066–U+2069 (bidirectional isolates), U+2028 and U+2029 (line and paragraph separators), the
   C0 controls (U+0000–U+001F), DEL (U+007F) and the C1 controls (U+0080–U+009F) are shown as
-  `\u{XXXX}`, by the window's Rust side before QML sees them
+  `\u{XXXX}` (the logs escape more, for example zero-width characters and backslashes; that is
+  the log formatter's rule, ARCHITECTURE §12, not the interface's), by the window's Rust side before QML sees them
   (and by the daemon in notifications and logs). The marks LRM (U+200E), RLM (U+200F) and ALM
   (U+061C) are left alone: they cannot reorder text outside the name.
 - **Isolates**: every name placed inside a sentence ("{name} changed in two places") is wrapped in
@@ -1442,12 +1471,11 @@ only, at `fast`; indeterminate progress and spinners stand still.
 
 ## 15. Open points
 
-- **Text scale source**: which value Qt's platform theme reports for the system UI font on GNOME
-  (with and without the `xdgdesktopportal` theme) and on Plasma must be checked when M0 runs; the
-  rule in §3.2 stands, the source may change.
-- **The GNOME window frame**: Qt's Wayland decoration plugin on GNOME is expected to be its
-  Adwaita-style one in Qt 6.8; checked when M0 runs on GNOME. If only the plain default plugin is
-  available, the frame decision goes back to the owner.
+- **A session bus that accepts but never answers**: Qt's own Wayland platform plugin waits on the
+  session bus inside `QGuiApplication`'s constructor, with no timeout, before any of our code runs,
+  so the window cannot show the Connecting page in that case (found with M0). The daemon and the
+  window's own link time out; the Qt side needs an upstream report or a way to start without that
+  wait.
 - **Work accounts' recycle bin retention** (§6): the daemon may not be able to read the
   organisation's figure; the wording without a number is the fallback.
 - **The 10 MB metered threshold** (§9.3) is a design default; `sync-engine` confirms it is a

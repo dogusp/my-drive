@@ -45,6 +45,7 @@ crates/
   sync/                    the sync engine: compare, plan, execute, conflicts (§6)
   desktop/                 freedesktop integration: trash, notifications, portals, the tray icon, inhibit, network (§8)
   ipc/                     the D-Bus interface (zbus): types and proxies shared by daemon, window and CLI
+  log/                     logging for daemon, window and CLI: the filter and the escaping, capped formatter (§12)
   core/                    the engine host: accounts, scheduling, commands in, events out
   vfs/                     FUSE file system (fuser), phase 3
   test-bus/                for tests only: a private D-Bus session bus (its own dbus-daemon, activatable services)
@@ -79,7 +80,10 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
   The interface lives in `crates/ipc`: commands as methods, state as properties, events as signals.
   It is served at `/io/github/dogusp/MyDrive/Daemon` as `io.github.dogusp.MyDrive.Daemon1`; the
   trailing number is its major version, and a change that breaks clients becomes `Daemon2`, served
-  beside it. M0 has one member, the constant property `Version`.
+  beside it. M0 has one member, the constant property `Version`. The daemon's own errors use only
+  names under `io.github.dogusp.MyDrive.Error.`; clients read every `org.freedesktop.DBus.Error.*`
+  reply as coming from the bus (zbus keeps no sender for those), so the daemon never sends one
+  itself, and a test of the interface enforces it.
   It carries file names, states and progress, **never tokens, pre-authenticated URLs or file
   contents**. Every argument is untrusted input: paths are confined to the sync roots and checked
   in the daemon.
@@ -92,8 +96,11 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
   the host. In the Flatpak every `flatpak run` has its own pid namespace, so our window and CLI
   cannot be recognised by pid: at start the daemon writes a random 128-bit token, mode 0600, to
   `$XDG_RUNTIME_DIR/app/io.github.dogusp.MyDrive/`, which only our app's sandboxes and the host can
-  read, and the window and CLI present it once per connection (`Hello(token)`), which marks that
-  connection as ours. The bus proxy is the first boundary there (other apps cannot see our name
+  read. The token itself never crosses the bus: once per connection the window or CLI calls
+  `Hello(caller_nonce)`, the daemon answers with its own nonce and HMAC-SHA256(token, "daemon" ‖
+  both nonces ‖ both unique names), which the caller checks, and the caller then calls
+  `Prove(HMAC-SHA256(token, "caller" ‖ the same))`, which marks that connection as ours. Both sides
+  learn that the other holds the token, and whoever owns the name learns nothing it can replay. The bus proxy is the first boundary there (other apps cannot see our name
   without `--talk-name`); apps with `--socket=session-bus` that cannot present the token are
   refused. "Own window and CLI" means, natively, that the caller's executable is one of our
   installed binaries, and in the Flatpak a connection that presented the token: a guard against
@@ -119,12 +126,38 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
   taken logs who owns it (unique name, pid, cgroup) to make a squatter visible. The daemon serves
   its object first, then asks for the name without queueing and without allowing replacement, so no
   other program can take it over; a second daemon exits with status 3 ("already running", never
-  retried), a failure is status 1, a wrong command line status 2. `SIGTERM` and `SIGINT` release the
-  name and exit 0; so does the end of the session bus. The window starts the daemon through D-Bus
-  activation once, when the window itself starts; after the user quits, or the daemon stops while
-  the window is open, the window does not start it again until the user asks (`docs/DESIGN.md` §4.5)
-  and leaves that page by itself when the name has an owner again. The activation file names
-  `SystemdService=my-drived.service`, so being activated and starting at login run the same unit.
+  retried), a failure is status 1, a wrong command line status 2. Connecting to the bus and claiming
+  the name are bounded (25 s, the bus's own activation timeout; exit 1 when it runs out), every
+  method call has the same limit, and `SIGTERM` or `SIGINT` stop the daemon at any point, start-up
+  included. `SIGTERM` and `SIGINT` release the name and exit 0; so does the end of the session bus.
+  The window starts the daemon through D-Bus activation once, when the window itself starts; after
+  the user quits, or the daemon stops while the window is open, the window does not start it again
+  until the user asks (`docs/DESIGN.md` §4.5) and leaves that page by itself when the name has an
+  owner again. The activation file names `SystemdService=my-drived.service`, so being activated and
+  starting at login run the same unit.
+- **Trusting the name's owner:** before the window or the CLI sends the daemon anything (a sign-in,
+  `ReportView`, any method), it makes sure the owner of the bus name is our daemon, and from then on
+  sends every call to that owner's checked unique name, never to the well-known name, checking again
+  when `NameOwnerChanged` says the owner changed. Natively the daemon is not dumpable (§12), so its
+  `/proc/<pid>/exe`, namespaces and root cannot be read even by the same user; the check asks the
+  user's systemd manager instead, with the owner's `ProcessFD` from `GetConnectionCredentials`:
+  `GetUnitByPIDFD` (systemd 253 and later) must name `my-drived.service` with `Transient=no`, and
+  its `FragmentPath` and every one of its `DropInPaths` must be root-owned files in the system's
+  unit folders (`/usr/lib/systemd/user`, `/usr/local/lib/systemd/user`, `/etc/systemd/user`), so
+  neither a unit nor a drop-in the user or another program wrote can replace what runs. Every
+  failure to read, every `EACCES` or `ENOENT`, and a session without a systemd user manager mean
+  "not ours": the check fails closed, and the window and the CLI then show the daemon's status but
+  refuse to sign in or send anything else, and say why. In the Flatpak the window cannot see another
+  sandbox's cgroup or processes, so the token proves the owner instead: the handshake above is
+  mutual, and the daemon's answer to the window's nonce shows it holds the token, which only our
+  app's sandboxes can read. What this defends against: the bus proxy already keeps filtered apps
+  away from our name, and a program that can own it anyway (an unsandboxed one, or an app with
+  `--socket=session-bus` or write access to home) can also read the token and the user's files, so
+  it is out of scope; the check catches stray programs that happen to own the name and makes sure
+  nothing secret goes to them. A squatter gets nothing but the read-only version, which the window
+  shows only if it looks like a version. The daemon's own checks of its callers (above) fail closed
+  the same way: a caller that made itself non-dumpable, so its namespaces or `/.flatpak-info` cannot
+  be read, is not treated as ours.
 - **Threads:** the daemon is a Tokio runtime. In the window, Qt's main thread draws; a Tokio thread
   holds the D-Bus proxy and delivers its signals to the Qt thread with `qt_thread().queue`.
 
@@ -295,7 +328,8 @@ URLs live on other hosts). The only plain HTTP is the loopback sign-in listener.
 ### Where a sync root may be
 
 A sync root is refused when it is `$HOME` itself or one of its parents; when it contains or lies
-inside `$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, `$XDG_STATE_HOME`, `~/.local/bin`, `~/.ssh`,
+inside `$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, `$XDG_STATE_HOME`, `$XDG_CACHE_HOME` (font, shader
+and program caches are read back and handed to libraries and drivers), `~/.local/bin`, `~/.ssh`,
 `~/.gnupg`, `~/.var`, a trash directory or the app's own data; and when it overlaps another root.
 Otherwise a shared folder could deliver an autostart entry, a systemd unit or a shell start-up file,
 which runs at the next login. For the same reason a root may not be, or lie inside, any hidden
@@ -417,7 +451,8 @@ A notification when something needs the user; silence otherwise.
   `>`) only when the server announces `body-markup`; summaries are plain text and length-capped.
   Control characters (C0, C1, DEL), bidirectional overrides and isolates (U+202A–U+202E,
   U+2066–U+2069) and the line and paragraph separators (U+2028, U+2029) are shown escaped in the
-  window, notifications and logs; ordinary marks (LRM, RLM, ALM) are left alone. Every name placed
+  window and notifications; ordinary marks (LRM, RLM, ALM) are left alone there (logs escape
+  more, §12). Every name placed
   inside a sentence is escaped first and then wrapped in an isolate. A notification's action is
   accepted only from the notification server or the portal, and only for one the daemon sent.
 - **Opening files from the cloud:** through the OpenURI portal with an fd. Executables, scripts,
@@ -471,11 +506,21 @@ A notification when something needs the user; silence otherwise.
   leaves no core dump holding a token for systemd-coredump or
   ABRT to keep or upload.
 - Tokens are held in zeroising, redacting types (`secrecy`), so `{:?}` cannot print them.
-- Third-party crates log at `info` at most, whatever level the user picks (`MY_DRIVE_LOG`, a level
+- Logging is one shared crate, `crates/log`, used by the daemon, the window and the CLI. Logs go
+  to standard error only, which the journal collects under systemd; there is no log file.
+  Third-party crates log at `info` at most (spans at `warn`), whatever level the user picks (`MY_DRIVE_LOG`, a level
   or `tracing` directives, `info` by default; the cap is applied after the user's directives, so
   `zbus=trace` cannot raise it, and a test proves it): zbus message bodies and HTTP headers never
   reach our logs. The log formatter itself escapes every value it writes, the message and every
-  field, ours or a third-party crate's: C0 and C1 controls (line breaks included), DEL, and the
-  bidirectional and line-separator characters, so one event is always one line and text from
-  outside cannot forge a journal entry or hide itself in a terminal.
-- The state database and the logs are created 0600 under `$XDG_STATE_HOME`; the cache 0700.
+  field, ours or a third-party crate's: C0 and C1 controls (line breaks included), DEL, the
+  line and paragraph separators, every invisible format character (Unicode category Cf and
+  default-ignorable code points, bidirectional marks included), enclosing marks, and a combining
+  mark that starts a value or follows three others (so marks cannot cover our quotes or the text
+  beside them), so one event is always one line
+  and text from outside cannot forge a journal entry, a field, or hide itself. Field values are
+  quoted, a `"` is escaped in the message too, a backslash is doubled, outside text goes in
+  fields and never in the format string, and each value (4 KiB) and line (16 KiB) is capped well under journald's
+  line limit, whose split would start a new entry. When stderr is the journal,
+  each line starts with its syslog priority (`<3>`, `<4>`, `<6>`, `<7>`), so `journalctl -p err`
+  finds errors.
+- The state database is created 0600 under `$XDG_STATE_HOME`; the cache 0700.

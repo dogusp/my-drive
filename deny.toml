@@ -1,0 +1,104 @@
+# cargo-deny configuration: run by CI (`.github/workflows/ci.yml`, job `deny`) and locally with
+# `cargo deny --locked check`. The policy and its reasons are in the `release` skill
+# (`.claude/skills/release/SKILL.md`). Every exception added here carries its reason.
+
+[graph]
+# my-drive is built for Linux only (ARCHITECTURE §1). Checking only the Linux targets keeps
+# Windows- and macOS-only crates (windows-sys and friends) out of every check. aarch64 is
+# here because Flathub builds the Flatpak for it too.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+all-features = true
+
+[output]
+feature-depth = 1
+
+[advisories]
+# Vulnerabilities and unsound advisories are always errors. Unmaintained crates are errors too,
+# anywhere in the tree: a crate nobody fixes is a crate whose next vulnerability stays open, so
+# each one is replaced or, if that is not possible yet, listed in `ignore` with its reason.
+unmaintained = "all"
+# A yanked version was withdrawn by its authors, usually for a bug; never build on one.
+yanked = "deny"
+ignore = [
+    # { id = "RUSTSEC-YYYY-NNNN", reason = "why it does not apply and when it goes away" },
+]
+
+[licenses]
+# Every licence here can be combined into a GPL-3.0-or-later program (the FSF's list of
+# GPL-compatible licences). The list is the policy, not an inventory of what the tree uses today,
+# so a licence that no crate uses yet is not reported. `about.toml` (the notices we ship,
+# THIRD-PARTY-LICENSES) accepts exactly this list: change both together.
+allow = [
+    # Our own crates.
+    "GPL-3.0-or-later",
+    # GPL-3.0-only code combined with ours is distributed under GPL-3.0, which "or later" allows.
+    "GPL-3.0-only",
+    # GPL-2.0-or-later code may be used under GPL-3.0. (GPL-2.0-only may not, so it is absent.)
+    "GPL-2.0-or-later",
+    # LGPL 2.1 lets the code be used under the GPL "version 2 or any later version"; LGPL 3.0 is
+    # GPL-3.0 with additional permissions. Both are GPL-3.0 compatible.
+    "LGPL-2.1-only",
+    "LGPL-2.1-or-later",
+    "LGPL-3.0-only",
+    "LGPL-3.0-or-later",
+    # Permissive licences.
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    # The LLVM exception only adds permissions to Apache-2.0 (used by some low-level crates).
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    # Boost Software License: permissive, listed as GPL compatible by the FSF.
+    "BSL-1.0",
+    # Public-domain dedication with a permissive fallback; GPL compatible per the FSF.
+    "CC0-1.0",
+    # MPL-2.0 is file-level copyleft; its §3.3 ("Secondary Licenses") lets MPL code be combined
+    # into a GPL program, unless the code carries Exhibit B ("Incompatible With Secondary
+    # Licenses"): check for that when an MPL crate is added.
+    "MPL-2.0",
+    # The Unicode licence of the Unicode data tables (unicode-ident and others); permissive, of
+    # the MIT kind. Unicode-DFS-2016 is its older name, still used by older crate versions.
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+]
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+exceptions = [
+    # { allow = ["LICENCE"], crate = "name", reason = "..." },
+]
+
+[licenses.private]
+# Our crates are not published (`publish = false`) but are still checked: they must say
+# GPL-3.0-or-later like the rest of the project.
+ignore = false
+
+[bans]
+# Two versions of one crate cost build time and size but are often unavoidable for a while;
+# reported, not fatal.
+multiple-versions = "warn"
+# A `*` version requirement makes builds depend on whatever is newest on the day.
+wildcards = "deny"
+# Path dependencies between our own workspace crates carry no version; that is fine because
+# none of them is published.
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+# Only crates.io: no other registry and no git dependency, so every crate is a published,
+# immutable release with a checksum in Cargo.lock.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

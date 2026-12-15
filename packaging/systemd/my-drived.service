@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# The my-drive sync daemon, a systemd user unit (docs/ARCHITECTURE.md §4, §8, §12).
+#
+# Native packages install this file as /usr/lib/systemd/user/my-drived.service. The same unit
+# runs whether the daemon starts at login (enabled from the app's settings, which links it into
+# default.target.wants) or is started by D-Bus activation when the window or the CLI needs it
+# (the activation file names SystemdService=my-drived.service). The Flatpak does not use it: there
+# the Background portal starts the daemon.
+
+[Unit]
+Description=my-drive cloud drive sync daemon
+Documentation=https://github.com/dogusp/my-drive
+# Restart rate limit: more than 5 starts within 10 minutes means the daemon cannot run (a broken
+# installation, a corrupt state database); the unit then stays failed instead of looping forever,
+# and the window or `systemctl --user status my-drived` shows why. `systemctl --user reset-failed
+# my-drived` clears it.
+StartLimitIntervalSec=10min
+StartLimitBurst=5
+# No ordering on the network: network-online.target is a system target a user unit cannot wait
+# for, and the daemon has to cope with going offline and back at any time anyway.
+
+[Service]
+# The daemon is ready once it owns its well-known name on the session bus. Type=dbus also adds
+# Requires= and After= on dbus.socket.
+Type=dbus
+BusName=io.github.dogusp.MyDrive.Daemon
+ExecStart=/usr/bin/my-drived
+
+# Restart after a crash or an error exit, never after a clean stop. The delay grows from 5 seconds
+# to 2 minutes over four steps, so a failure that persists does not hammer the provider or the
+# journal; with the limit above the unit gives up after about four minutes of failing.
+# (RestartSteps= and RestartMaxDelaySec= need systemd 254; older versions warn and use a fixed
+# 5 seconds.)
+Restart=on-failure
+# Except for the two exits a restart cannot fix: 3 means another my-drived already owns the bus
+# name (one daemon per user, ARCHITECTURE §4), 2 a usage error in the command line. Both leave the
+# unit failed at once, with the daemon's message in the journal.
+RestartPreventExitStatus=2 3
+RestartSec=5s
+RestartSteps=4
+RestartMaxDelaySec=2min
+
+# A sync daemon is the kind of background work systemd.special(7) puts here ("file indexing or
+# backup operations where latency is not important"): when the machine is busy, the program the
+# user is working in gets the CPU first. Transfers still run at full speed on an idle machine.
+Slice=background.slice
+
+# ---------------------------------------------------------------------------------------------
+# Hardening. The daemon runs as the user and has to read and write anywhere the user keeps a sync
+# folder (inside or outside the home directory, ARCHITECTURE §6), reach the session bus (its own
+# name, the Secret Service, notifications, the tray watcher), the system bus (logind, NetworkManager)
+# and the network. Everything below is enforced by seccomp, prctl or rlimits, which an unprivileged
+# user manager can apply on every distribution.
+#
+# Anything the daemon starts inherits all of these. So the sign-in browser and every other
+# program it opens must be started outside this unit, through the OpenURI portal or as a transient
+# unit of its own, never as a plain child process: a browser would break under
+# MemoryDenyWriteExecute= (JavaScript JITs) and RestrictNamespaces= (its own sandbox), and would be
+# killed with the daemon.
+# ---------------------------------------------------------------------------------------------
+
+# No core dumps: a crash must not leave a refresh token in a file for systemd-coredump or ABRT to
+# keep or upload (ARCHITECTURE §12). The daemon also calls prctl(PR_SET_DUMPABLE, 0) itself.
+LimitCORE=0
+# The daemon and anything it executes can never gain privileges through setuid or file
+# capabilities. (Phase 3 note: this also stops a setuid fusermount3 from working inside this unit;
+# the FUSE mount will need its own design then.)
+NoNewPrivileges=yes
+
+# System calls: the set systemd recommends for ordinary services. It covers everything the daemon
+# uses (inotify, statx, statfs, openat2, renameat2, copy_file_range, fallocate, prctl) and leaves
+# out mounting, swap, reboot, clock setting, module loading, raw I/O, ptrace, kexec and the like.
+# A call outside the set fails with EPERM instead of killing the process, so the daemon reports an
+# error and the engine stops a step cleanly rather than dying in the middle of one.
+# @privileged is deliberately not subtracted as well: within @system-service it only removes
+# chown and the setuid family, which a process without capabilities cannot misuse, and the engine
+# may need chown to keep a shared folder's group when it replaces a file.
+# @resources is deliberately kept: it lets the daemon lower its own CPU and I/O priority while
+# hashing; without privileges a process can only lower these, never raise them.
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# Only native system calls, so the filter cannot be bypassed through the 32-bit x86 ABI.
+SystemCallArchitectures=native
+# Sockets: AF_UNIX for D-Bus, AF_INET and AF_INET6 for the provider, AF_NETLINK because glibc's
+# getaddrinfo() reads the interface addresses over netlink (AI_ADDRCONFIG). Everything else
+# (AF_PACKET, AF_BLUETOOTH, AF_VSOCK...) is refused.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# The daemon creates no namespaces.
+RestrictNamespaces=yes
+# No memory that is both writable and executable: Rust code needs no JIT.
+MemoryDenyWriteExecute=yes
+# No change of the execution domain (personality(2)).
+LockPersonality=yes
+# No realtime scheduling, which could freeze the desktop.
+RestrictRealtime=yes
+# No setuid or setgid files or folders: content from the provider must never become a privileged
+# executable. So when the engine keeps a replaced file's permission bits, it must mask these two
+# out, or the chmod fails with EPERM (the kernel clears the setuid bit when an unprivileged
+# process writes a file anyway).
+RestrictSUIDSGID=yes
+
+# Deliberately left out:
+#
+# - ProtectSystem=, ProtectHome=, ReadWritePaths=, PrivateTmp=, PrivateDevices=, PrivateIPC=,
+#   ProtectKernelTunables=, ProtectKernelModules=, ProtectKernelLogs=, ProtectClock=,
+#   ProtectHostname=, PrivateUsers=: in a user unit each of these needs an unprivileged user
+#   namespace (systemd.exec(5)). Ubuntu restricts those through AppArmor and some kernels disable
+#   them, and there the unit would fail to start, which means sync silently stops. They would also
+#   give the daemon a private mount namespace, which hides the FUSE mount of files on demand
+#   (phase 3) from the rest of the session. Sync folders may be anywhere the user can write, so
+#   read-only system paths would need an exception for every mount point a sync root could live
+#   on, and the home directory has to stay writable as a whole: the gain over the user's own file
+#   permissions would be small.
+# - ProtectProc=, ProcSubset=, ProtectControlGroups=, RemoveIPC=: system services only
+#   (systemd.exec(5)).
+# - CapabilityBoundingSet=, AmbientCapabilities=: the daemon holds no capabilities, and with
+#   NoNewPrivileges= it can never gain any; shrinking the bounding set needs CAP_SETPCAP, which a
+#   user manager does not have. (`systemd-analyze security` still lists the capabilities, because
+#   it scores a user unit like a system one.)
+# - IPAddressDeny=, RestrictFileSystems=, DeviceAllow=, SocketBindDeny=: BPF programs a user
+#   manager is not allowed to load.
+# - PrivateNetwork=: the daemon needs the network.
+# - KeyringMode=private: the daemon uses no kernel keys, and a private session keyring could hide
+#   the user's own fscrypt (v1) or eCryptfs home-encryption keys from it.
+# - UMask=: new synced files follow the user's own umask (ARCHITECTURE §6); the state database and
+#   logs are created 0600 by the daemon itself (§12).
+# - MemoryMax=, TasksMax=: the needs grow with the size of the synced tree; the user manager's
+#   defaults and systemd-oomd already bound a runaway process.
+
+[Install]
+WantedBy=default.target
