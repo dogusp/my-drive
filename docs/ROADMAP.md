@@ -1,20 +1,21 @@
 # Roadmap
 
-Each milestone ends with something that runs. A milestone is done when it works on Linux and
-Windows (macOS as soon as CI covers it), its tests pass in CI, and this file says so.
+my-drive is a Linux app (ARCHITECTURE §1). Each milestone ends with something that runs. A
+milestone is done when it works on Linux, on GNOME and KDE Plasma at least, its tests pass in CI,
+and this file says so.
 
 ## Phase 1: OneDrive, a synced folder
 
 | # | Milestone | Done when |
 | --- | --- | --- |
-| M0 | **Skeleton** | Cargo workspace and `app/` build; a Qt Quick window opens from Rust through `cxx-qt` on Linux, Windows and macOS; CI runs fmt, clippy and tests on all three |
-| M1 | **Sign-in** | add and remove OneDrive accounts (personal, work, school); refresh token in the OS credential store; quota shown |
+| M0 | **Skeleton** | Cargo workspace builds; `my-drived` owns its D-Bus name and is started by D-Bus activation or by hand; `my-drive` opens a Qt Quick window through `cxx-qt` and shows the daemon's version over D-Bus; CI runs fmt, clippy and tests |
+| M1 | **Sign-in** | add and remove OneDrive accounts (personal, work, school); refresh token in the Secret Service; quota shown; English and Turkish |
 | M2 | **Browse** | the account's files listed in the app from Graph, no sync yet; QuickXorHash implemented and tested |
 | M3 | **Download sync** | one-way: the remote tree mirrored into a local folder, with the state database, atomic writes and resume after a restart |
-| M4 | **Two-way sync** | local changes watched and uploaded (upload sessions for large files); renames and moves on both sides; deletes to recycle bin and trash; conflicts keep both; the safety limits |
+| M4 | **Two-way sync** | local changes watched (inotify, with scans behind it) and uploaded (upload sessions for large files); renames and moves on both sides; deletes to recycle bin and trash; conflicts keep both; the safety limits; names Linux allows and OneDrive does not reported |
 | M5 | **Selective sync** | choose which folders come down; unchecking one removes the local copy (to the trash) and stops syncing it |
-| M6 | **Background** | runs without a window, starts with the session (Background portal, Windows autostart, macOS login item), pause and resume, a status window and notifications when needed |
-| R1 | **Release 0.1** | Flatpak on Flathub, Windows installer, macOS bundle; a guide to what is and is not safe yet |
+| M6 | **Background** | the daemon starts with the session (systemd user unit, Background portal), the tray icon where the desktop has one, pause and resume, notifications when needed, metered network and sleep handled; the CLI with device code sign-in for sessions without a desktop; "Save diagnostics" |
+| R1 | **Release 0.1** | Flatpak on Flathub, .rpm and .deb; a guide to what is and is not safe yet |
 
 ## Phase 2: Google Drive
 
@@ -23,8 +24,8 @@ of different providers side by side.
 
 ## Phase 3: files on demand
 
-FUSE on Linux (native packages), the Cloud Files API on Windows, a File Provider extension on macOS.
-"Always keep on this device" and "free up space" per file and folder.
+A FUSE file system in the native packages. "Always keep on this device" and "free up space" per
+file and folder.
 
 ## Phase 4: more
 
@@ -40,12 +41,29 @@ involved.
 - **The look** of the app's windows (before M1's first screen).
 - **Google's scope** (phase 2): full `drive` (restricted: verification and a yearly security
   assessment) or `drive.file` (no assessment, but the app only sees files it created or the user
-  picked).
-- **macOS signing**: Apple's developer account costs money every year, and the File Provider
-  extension needs a signed app. Without it phase 3 on macOS waits. The project stays free either way.
+  picked). Users can always bring their own client id (ARCHITECTURE §5).
+- **Google's installed-app client secret** (before phase 2): Google's desktop OAuth clients send a
+  `client_secret` with the token request even with PKCE, and Google documents it as not
+  confidential. Shipping it means wording the "no client secret" rule as "no confidential secret".
+  GitHub's secret scanning recognises these (`GOCSPX-…`) and push protection blocks them on this
+  public repository, so the decision also says how: a recorded bypass with its reason, or injected
+  at build time. Either way it never appears in logs.
+- **Servers with nobody logged in**: syncing there needs a second token store besides the Secret
+  Service (for example `systemd-creds`, sealed with TPM2 or the host key), which the "Secret Service
+  only" rule forbids today (ARCHITECTURE §8).
+- **File manager integration** (phase 4 or later): sync status emblems and "Share link" in
+  Nautilus, Dolphin and others need one plug-in per file manager, which the "no desktop
+  dependencies" rule forbids today. A decision for the owner if users ask for it.
 
 ## Things the owner has to do by hand
 
 - Register this app's own Entra app registration (multi-tenant and personal accounts, public client,
-  redirect `http://localhost`) and put its client id in the source.
+  redirect `http://127.0.0.1`, or `http://localhost` if Entra refuses it, public client flows
+  allowed for the device code flow) and put its client id in the source.
+- Work and school sign-in: by Microsoft's default, users may not consent to an unverified
+  multi-tenant app, and `Files.ReadWrite.All` often needs an administrator's consent even for a
+  verified one. Publisher verification needs a Microsoft AI Cloud Partner Program account, which as
+  far as we know is open only to organisations with a verified domain, so it may not be possible
+  for this project. Until then work and school users need their administrator's consent or their
+  own client id (ARCHITECTURE §5).
 - Create OneDrive test accounts (one personal, one work or school) for the integration tests.

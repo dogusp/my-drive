@@ -5,7 +5,7 @@ description: my-drive's own Qt Quick control set and design tokens: how to build
 
 # Our controls and the Theme
 
-The app must look and behave the same on every platform, so it draws its own controls.
+The app must look and behave the same on every Linux desktop, so it draws its own controls.
 
 ## Structure
 - `app/qml/Theme.qml`: a singleton with every token (colours for light and dark, type scale,
@@ -23,6 +23,8 @@ The app must look and behave the same on every platform, so it draws its own con
 - `Accessible.role`, `Accessible.name` (and `description` where it helps); keyboard operable;
   minimum pointer target 32 px desktop, 44 px for touch.
 - Works in light and dark; text contrast WCAG AA or better.
+- Text controls default to `Text.PlainText`: names and messages come from remote content and must
+  never be read as HTML (ARCHITECTURE §10).
 - Motion is short and calm (`Theme` durations); respect the system's reduced-motion setting.
 
 ## Fonts and icons

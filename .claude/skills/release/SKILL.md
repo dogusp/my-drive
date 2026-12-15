@@ -1,16 +1,18 @@
 ---
 name: release
-description: How my-drive is versioned, built in CI and released: GitHub Actions, Flatpak, Windows installer, macOS bundle, changelog, tags. Read before changing CI or cutting a release.
+description: How my-drive is versioned, built in CI and released: GitHub Actions, Flatpak, .rpm and .deb, changelog, tags. Linux only. Read before changing CI or cutting a release.
 ---
 
 # CI and releases
 
 ## CI (`.github/workflows/ci.yml`)
 - Triggers: every push and pull request.
-- Jobs on `ubuntu-latest`, `windows-latest`, `macos-latest`: install Qt (pinned version) and Rust,
-  then `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --workspace`.
-- `cargo deny check` (advisories, licences: all GPL-3.0 compatible, bans) on Linux.
-- A Flatpak build on Linux.
+- Linux only. Two build jobs, each running `cargo fmt --check`, `cargo clippy -- -D warnings`,
+  `cargo test --workspace`:
+  - a Debian 13 container with the distribution's own Qt 6.8, the oldest we support;
+  - a current Fedora container with the distribution's own Qt, the newest.
+- `cargo deny check` (advisories, licences: all GPL-3.0 compatible, bans).
+- A Flatpak build.
 - Cache cargo and Qt downloads. CI must be green; a red CI is fixed before anything else.
 
 ## Who releases
@@ -26,6 +28,7 @@ be prepared in advance.
   section as notes, attach the packages and their SHA-256 checksums.
 
 ## Packages
-- Linux: Flatpak (`packaging/flatpak/`), submitted to Flathub at the first release.
-- Windows: an `.msi` installer.
-- macOS: an app bundle in a `.dmg` (unsigned until the signing decision in ROADMAP).
+- Flatpak (`packaging/flatpak/`, KDE runtime), submitted to Flathub at the first release.
+- `.rpm` (built in the Fedora container) and `.deb` (built in the Debian 13 container, against the
+  system Qt) with the systemd user unit and the D-Bus
+  activation file; the only packages with files on demand (FUSE).

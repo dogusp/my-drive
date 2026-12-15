@@ -10,7 +10,9 @@ ARCHITECTURE §5 has the design. Check the documentation page of every endpoint 
 
 ## Sign-in
 Authority `https://login.microsoftonline.com/common/oauth2/v2.0/`, authorisation code + PKCE,
-public client, loopback redirect. Scopes: `offline_access User.Read Files.ReadWrite.All`.
+public client, loopback redirect; the device code flow for the CLI without a browser. Scopes:
+`offline_access User.Read Files.ReadWrite.All`. The client id is ours by default or the user's own
+(an advanced setting, ARCHITECTURE §5); both go through the same code.
 
 ## Changes
 - `GET /me/drive/root/delta`, follow `@odata.nextLink` to the end, keep `@odata.deltaLink`.
