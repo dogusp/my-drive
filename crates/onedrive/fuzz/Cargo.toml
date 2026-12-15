@@ -31,3 +31,17 @@ path = "fuzz_targets/microsoft_json.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "quickxor"
+path = "fuzz_targets/quickxor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "drive_items"
+path = "fuzz_targets/drive_items.rs"
+test = false
+doc = false
+bench = false

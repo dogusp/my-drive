@@ -386,7 +386,14 @@ async fn keyrings_without_a_default_are_not_joined_by_another() {
         store_token(&store, "acc", "t").await,
         Err(Error::NoKeyring)
     ));
-    assert_eq!(read_text(&store, "acc").await, None);
+    assert!(matches!(
+        store.read(&account("acc")).await,
+        Err(Error::NoKeyring)
+    ));
+    assert!(matches!(
+        store.delete(&account("acc"), pending()).await,
+        Err(Error::NoKeyring)
+    ));
     assert_eq!(service.count("CreateCollection"), 0);
 }
 
@@ -486,6 +493,111 @@ async fn deleting_through_a_prompt() {
     let result = store.delete(&account("acc"), pending()).await;
     assert!(matches!(result, Err(Error::Dismissed)), "{result:?}");
     assert_eq!(service.secrets_of("acc"), [b"kept".to_vec()]);
+}
+
+/// Work the user did not start never shows a prompt: it is told one is needed, and nothing
+/// changes.
+#[tokio::test]
+async fn calls_without_prompts_show_none() {
+    let bus = TestBus::builder().start_or_fail();
+    let service = FakeService::with_default_keyring(
+        &bus,
+        Behaviour {
+            create_item: ChangeMode::Prompt,
+            delete: ChangeMode::Prompt,
+            ..Behaviour::default()
+        },
+    )
+    .await;
+    service.add_item(LOGIN, &ours("acc"), b"kept", 0);
+    let store = store_on(&bus).await;
+    let result = store
+        .store_without_prompt(&account("acc"), &label(), &token("new"), pending())
+        .await;
+    assert!(matches!(result, Err(Error::PromptNeeded)), "{result:?}");
+    let result = store
+        .delete_without_prompt(&account("acc"), pending())
+        .await;
+    assert!(matches!(result, Err(Error::PromptNeeded)), "{result:?}");
+    assert_eq!(service.count("Prompt"), 0);
+    // The prompts were handed back, not left with the service.
+    assert_eq!(service.count("Dismiss"), 2);
+    assert_eq!(service.secrets_of("acc"), [b"kept".to_vec()]);
+
+    // Without a prompt asked for, they do their work.
+    service.behaviour(|behaviour| {
+        behaviour.create_item = ChangeMode::AtOnce;
+        behaviour.delete = ChangeMode::AtOnce;
+    });
+    store
+        .store_without_prompt(&account("acc"), &label(), &token("new"), pending())
+        .await
+        .unwrap();
+    assert_eq!(read_text(&store, "acc").await.as_deref(), Some("new"));
+    assert_eq!(
+        store
+            .delete_without_prompt(&account("acc"), pending())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(service.count("Prompt"), 0);
+}
+
+/// `wait_for_change` ends on a signal of the service and when the service quits or starts, and
+/// never starts one.
+#[tokio::test]
+async fn changes_of_the_service_end_the_wait() {
+    let bus = TestBus::builder().start_or_fail();
+    let store = store_on(&bus).await;
+    // No service: the wait ends when one starts.
+    let waiting = {
+        let store = store_on(&bus).await;
+        tokio::spawn(async move { store.wait_for_change(pending()).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished());
+    let service = FakeService::serve(&bus, Behaviour::default()).await;
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // A keyring created: its signal ends the wait.
+    let waiting = {
+        let store = store_on(&bus).await;
+        tokio::spawn(async move { store.wait_for_change(pending()).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished());
+    service.add_collection("login", false);
+    service.announce().await;
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // The service quits.
+    let waiting = {
+        let store = store_on(&bus).await;
+        tokio::spawn(async move { store.wait_for_change(pending()).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished());
+    service.quit().await;
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // Cancelled.
+    assert!(matches!(
+        store.wait_for_change(after(100)).await,
+        Err(Error::Cancelled)
+    ));
 }
 
 #[tokio::test]

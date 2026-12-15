@@ -17,12 +17,28 @@ user's own (an advanced setting, ARCHITECTURE §5); both go through the same cod
 per account and per sign-in attempt; a `Retry-After` longer than five minutes is returned to the
 caller as `Throttled`, never slept on.
 
-## Changes
-- `GET /me/drive/root/delta`, follow `@odata.nextLink` to the end, keep `@odata.deltaLink`.
-- An item with a `deleted` facet is gone remotely; personal and work drives report deletions
-  differently (work drives may omit names): match by item id, never by name.
-- An expired cursor (`410 Gone`, resync required) means a full re-enumeration compared against the
-  base tree; it never deletes anything locally by itself.
+## Reading the drive (ARCHITECTURE §5, "Reading the drive")
+- `Graph::delta_page(drive, DeltaFrom::Start | Link)` = `GET /drives/{drive-id}/root/delta`;
+  `Graph::children_page(drive, ChildrenFrom::Root | Folder | Link)` = `…/children`. Always
+  `/drives/{drive-id}` (the bound drive), never `/me/drive`; ids percent-encoded as one segment.
+- `$select` only the fields used, `$top=200`; Graph keeps the query in its links. Follow
+  `@odata.nextLink` to the page with `@odata.deltaLink`, store each page with its link; links
+  are followed only on `https://graph.microsoft.com/v1.0/` and never logged.
+- Pages are capped (8 MiB, 5,000 items) and taken whole or refused whole (`InvalidResponse`):
+  never drop one item, since an unlisted item looks deleted after a full enumeration. Unknown
+  fields are ignored; malformed optional fields are absent; ids, a present item's name and its
+  parent are required.
+- Deleted items have the `deleted` facet: work drives leave out the name, personal drives the
+  size; both leave out `cTag`, and delta never has `parentReference.path`. Match by item id,
+  never by name. The same id can appear twice: the last one counts.
+- An expired cursor is `DeltaAnswer::Resync(ApplyDifferences | UploadDifferences |
+  Unspecified)` (`410 Gone` or a resync code anywhere in the `innerError` chain): start a full
+  enumeration and compare it with the base; it never deletes anything locally by itself.
+- `remoteItem` items (shared folders added to the drive, shortcuts) are `ItemKind::Shortcut`:
+  shown, never entered or synced before phase 4. No `Prefer` headers are sent.
+- Fixtures: `tests/fixtures/delta-*`, `children-*` (`__GRAPH__` is the Graph base); tests in
+  `tests/drive_items.rs`; fuzz target `drive_items`; live tests `live_delta_enumerates_the_whole_drive`
+  and `live_root_children_agree_with_delta`.
 
 ## Content
 - Download: `GET /me/drive/items/{id}/content` (follows a redirect to a pre-authenticated URL);
@@ -30,7 +46,12 @@ caller as `Throttled`, never slept on.
 - Upload: small files with `PUT /me/drive/items/{parent-id}:/{name}:/content`; large ones with
   `createUploadSession`, chunks a multiple of 320 KiB, resumable after restart.
 - Conflicts on upload: `@microsoft.graph.conflictBehavior` = `fail`, then the engine decides.
-- Hash: `quickXorHash` (implemented and tested in `crates/onedrive`).
+- Hash: `quickXorHash`, the only hash guaranteed on every drive type, and even it "if
+  available": a missing hash is unknown, never equal or different. On items it is `FileHash`
+  (`Known`, `Missing`, `Malformed`; only `Known` compares, a malformed one is logged with the
+  id). `QuickXorHasher` / `QuickXorHash` in `crates/onedrive` (`src/quickxor.rs`); parse Graph's text with
+  `QuickXorHash::parse`, hash files with `QuickXorHash::of_reader` inside `spawn_blocking`.
+  Microsoft's reference C# is the definition; `tests/quickxor.rs` says how it is checked.
 
 ## Limits and errors
 `429`/`503`: wait `Retry-After`, back off with jitter, cap concurrency per account; `401`: refresh

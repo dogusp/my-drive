@@ -3,8 +3,9 @@
 //!
 //! This crate owns the names on the bus ([`BUS_NAME`], [`OBJECT_PATH`], [`INTERFACE`]), the
 //! client side ([`start_daemon`], [`OwnerCheck`], [`DaemonClient`], [`connect`],
-//! [`watch_owner`], [`DaemonProxy`]) and the server side ([`DaemonInterface`], [`serve`]) of the
-//! interface, so both ends are always built from one definition (ARCHITECTURE §4).
+//! [`watch_owner`], [`DaemonProxy`]), the server side ([`DaemonInterface`], [`Backend`],
+//! [`CallerPolicy`], [`serve`], [`emit`]) and the values it carries ([`types`]), so both ends are
+//! always built from one definition (ARCHITECTURE §4).
 //!
 //! # Trusting the name's owner
 //!
@@ -22,7 +23,9 @@
 //!
 //! - `test-support`: the constructors tests use to trust their own unit folders and a fake
 //!   system bus (`OwnerCheck::systemd_trusting`, `OwnerCheck::with_timeout`,
-//!   `UnitFiles::trusting`, `SystemBus::at`). Enabled only from dev-dependencies.
+//!   `UnitFiles::trusting`, `SystemBus::at`), to take the test program for the daemon's own
+//!   caller (`CallerPolicy::trusting`), and a fake core (`testing::FakeBackend`,
+//!   `DaemonInterface::for_tests`). Enabled only from dev-dependencies.
 //! - `dev-unchecked-daemon`: together with debug assertions (both are needed, since packagers can
 //!   turn debug assertions on in a release build), lets [`OwnerCheck::for_this_program`] skip the
 //!   check when [`DEVELOPMENT_VARIABLE`] is `1`. Not a default feature; a shipped program's
@@ -30,12 +33,49 @@
 //!
 //! # The interface, `io.github.dogusp.MyDrive.Daemon1`
 //!
-//! | Member | Kind | Type | Meaning |
-//! | --- | --- | --- | --- |
-//! | `Version` | read-only property, never changes | `s` | the daemon's version, as in its `Cargo.toml` |
+//! DESIGN §15.8 decides what the window needs; this is how it is carried. Records are `a{sv}`
+//! dictionaries and choices snake-case strings ([`types`]), so a later version adds keys and
+//! values without a new interface name; a client reads what it does not know as `Unknown`.
+//! "Any" members answer every admitted caller, "own" members only our own window and CLI
+//! ([`CallerPolicy`]); everything else gets `io.github.dogusp.MyDrive.Error.NotAllowed`.
 //!
-//! The interface carries file names, states and progress, never tokens, pre-authenticated URLs or
-//! file contents. Every argument a method receives is untrusted input.
+//! | Member | Kind | Signature | Who | Meaning |
+//! | --- | --- | --- | --- | --- |
+//! | `Version` | property, constant | `s` | any | the daemon's version, as in its `Cargo.toml` |
+//! | `Providers` | property, constant | `a(ss)` | any | `(id, name)` of the providers: `("onedrive", "OneDrive")` |
+//! | `RedirectUri` | property, constant | `s` | any | the redirect address a user's own client id registers (`http://localhost`) |
+//! | `ListAccounts` | method | `() → aa{sv}` | any | [`types::AccountSummary`] per account, in the order added |
+//! | `AccountStatus` | method | `(s account) → a{sv}` | any | [`types::AccountStatus`] |
+//! | `AccountStorage` | method | `(s account) → a{sv}` | any | [`types::AccountStorage`] |
+//! | `AccountDetails` | method | `(s account) → a{sv}` | any | [`types::AccountDetails`] |
+//! | `CheckNow` | method | `(s account) → ()` | any | check the sign-in and the storage now; ignored while one runs or within 30 s of the last |
+//! | `CheckSecretStore` | method | `() → a{sv}` | any | [`types::SecretStoreState`] |
+//! | `UnlockKeyring` | method | `() → ()` | any | ask the store to unlock (or create) its default keyring; returns at once |
+//! | `BeginSignIn` | method | `(s provider, s client_id) → s id` | own | add an account; `client_id` empty for the built-in one |
+//! | `CancelSignIn` | method | `(s id) → ()` | own | stop a sign-in this connection started |
+//! | `SignInAddress` | method | `(s id) → s` | own | the sign-in page's address, for **Copy sign-in address** |
+//! | `ReauthenticateAccount` | method | `(s account) → s id` | own | sign an account in again, as the same account only |
+//! | `SetClientId` | method | `(s account, s client_id) → s id` | own | sign in again with another client id (empty: built-in); kept only when it succeeds |
+//! | `RenameAccount` | method | `(s account, s name) → s` | own | [`types::RenameResult`] |
+//! | `SignOut` | method | `(s account, s when_store_unreachable) → s id` | own | `refuse` or `defer` ([`types::WhenStoreUnreachable`]) |
+//! | `CancelSignOut` | method | `(s id) → ()` | own | stop a sign-out while its sign-in is not deleted yet |
+//! | `ReportView` | method | `(s account, s page, b focused) → ()` | own | what the window shows ([`types::Page`]); `account` empty for none |
+//! | `AccountsChanged` | signal, to all | `()` | | the list changed: read `ListAccounts` again |
+//! | `AccountChanged` | signal, to all | `(s account)` | | an account's status, storage or details changed |
+//! | `SignInProgress` | signal, to the caller only | `(s id, s step, a{sv} data)` | | [`types::SignInStep`] |
+//! | `SignOutProgress` | signal, to the caller only | `(s id, s step, a{sv} data)` | | [`types::SignOutStep`] |
+//!
+//! Progress signals are sent with the destination set to the connection that started the
+//! operation (a unicast signal): they carry e-mail addresses and Microsoft's messages, which are
+//! own-only. A client subscribes to them before it starts the operation. Ids are 32 hexadecimal
+//! digits ([`types::is_id`]); an operation id belongs to the connection that got it.
+//!
+//! The daemon's errors ([`DaemonError`]): `NotAllowed`, `UnknownAccount`, `UnknownSignIn`,
+//! `UnknownSignOut`, `InvalidArgument`, `Busy`, `Failed`, all under [`ERROR_PREFIX`].
+//!
+//! The interface carries names, states and progress, never tokens, pre-authenticated URLs or
+//! file contents. Every argument a method receives is untrusted input: ids are checked for their
+//! shape, choices parsed, texts bounded before the core sees them.
 //!
 //! # Error names
 //!
@@ -53,21 +93,26 @@
 //! without allowing replacement, so a second daemon gets [`Error::AlreadyRunning`] and no other
 //! program can take the name away while the daemon holds it.
 
+mod caller;
 mod client;
 mod error;
 mod owner;
 mod server;
+#[cfg(feature = "test-support")]
+pub mod testing;
+pub mod types;
 
+pub use caller::{Admitted, CallerPolicy, OWN_PROGRAMS, Refusal};
 pub use client::{
     Activation, CONNECT_TIMEOUT, DaemonClient, DaemonProxy, OwnerStream, Started, connect,
     connect_on, start_daemon, watch_owner,
 };
-pub use error::Error;
+pub use error::{DaemonError, Error};
 pub use owner::{
     CheckedOwner, DEVELOPMENT_VARIABLE, FileDistrust, OwnerCheck, OwnerError, SYSTEM_UNIT_FOLDERS,
     SystemBus, UNIT, UnitFiles, Verification,
 };
-pub use server::{DaemonInterface, Registration, serve};
+pub use server::{About, Backend, BoxFuture, DaemonInterface, Event, Registration, emit, serve};
 
 /// The prefix of the names of the daemon's own D-Bus errors; see "Error names" above.
 pub const ERROR_PREFIX: &str = "io.github.dogusp.MyDrive.Error.";

@@ -164,15 +164,24 @@ impl Problem {
 }
 
 /// Why the owner of the daemon's name is not taken for our daemon: the detail line of the "Not
-/// our service" page (DESIGN §4.5, "The owner check"). Variants with text from outside are made
-/// with the constructors, which cut and escape it; the sentence isolates it, as for [`Problem`].
+/// our service" page (DESIGN §4.5, "The owner check", the table of reasons). Variants with text
+/// from outside are made with the constructors, which cut and escape it; the sentence isolates
+/// it, as for [`Problem`].
+///
+/// Each reason also decides the page's body ([`Distrust::body`]): [`Body::Isnt`] when the check
+/// proved the owner is not our service, [`Body::CouldNotMakeSure`] when the check could not be
+/// made, which is also true of our own daemon on a system the check cannot read.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Distrust {
     /// It runs in another unit than `my-drived.service` (a terminal's scope, a transient unit),
-    /// in none, or as another user.
+    /// in none, from a unit without a file, in a unit unloaded while it was checked, or as
+    /// another user.
     #[error("It wasn't started by your session's systemd as my-drived.service.")]
     NotOurUnit,
+    /// It runs inside `my-drived.service` but is not the unit's main process.
+    #[error("It runs inside my-drived.service but isn't the service's own program.")]
+    NotMainProcess,
     /// The first unit file or drop-in that failed, as systemd named it.
     #[error(
         "Its service file isn't one your system installed, or someone other than root can \
@@ -180,15 +189,74 @@ pub enum Distrust {
         isolate(.0)
     )]
     UntrustedFile(String),
+    /// `my-drived.service` is not active (stopping, reloading, failed): most often our own
+    /// daemon on its way out. Its `ActiveState`, as systemd named it.
+    #[error(
+        "my-drived.service isn't running right now (systemd says {}), so my-drive can't check it.",
+        isolate(.0)
+    )]
+    NotActive(String),
     /// No systemd user manager answers on the session bus.
     #[error("This session has no systemd user manager, so my-drive can't check it.")]
     NoSystemd,
     /// The user manager is older than systemd 253 (no `GetUnitByPIDFD`).
     #[error("Your systemd is older than version 253, so my-drive can't check it.")]
     OldSystemd,
-    /// The check itself failed: systemd's error or silence, no pidfd from the bus.
+    /// The program that answers as the session's systemd is not the user manager the system
+    /// started.
+    #[error(
+        "The program answering as your session's systemd isn't the one your system started, so \
+         my-drive can't trust its answers."
+    )]
+    ManagerNotVouched,
+    /// The bus gives no pidfd for the owner or the user manager.
+    #[error(
+        "Your session's message bus can't name the program safely (that needs dbus 1.15.8 or \
+         dbus-broker 34, and Linux 6.5), so my-drive can't check it."
+    )]
+    NoProcessFd,
+    /// The check did not finish within its bound.
+    #[error("The check didn't finish in time: systemd or the message bus didn't answer.")]
+    TimedOut,
+    /// The system bus could not be reached or failed a question: its error.
+    #[error("my-drive couldn't ask the system's message bus: {}", isolate(.0))]
+    SystemBus(String),
+    /// The checked owner was checked on another connection to the bus.
+    #[error(
+        "my-drive couldn't check it: the check was made on another connection to the message bus."
+    )]
+    OtherBus,
+    /// The check itself failed otherwise: the session bus's or systemd's error, the check's
+    /// own, or the text of a reason added later.
     #[error("my-drive couldn't check it: {}", isolate(.0))]
     CouldNotCheck(String),
+}
+
+/// The body of the "Not our service" page (DESIGN §4.5): which of its two sentences shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Body {
+    /// (A) The check proved the owner is not the installed service.
+    Isnt,
+    /// (B) The check could not be made.
+    CouldNotMakeSure,
+}
+
+impl Body {
+    /// The sentence, exactly as DESIGN §4.5 words it.
+    #[must_use]
+    pub const fn text(self) -> &'static str {
+        match self {
+            Self::Isnt => {
+                "The program answering in its place isn't the my-drive service installed on \
+                 this system, so this window sends it nothing: no sign-in, no settings."
+            }
+            Self::CouldNotMakeSure => {
+                "my-drive couldn't make sure the program answering in its place is the my-drive \
+                 service installed on this system, so this window sends it nothing: no sign-in, \
+                 no settings."
+            }
+        }
+    }
 }
 
 impl Distrust {
@@ -198,10 +266,42 @@ impl Distrust {
         Self::UntrustedFile(from_outside(path))
     }
 
+    /// A [`Distrust::NotActive`] with the unit's state from systemd, cut and escaped.
+    #[must_use]
+    pub fn not_active(state: &str) -> Self {
+        Self::NotActive(from_outside(state))
+    }
+
+    /// A [`Distrust::SystemBus`] with the system bus's error, cut and escaped.
+    #[must_use]
+    pub fn system_bus(detail: &str) -> Self {
+        Self::SystemBus(from_outside(detail))
+    }
+
     /// A [`Distrust::CouldNotCheck`] with what went wrong, cut and escaped.
     #[must_use]
     pub fn could_not_check(detail: &str) -> Self {
         Self::CouldNotCheck(from_outside(detail))
+    }
+
+    /// Which body the page shows for this reason: [`Body::Isnt`] only where the check proved
+    /// the owner is someone else (another unit or user, not the unit's main process, a unit file
+    /// the system did not install); [`Body::CouldNotMakeSure`] for everything else, so a daemon
+    /// the check merely could not read is never accused.
+    #[must_use]
+    pub const fn body(&self) -> Body {
+        match self {
+            Self::NotOurUnit | Self::NotMainProcess | Self::UntrustedFile(_) => Body::Isnt,
+            Self::NotActive(_)
+            | Self::NoSystemd
+            | Self::OldSystemd
+            | Self::ManagerNotVouched
+            | Self::NoProcessFd
+            | Self::TimedOut
+            | Self::SystemBus(_)
+            | Self::OtherBus
+            | Self::CouldNotCheck(_) => Body::CouldNotMakeSure,
+        }
     }
 }
 
@@ -1240,11 +1340,66 @@ mod tests {
     fn any_distrust() -> impl Strategy<Value = Distrust> {
         prop_oneof![
             Just(Distrust::NotOurUnit),
+            Just(Distrust::NotMainProcess),
             Just(Distrust::NoSystemd),
             Just(Distrust::OldSystemd),
+            Just(Distrust::ManagerNotVouched),
+            Just(Distrust::NoProcessFd),
+            Just(Distrust::TimedOut),
+            Just(Distrust::OtherBus),
             ".*".prop_map(|path| Distrust::untrusted_file(&path)),
+            ".*".prop_map(|state| Distrust::not_active(&state)),
+            ".*".prop_map(|detail| Distrust::system_bus(&detail)),
             ".*".prop_map(|detail| Distrust::could_not_check(&detail)),
         ]
+    }
+
+    proptest! {
+        /// Whatever text systemd or a bus sends, a reason's line holds exactly our isolates
+        /// around it (none when it carries no text), and its body is A only for what the check
+        /// proved.
+        #[test]
+        fn every_reason_reads_safely_with_its_body(distrust in any_distrust()) {
+            let line = Problem::NotOurs(distrust.clone()).to_string();
+            let isolates: Vec<char> = line
+                .chars()
+                .filter(|c| crate::text::is_escaped(*c))
+                .collect();
+            let carries_text = matches!(
+                distrust,
+                Distrust::UntrustedFile(_)
+                    | Distrust::NotActive(_)
+                    | Distrust::SystemBus(_)
+                    | Distrust::CouldNotCheck(_)
+            );
+            if carries_text {
+                prop_assert_eq!(isolates, vec!['\u{2068}', '\u{2069}']);
+            } else {
+                prop_assert!(isolates.is_empty(), "{:?}", line);
+            }
+            prop_assert!(line.chars().count() < 4_300);
+            let proved = matches!(
+                distrust,
+                Distrust::NotOurUnit | Distrust::NotMainProcess | Distrust::UntrustedFile(_)
+            );
+            prop_assert_eq!(distrust.body() == Body::Isnt, proved);
+        }
+    }
+
+    /// The two bodies, word for word (DESIGN §4.5).
+    #[test]
+    fn the_two_bodies_read_as_designed() {
+        assert_eq!(
+            Body::Isnt.text(),
+            "The program answering in its place isn't the my-drive service installed on this \
+             system, so this window sends it nothing: no sign-in, no settings."
+        );
+        assert_eq!(
+            Body::CouldNotMakeSure.text(),
+            "my-drive couldn't make sure the program answering in its place is the my-drive \
+             service installed on this system, so this window sends it nothing: no sign-in, no \
+             settings."
+        );
     }
 
     fn any_input() -> impl Strategy<Value = Input> {

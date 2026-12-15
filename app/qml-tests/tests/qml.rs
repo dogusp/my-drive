@@ -114,6 +114,22 @@ impl Listener {
     }
 }
 
+/// A state home for the window (`XDG_STATE_HOME`) holding the `window.toml` that `tst_main.qml`
+/// expects the real `WindowMemory` to read: 700×500, not maximised. The tests never read or
+/// write the user's own.
+fn state_home() -> std::io::Result<tempfile::TempDir> {
+    let home = tempfile::Builder::new()
+        .prefix("my-drive-qml-tests-state-")
+        .tempdir()?;
+    let folder = home.path().join("my-drive");
+    std::fs::create_dir(&folder)?;
+    std::fs::write(
+        folder.join("window.toml"),
+        "width = 700\nheight = 500\nmaximized = false\n",
+    )?;
+    Ok(home)
+}
+
 /// Makes the folder of [`my_drive_qml_tests::GUARD_FOLDER`].
 fn guard_folders() -> std::io::Result<tempfile::TempDir> {
     use my_drive_qml_tests::{ALLOWED_COMPONENT, LOCAL_COMPONENT, LOCAL_IMAGE};
@@ -281,9 +297,17 @@ fn run_on_private_bus() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let state = match state_home() {
+        Ok(state) => state,
+        Err(error) => {
+            eprintln!("cannot make the window's state folder for the tests: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let ran = bus
         .command(program)
         .env(CHILD, "1")
+        .env("XDG_STATE_HOME", state.path())
         .env(my_drive_qml_tests::LISTENER, &listener.url)
         .env(my_drive_qml_tests::GUARD_FOLDER, guard.path())
         .env(

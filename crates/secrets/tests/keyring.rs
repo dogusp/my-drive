@@ -593,7 +593,15 @@ async fn no_keyring_is_created_at_the_prompt() {
             .await,
         Err(Error::NoKeyring)
     ));
-    assert_eq!(read_text(&store, "acc").await, None);
+    // With no keyring open, "nothing found" is not "no sign-in": the keyring may be closed.
+    assert!(matches!(
+        store.read(&account("acc")).await,
+        Err(Error::NoKeyring)
+    ));
+    assert!(matches!(
+        store.delete(&account("acc"), pending()).await,
+        Err(Error::NoKeyring)
+    ));
 
     assert_eq!(
         store.unlock(pending()).await.unwrap(),

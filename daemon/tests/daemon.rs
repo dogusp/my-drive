@@ -46,6 +46,14 @@ impl Daemon {
         if !command.get_envs().any(|(name, _)| name == "MY_DRIVE_LOG") {
             command.env_remove("MY_DRIVE_LOG");
         }
+        // Never the user's own state folder, whatever bus the daemon is on: a folder under the
+        // build's temporary folder that this daemon would make only after owning its name.
+        if !command.get_envs().any(|(name, _)| name == "XDG_STATE_HOME") {
+            command.env(
+                "XDG_STATE_HOME",
+                std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("daemon-tests-state"),
+            );
+        }
         let child = command
             .env_remove("JOURNAL_STREAM")
             .stdin(Stdio::null())
@@ -249,6 +257,7 @@ async fn without_a_session_bus_it_fails_with_a_clear_message() {
     let child = std::process::Command::new(DAEMON)
         .env("DBUS_SESSION_BUS_ADDRESS", address)
         .env("XDG_RUNTIME_DIR", empty.path())
+        .env("XDG_STATE_HOME", empty.path())
         .env_remove("JOURNAL_STREAM")
         .env_remove("MY_DRIVE_LOG")
         .stdin(Stdio::null())

@@ -11,6 +11,21 @@ generator of the third-party licence notices. The packages themselves are built 
 
 The daemon itself is installed as `/usr/bin/my-drived`.
 
+## The window's Qt dependency
+
+The window uses Qt's QPA interface, which is stable only within one Qt minor version
+(ARCHITECTURE §9, DESIGN §4.1). Native packages therefore pin the Qt they were built against, the
+way distributions handle every user of Qt's private API, and are rebuilt when Qt changes:
+
+| Package | Dependency |
+| --- | --- |
+| Fedora `.rpm` | `Requires: qt6-qtbase%{?_isa} = %{_qt6_version}` |
+| Debian and Ubuntu `.deb` | `Depends: qt6-base-private-abi (= <Qt version built against>)`, the virtual package `libqt6core6t64` provides (Debian 13: `qt6-base-private-abi (= 6.8.2)`) |
+| Flatpak | none: the KDE runtime pins Qt |
+
+The Qt must be built with both Wayland and X11 support; the build stops otherwise (Debian's and
+Fedora's are).
+
 ## The window in the application menu
 
 The desktop file id is `io.github.dogusp.MyDrive`: the app id, which is also the Flatpak's id and
@@ -21,7 +36,7 @@ of the same name; without one, KWin and GNOME Shell show a generic icon. The win
 
 | File | What it is | Native packages | Flatpak |
 | --- | --- | --- | --- |
-| `desktop/io.github.dogusp.MyDrive.desktop` | The desktop entry: name, plain-English description, `Exec=my-drive`, icon, categories `Network;FileTransfer;`, search keywords, `StartupNotify`, `SingleMainWindow` (one window, so no "New window" action). Not `DBusActivatable` yet: in M0 the window does not export `org.freedesktop.Application`, so desktops start it through `Exec` | `/usr/share/applications/io.github.dogusp.MyDrive.desktop` | `/app/share/applications/io.github.dogusp.MyDrive.desktop` |
+| `desktop/io.github.dogusp.MyDrive.desktop` | The desktop entry: name, plain-English description, `Exec=my-drive`, icon, categories `Network;FileTransfer;`, search keywords, `StartupNotify`, `SingleMainWindow` (one window, so no "New window" action). Not `DBusActivatable`: the open window serves `org.freedesktop.Application` (single instance, DESIGN §4.1) but the bus never starts it, so every desktop starts it through `Exec` and a second start hands over to the open window | `/usr/share/applications/io.github.dogusp.MyDrive.desktop` | `/app/share/applications/io.github.dogusp.MyDrive.desktop` |
 | `icons/io.github.dogusp.MyDrive.svg` | The app icon, 128×128 scalable SVG drawn for this project: a white folder with two blue arrows going round, on a tile in the accent blue (docs/DESIGN.md §3.1). Plain shapes and one gradient, no embedded images or external references; it stays legible at 16 px | `/usr/share/icons/hicolor/scalable/apps/io.github.dogusp.MyDrive.svg` | `/app/share/icons/hicolor/scalable/apps/io.github.dogusp.MyDrive.svg` |
 | `icons/io.github.dogusp.MyDrive-symbolic.svg` | The symbolic icon, 16×16, one colour: the same folder with the arrows cut out. Filled shapes only, painted with `currentColor` under the `ColorScheme-Text` class, so GTK and KDE both recolour it to the panel's text colour | `/usr/share/icons/hicolor/symbolic/apps/io.github.dogusp.MyDrive-symbolic.svg` | `/app/share/icons/hicolor/symbolic/apps/io.github.dogusp.MyDrive-symbolic.svg` |
 
@@ -46,6 +61,12 @@ compiled into the window. The fonts' and icons' own licence files
 `THIRD-PARTY-LICENSES` word for word, so they are not installed separately. The file is generated
 by `licenses/generate.py` and committed (the `release` skill says why, docs/DEVELOPMENT.md how to
 regenerate it), so package builds only copy it.
+
+The source tree also holds test-only MIT material that no package installs, each file carrying
+its own notice: `crates/onedrive/src/quickxor_reference.rs` (Microsoft's QuickXorHash sample,
+ported) and `crates/onedrive/tests/fixtures/quickxor/rclone-vectors.txt` (rclone's test
+vectors); a distribution's copyright file that covers the source package (such as
+`debian/copyright`) must list both with their copyright holders and licence.
 
 | File | What it is | Installed by every package as |
 | --- | --- | --- |

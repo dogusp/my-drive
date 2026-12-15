@@ -1,0 +1,26 @@
+# The fuzz target of my-drive-core (`cargo fuzz`, nightly). Its own workspace, outside the
+# project's: `cargo test --workspace` never builds it, and libfuzzer-sys never enters the
+# dependency graph that cargo-deny and THIRD-PARTY-LICENSES cover. How to run it: README.md.
+[package]
+name = "my-drive-core-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+my-drive-core = { path = "..", features = ["fuzzing"] }
+
+[[bin]]
+name = "account_file"
+path = "fuzz_targets/account_file.rs"
+test = false
+doc = false
+bench = false

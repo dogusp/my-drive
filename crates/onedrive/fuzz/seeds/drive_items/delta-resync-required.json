@@ -1,0 +1,11 @@
+{
+  "error": {
+    "code": "resyncRequired",
+    "message": "Resync is required.",
+    "innerError": {
+      "date": "2026-12-15T10:00:00",
+      "request-id": "00000000-1111-2222-3333-444444444444",
+      "client-request-id": "00000000-1111-2222-3333-444444444444"
+    }
+  }
+}

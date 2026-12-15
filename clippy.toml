@@ -4,7 +4,7 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-print-in-tests = true
 # Product names written as they are spelt, not as code (`..` keeps clippy's own list).
-doc-valid-idents = ["OneDrive", "SharePoint", "OpenID", "OpenURI", "KWallet", "KWalletManager", "KeePassXC", "RustCrypto", ".."]
+doc-valid-idents = ["OneDrive", "SharePoint", "OpenID", "OpenURI", "KWallet", "KWalletManager", "KeePassXC", "RustCrypto", "SELinux", "AppArmor", "NetworkManager", ".."]
 # Calls to the daemon go through `DaemonClient`, which addresses the owner the owner check passed
 # (ARCHITECTURE §4); a `DaemonProxy` made by hand would call whoever owns the name. Only
 # `DaemonClient::proxy` and the tests of the interface itself make one, each with an

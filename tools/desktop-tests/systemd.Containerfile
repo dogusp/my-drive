@@ -11,9 +11,11 @@ FROM registry.fedoraproject.org/fedora:${FEDORA_RELEASE}
 # - systemd, systemd-pam, dbus-broker: the init system, the user manager (pam_systemd gives it
 #   its runtime folder) and the session bus of a Fedora login.
 # - qt6-qtbase-gui, qt6-qtdeclarative: the window's Qt, run offscreen; a font for its text.
+# - gnome-keyring: a Secret Service the session bus starts on demand, so the checks see the
+#   sandboxed daemon reach it (no keyring is made: nothing is stored).
 # - python3: the checks.
 RUN dnf --assumeyes --setopt=install_weak_deps=False install \
-        systemd systemd-pam dbus-broker dbus-tools \
+        systemd systemd-pam dbus-broker dbus-tools gnome-keyring \
         qt6-qtbase-gui qt6-qtdeclarative mesa-dri-drivers mesa-libEGL google-noto-sans-fonts \
         python3 procps-ng util-linux \
     && dnf clean all

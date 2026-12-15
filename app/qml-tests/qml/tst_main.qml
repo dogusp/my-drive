@@ -20,6 +20,7 @@ TestCase {
             property string appVersion: "1.0.0"
             property string daemonVersion: ""
             property string problem: ""
+            property string body: ""
             property bool busy: false
             property int startRequests: 0
 
@@ -33,6 +34,39 @@ TestCase {
         id: mainComponent
 
         Main {}
+    }
+
+    // Stands in for WindowMemory: the size the window opens with, and what it hears.
+    Component {
+        id: fakeMemoryComponent
+
+        QtObject {
+            property int width: 900
+            property int height: 650
+            property bool maximized: false
+            property var reports: []
+            property int screenChanges: 0
+            property int shownCalls: 0
+
+            function report(width, height, visibility) {
+                reports = reports.concat([[width, height, visibility]])
+            }
+
+            function screenChanged() {
+                screenChanges += 1
+            }
+
+            function shown() {
+                shownCalls += 1
+            }
+        }
+    }
+
+    // The real one; the test runner gives it a state folder holding 700×500, not maximised.
+    Component {
+        id: realMemoryComponent
+
+        WindowMemory {}
     }
 
     // The real link to the daemon, as App.qml gives the window.
@@ -70,6 +104,78 @@ TestCase {
         compare(window.height, 600)
         compare(window.minimumWidth, 640)
         compare(window.minimumHeight, 480)
+    }
+
+    function test_the_window_opens_with_the_remembered_size() {
+        const fake = createTemporaryObject(fakeComponent, testCase)
+        const memory = createTemporaryObject(fakeMemoryComponent, testCase)
+        const window = shown(createTemporaryObject(mainComponent, testCase,
+                                                   { status: fake, memory: memory }))
+        compare(window.width, 900)
+        compare(window.height, 650)
+        compare(window.visibility, Window.Windowed)
+        // Every change of size or state is reported, with the window's visibility.
+        window.width = 1000
+        tryVerify(() => memory.reports.some(r => r[0] === 1000 && r[1] === window.height
+                                                 && r[2] === Window.Windowed))
+        window.height = 700
+        tryVerify(() => memory.reports.some(r => r[0] === 1000 && r[1] === 700))
+        const before = memory.reports.length
+        window.showMinimized()
+        tryVerify(() => memory.reports.length > before
+                        && memory.reports[memory.reports.length - 1][2] === Window.Minimized)
+    }
+
+    // The memory hears once that the first frame was shown, however many frames follow.
+    function test_the_first_frame_is_reported_once() {
+        const fake = createTemporaryObject(fakeComponent, testCase)
+        const memory = createTemporaryObject(fakeMemoryComponent, testCase)
+        const window = shown(createTemporaryObject(mainComponent, testCase,
+                                                   { status: fake, memory: memory }))
+        tryCompare(memory, "shownCalls", 1)
+        window.width = 950
+        waitForRendering(window.contentItem)
+        window.width = 960
+        waitForRendering(window.contentItem)
+        compare(memory.shownCalls, 1)
+    }
+
+    // A size fitted again for another screen reaches the window.
+    function test_a_refitted_size_resizes_the_window() {
+        const fake = createTemporaryObject(fakeComponent, testCase)
+        const memory = createTemporaryObject(fakeMemoryComponent, testCase)
+        const window = shown(createTemporaryObject(mainComponent, testCase,
+                                                   { status: fake, memory: memory }))
+        memory.width = 760
+        memory.height = 560
+        tryCompare(window, "width", 760)
+        tryCompare(window, "height", 560)
+    }
+
+    function test_a_window_remembered_maximised_opens_maximised() {
+        const fake = createTemporaryObject(fakeComponent, testCase)
+        const memory = createTemporaryObject(fakeMemoryComponent, testCase, { maximized: true })
+        const window = shown(createTemporaryObject(mainComponent, testCase,
+                                                   { status: fake, memory: memory }))
+        tryCompare(window, "visibility", Window.Maximized)
+        verify(memory.reports.some(r => r[2] === Window.Maximized))
+    }
+
+    function test_the_real_memory_reads_the_state_file() {
+        const memory = createTemporaryObject(realMemoryComponent, testCase)
+        compare(memory.width, 700)
+        compare(memory.height, 500)
+        compare(memory.maximized, false)
+        const fake = createTemporaryObject(fakeComponent, testCase)
+        const window = shown(createTemporaryObject(mainComponent, testCase,
+                                                   { status: fake, memory: memory }))
+        compare(window.width, 700)
+        compare(window.height, 500)
+        compare(window.visibility, Window.Windowed)
+        // The remembered size fits this screen: on it, nothing is refitted.
+        memory.screenChanged()
+        compare(memory.width, 700)
+        compare(memory.height, 500)
     }
 
     function test_each_state_shows_its_page() {
@@ -119,11 +225,26 @@ TestCase {
         verify(retry.busy)
         fake.busy = false
 
-        // The owner of the daemon's name failed the owner check (DESIGN §4.5).
+        // The owner of the daemon's name failed the owner check (DESIGN §4.5): the page shows
+        // the body the link gives, and follows it when the reason changes.
+        const isnt = "The program answering in its place isn't the my-drive service installed "
+                     + "on this system, so this window sends it nothing: no sign-in, no settings."
         fake.problem = "It wasn't started by your session's systemd as my-drived.service."
+        fake.body = isnt
         fake.phase = DaemonStatus.NotOurService
         tryVerify(() => window.contentItem.children[0].item?.Accessible.name
                   === "my-drive can't trust its background service")
+        compare(window.contentItem.children[0].item.body, isnt)
+        compare(window.contentItem.children[0].item.Accessible.description, isnt + " "
+                + "It wasn't started by your session's systemd as my-drived.service.")
+        const couldNot = "my-drive couldn't make sure the program answering in its place is the "
+                         + "my-drive service installed on this system, so this window sends it "
+                         + "nothing: no sign-in, no settings."
+        fake.body = couldNot
+        fake.problem = "The check didn't finish in time: systemd or the message bus didn't answer."
+        compare(window.contentItem.children[0].item.body, couldNot)
+        fake.body = isnt
+        fake.problem = "It wasn't started by your session's systemd as my-drived.service."
         const check = pageText(window, "tryAgain")
         compare(check.text, "Try again")
         tryVerify(() => check.activeFocus)

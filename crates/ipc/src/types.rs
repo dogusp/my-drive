@@ -1,0 +1,814 @@
+//! The values the daemon's interface carries, shared by the daemon and its clients.
+//!
+//! Choices are D-Bus strings (`s`) in snake case, never numbers, so a client can log and compare
+//! them; a value a client does not know (a newer daemon) reads as the `Unknown` variant instead
+//! of failing the whole answer. Records whose fields vary by case (an account's status, a sign-in
+//! error) are dictionaries (`a{sv}`, as the portals and NetworkManager use them), so a later
+//! version can add a key without a new interface name; a key that is absent is `None`.
+//!
+//! Nothing here holds a token, a pre-authenticated address or file contents (ARCHITECTURE §4).
+
+use serde::{Deserialize, Serialize};
+use zbus::{DeserializeDict, SerializeDict, Type};
+
+/// The one provider in phase 1.
+pub const PROVIDER_ONEDRIVE: &str = "onedrive";
+
+/// The provider's name as the window shows it.
+pub const PROVIDER_ONEDRIVE_NAME: &str = "OneDrive";
+
+/// The longest account id, sign-in id or sign-out id the daemon hands out or accepts, in bytes.
+pub const ID_MAX: usize = 64;
+
+/// Whether `id` has the shape of an id the daemon hands out (accounts, sign-ins, sign-outs): 32
+/// lowercase hexadecimal digits, a random 128-bit value. Anything else is refused before it is
+/// looked up, so no text from a caller reaches a log or a map unchecked.
+#[must_use]
+pub fn is_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Personal or work or school.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[zbus(signature = "s")]
+#[serde(rename_all = "snake_case")]
+pub enum AccountKind {
+    /// A personal Microsoft account.
+    Personal,
+    /// A work or school account of an organisation.
+    Work,
+    /// A kind this version does not know (sent by a newer daemon).
+    #[serde(other)]
+    Unknown,
+}
+
+/// The state an account is in, as the sidebar and the account page show it (DESIGN §5.2,
+/// §15.4, §15.5). When several hold, the daemon sends the one DESIGN §5.2 puts first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[zbus(signature = "s")]
+#[serde(rename_all = "snake_case")]
+pub enum AccountState {
+    /// Signed in, no folder chosen yet ("Setup not finished"; in M1 "Not syncing yet").
+    SetupNotFinished,
+    /// The account's saved sign-in cannot be used: Microsoft ended it or refuses it, it belongs
+    /// to another account, or it is gone from the password store; [`StatusReason`] says which.
+    SignedOut,
+    /// The keyring is locked, or the password store shows no keyring at all.
+    KeyringLocked,
+    /// The password store is missing, not answering or cannot encrypt; [`StatusReason`] says
+    /// which.
+    SecretStoreMissing,
+    /// The password store has keyrings but none is the default.
+    NoDefaultKeyring,
+    /// The same person's OneDrive was replaced by another drive. Only for an account with a
+    /// folder: an account without one takes the new drive without asking (DESIGN §5.2), so M1
+    /// never sends it.
+    DriveReplaced,
+    /// A state this version does not know (sent by a newer daemon).
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why an account is in its state, for the states that have more than one cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[zbus(signature = "s")]
+#[serde(rename_all = "snake_case")]
+pub enum StatusReason {
+    /// [`AccountState::SignedOut`]: Microsoft ended the sign-in (expired, revoked, password
+    /// changed, consent withdrawn).
+    Ended,
+    /// [`AccountState::SignedOut`]: the saved sign-in belongs to another account; it is not
+    /// used again.
+    AccountMismatch,
+    /// [`AccountState::SignedOut`]: the password store answers but holds no sign-in for the
+    /// account (deleted there, or kept in a keyring that is no longer the default). Not kept
+    /// across restarts: it may come back with its keyring.
+    Missing,
+    /// [`AccountState::SignedOut`]: the organisation now requires its administrator to approve
+    /// the app (`admin_consent_required`).
+    AdminConsentRequired,
+    /// [`AccountState::SignedOut`]: a policy of the organisation blocks the sign-in
+    /// (`blocked_by_policy`).
+    BlockedByPolicy,
+    /// [`AccountState::SignedOut`]: the sign-in no longer grants a permission my-drive needs
+    /// (`permissions_not_granted`).
+    PermissionsNotGranted,
+    /// [`AccountState::SignedOut`]: Microsoft refuses the app registration the sign-in was
+    /// issued to (`invalid_client`, `unauthorized_client`: a user's own client ID deleted or
+    /// changed), or answers the refresh with another lasting error.
+    ClientRefused,
+    /// [`AccountState::SecretStoreMissing`]: no Secret Service runs and none can be started.
+    NotRunning,
+    /// [`AccountState::SecretStoreMissing`]: it went away, did not answer in time, refused or
+    /// broke the protocol.
+    NotAnswering,
+    /// [`AccountState::SecretStoreMissing`]: it takes only unencrypted sessions.
+    NoEncryption,
+    /// A reason this version does not know (sent by a newer daemon).
+    #[serde(other)]
+    Unknown,
+}
+
+/// One account in the sidebar's order: `ListAccounts`' answer (DESIGN §7.8, §15.8).
+#[derive(Debug, Clone, PartialEq, Eq, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}")]
+pub struct AccountSummary {
+    /// The account's id: 32 hexadecimal digits, never reused.
+    pub id: String,
+    /// The name the user sees ("Personal", the organisation's name), 1 to 64 characters.
+    pub name: String,
+    /// The provider's id ([`PROVIDER_ONEDRIVE`]).
+    pub provider: String,
+    /// Personal or work or school.
+    pub kind: AccountKind,
+    /// The e-mail address (or user principal name) Microsoft gives for the account.
+    pub email: String,
+    /// The account's state.
+    pub state: AccountState,
+    /// Whether the folder step is done; always false in M1.
+    pub setup_finished: bool,
+}
+
+/// What the account page's status header shows: `AccountStatus`' answer (DESIGN §5.4, §15.8).
+#[derive(Debug, Clone, PartialEq, Eq, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}")]
+pub struct AccountStatus {
+    /// The state.
+    pub state: AccountState,
+    /// Why, for [`AccountState::SignedOut`] and [`AccountState::SecretStoreMissing`].
+    pub reason: Option<StatusReason>,
+    /// The account's e-mail address, for the detail line ("Microsoft ended the sign-in for
+    /// {email}").
+    pub email: String,
+}
+
+/// How full the account's OneDrive is, decided by the daemon (DESIGN §5.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[zbus(signature = "s")]
+#[serde(rename_all = "snake_case")]
+pub enum StorageLevel {
+    /// Under 90 % used.
+    Normal,
+    /// 90 % or more used, or Microsoft says `nearing` or `critical`.
+    NearlyFull,
+    /// Nothing left and not over, or Microsoft says `exceeded` while used is at most the total.
+    Full,
+    /// More used than the total.
+    Over,
+    /// Microsoft gives no total, or 0.
+    NoLimit,
+    /// A level this version does not know (sent by a newer daemon).
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why the last storage check failed or cannot run (DESIGN §5.5, "Reasons").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[zbus(signature = "s")]
+#[serde(rename_all = "snake_case")]
+pub enum StorageError {
+    /// Microsoft could not be reached.
+    Offline,
+    /// Microsoft asked to wait; the daemon tries again by itself.
+    Throttled,
+    /// Microsoft answered with an error, or an answer that could not be read.
+    Provider,
+    /// The account is signed out.
+    NeedsSignIn,
+    /// The keyring is locked.
+    KeyringLocked,
+    /// The password store is missing, not answering or cannot encrypt.
+    NoSecretStore,
+    /// The password store has no default keyring.
+    NoDefaultKeyring,
+    /// The OneDrive was replaced (accounts with a folder only; never in M1).
+    DriveReplaced,
+    /// A reason this version does not know (sent by a newer daemon).
+    #[serde(other)]
+    Unknown,
+}
+
+/// The Storage card: `AccountStorage`' answer (DESIGN §5.4, §5.5).
+#[derive(Debug, Clone, PartialEq, Eq, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}")]
+pub struct AccountStorage {
+    /// Bytes used, including the recycle bin; absent when the storage was never checked.
+    pub used: Option<u64>,
+    /// The drive's size in bytes; absent when Microsoft reports none.
+    pub total: Option<u64>,
+    /// How full it is.
+    pub level: StorageLevel,
+    /// When the last check succeeded, in seconds since 1970 (UTC).
+    pub updated_at: Option<i64>,
+    /// Whether a check runs now.
+    pub checking: bool,
+    /// Why the last check failed or cannot run; absent when it succeeded.
+    pub last_error: Option<StorageError>,
+}
+
+/// What Settings › Accounts shows besides the name and the storage: `AccountDetails`' answer
+/// (DESIGN §9.7, §15.8). No folder fields in M1.
+#[derive(Debug, Clone, PartialEq, Eq, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}")]
+pub struct AccountDetails {
+    /// The client (application) id the account signs in with, `xxxxxxxx-xxxx-…`.
+    pub client_id: String,
+    /// Whether it is my-drive's built-in one; otherwise the user's own.
+    pub builtin_client_id: bool,
+}
+
+/// What the password store can do right now (`CheckSecretStore`, DESIGN §7.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[zbus(signature = "s")]
+#[serde(rename_all = "snake_case")]
+pub enum SecretStoreAvailability {
+    /// It runs, its default keyring is unlocked.
+    Available,
+    /// The default keyring, or an item that may be ours, is locked.
+    Locked,
+    /// It shows no keyring at all; the daemon asks it to create one when a sign-in needs it.
+    NoKeyring,
+    /// It has keyrings but none is the default.
+    NoDefaultKeyring,
+    /// It is missing, not answering or cannot encrypt; the reason says which.
+    Missing,
+    /// A value this version does not know (sent by a newer daemon).
+    #[serde(other)]
+    Unknown,
+}
+
+/// `CheckSecretStore`' answer.
+#[derive(Debug, Clone, PartialEq, Eq, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}")]
+pub struct SecretStoreState {
+    /// What the store can do.
+    pub state: SecretStoreAvailability,
+    /// For [`SecretStoreAvailability::Missing`]: [`StatusReason::NotRunning`],
+    /// [`StatusReason::NotAnswering`] or [`StatusReason::NoEncryption`].
+    pub reason: Option<StatusReason>,
+}
+
+/// The pages of the window `ReportView` names (DESIGN §4.5, §15.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[zbus(signature = "s")]
+#[serde(rename_all = "snake_case")]
+pub enum Page {
+    /// The welcome page.
+    Welcome,
+    /// The add-account flow.
+    AddAccount,
+    /// An account's page.
+    Account,
+    /// Settings.
+    Settings,
+}
+
+/// What `SignOut` does when the password store cannot delete the sign-in (DESIGN §9.4, §9.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[zbus(signature = "s")]
+#[serde(rename_all = "snake_case")]
+pub enum WhenStoreUnreachable {
+    /// Change nothing and say why: the dialog offers **Try again** and **Remove anyway**.
+    Refuse,
+    /// **Remove anyway**: remove the account now and delete its sign-in the next time the store
+    /// answers.
+    Defer,
+}
+
+/// The stable codes of sign-in errors (DESIGN §7.3, "Which row shows"). A window must accept
+/// codes it does not know: a newer daemon may send one.
+pub mod codes {
+    /// The password store is missing, not answering or cannot encrypt (`reason` says which).
+    pub const NO_SECRET_STORE: &str = "no_secret_store";
+    /// The user dismissed the unlock prompt, or the keyring stayed locked.
+    pub const KEYRING_STILL_LOCKED: &str = "keyring_still_locked";
+    /// The user closed the store's window that would create a keyring.
+    pub const NO_KEYRING_OPEN: &str = "no_keyring_open";
+    /// The store has keyrings but none is the default.
+    pub const NO_DEFAULT_KEYRING: &str = "no_default_keyring";
+    /// The organisation must approve my-drive.
+    pub const ADMIN_CONSENT_REQUIRED: &str = "admin_consent_required";
+    /// The organisation's policy blocked the sign-in.
+    pub const BLOCKED_BY_POLICY: &str = "blocked_by_policy";
+    /// The user cancelled on Microsoft's page.
+    pub const CANCELLED_BY_USER: &str = "cancelled_by_user";
+    /// The sign-in page waited 10 minutes.
+    pub const TIMED_OUT: &str = "timed_out";
+    /// Microsoft could not be reached.
+    pub const OFFLINE: &str = "offline";
+    /// Microsoft asked to wait longer than the daemon waits by itself.
+    pub const THROTTLED: &str = "throttled";
+    /// The sign-in did not grant every permission.
+    pub const PERMISSIONS_NOT_GRANTED: &str = "permissions_not_granted";
+    /// The account is already added.
+    pub const ALREADY_ADDED: &str = "already_added";
+    /// Signing in again as another account.
+    pub const DIFFERENT_ACCOUNT: &str = "different_account";
+    /// A work or school account without a OneDrive yet.
+    pub const NO_DRIVE: &str = "no_drive";
+    /// Microsoft's answer could not be read.
+    pub const INVALID_RESPONSE: &str = "invalid_response";
+    /// Something on this computer failed.
+    pub const LOCAL_FAILURE: &str = "local_failure";
+    /// Microsoft answered with an error not singled out.
+    pub const PROVIDER_ERROR: &str = "provider_error";
+    /// The attempt was cancelled here (`CancelSignIn`, the window closed, the daemon stopping).
+    pub const ABORTED: &str = "aborted";
+}
+
+/// Why a sign-in failed, sent as `{code, details, …}` (DESIGN §7.3, §7.8): `code` picks the
+/// window's row, `details` is the plain text behind **Show details**, whose first line is always
+/// "my-drive error: {code}". The other keys are present only for the codes that carry them.
+#[derive(Debug, Clone, PartialEq, Eq, Default, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}")]
+pub struct SignInError {
+    /// One of [`codes`], or a code a newer daemon added.
+    pub code: String,
+    /// Plain text for **Show details**; text from Microsoft is shown as plain text.
+    pub details: String,
+    /// `no_secret_store`: [`StatusReason::NotRunning`], [`StatusReason::NotAnswering`] or
+    /// [`StatusReason::NoEncryption`].
+    pub reason: Option<StatusReason>,
+    /// `admin_consent_required`: the organisation's name, from a structured field only.
+    pub organisation: Option<String>,
+    /// `admin_consent_required`: the address built from fixed parts and validated GUIDs.
+    pub admin_consent_address: Option<String>,
+    /// `throttled`: when Microsoft's wait ends, in seconds since 1970, when it gave one.
+    pub retry_at: Option<i64>,
+    /// `permissions_not_granted`: the missing scopes (`Files.ReadWrite.All`, `User.Read`).
+    pub missing: Option<Vec<String>>,
+    /// `already_added`: the id of the account that is already added (DESIGN §15.8's
+    /// `account_id`).
+    pub account_id: Option<String>,
+    /// `different_account`: the e-mail address of the account that signed in instead.
+    pub other_email: Option<String>,
+    /// `no_drive`: the account's e-mail address.
+    pub email: Option<String>,
+}
+
+/// A step of a sign-in, as `SignInProgress` sends it (DESIGN §7.8, §15.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignInStep {
+    /// Checking the password store before the browser opens.
+    CheckingStore,
+    /// The keyring is locked; the store's own unlock window is open ("Unlock your keyring").
+    WaitingForKeyring,
+    /// The store has no keyring; it was asked to create one ("Set up your keyring").
+    CreatingKeyring,
+    /// A sign-in page on `host` opened in the browser.
+    BrowserOpened {
+        /// The page's host, `login.microsoftonline.com`.
+        host: String,
+    },
+    /// No browser could be opened: the window offers the address to copy (`SignInAddress`).
+    BrowserFailed,
+    /// Signed in: the account exists (added or signed in again).
+    Succeeded {
+        /// Its id.
+        account: String,
+    },
+    /// The attempt ended without a sign-in.
+    Failed(SignInError),
+    /// A step this version does not know (sent by a newer daemon); the name it had.
+    Unknown(String),
+}
+
+/// The keys `SignInProgress` sends with a step: `host` for `browser_opened`, `account_id` for
+/// `succeeded`, the [`SignInError`] keys for `failed` (DESIGN §15.8).
+#[derive(Debug, Clone, PartialEq, Eq, Default, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}")]
+pub struct StepData {
+    /// `browser_opened`: the page's host.
+    pub host: Option<String>,
+    /// `succeeded`: the account's id; `failed` with `already_added`: the account already added
+    /// ([`SignInError::account_id`]).
+    pub account_id: Option<String>,
+    /// `failed`: [`SignInError::code`].
+    pub code: Option<String>,
+    /// `failed`: [`SignInError::details`].
+    pub details: Option<String>,
+    /// `failed`: [`SignInError::reason`].
+    pub reason: Option<StatusReason>,
+    /// `failed`: [`SignInError::organisation`].
+    pub organisation: Option<String>,
+    /// `failed`: [`SignInError::admin_consent_address`].
+    pub admin_consent_address: Option<String>,
+    /// `failed`: [`SignInError::retry_at`].
+    pub retry_at: Option<i64>,
+    /// `failed`: [`SignInError::missing`].
+    pub missing: Option<Vec<String>>,
+    /// `failed`: [`SignInError::other_email`].
+    pub other_email: Option<String>,
+    /// `failed`: [`SignInError::email`].
+    pub email: Option<String>,
+}
+
+impl SignInStep {
+    /// The step's name on the bus and its data.
+    #[must_use]
+    pub fn to_wire(&self) -> (String, StepData) {
+        let name = |text: &str| text.to_owned();
+        match self {
+            Self::CheckingStore => (name("checking_store"), StepData::default()),
+            Self::WaitingForKeyring => (name("waiting_for_keyring"), StepData::default()),
+            Self::CreatingKeyring => (name("creating_keyring"), StepData::default()),
+            Self::BrowserOpened { host } => (
+                name("browser_opened"),
+                StepData {
+                    host: Some(host.clone()),
+                    ..StepData::default()
+                },
+            ),
+            Self::BrowserFailed => (name("browser_failed"), StepData::default()),
+            Self::Succeeded { account } => (
+                name("succeeded"),
+                StepData {
+                    account_id: Some(account.clone()),
+                    ..StepData::default()
+                },
+            ),
+            Self::Failed(error) => (
+                name("failed"),
+                StepData {
+                    host: None,
+                    account_id: error.account_id.clone(),
+                    code: Some(error.code.clone()),
+                    details: Some(error.details.clone()),
+                    reason: error.reason,
+                    organisation: error.organisation.clone(),
+                    admin_consent_address: error.admin_consent_address.clone(),
+                    retry_at: error.retry_at,
+                    missing: error.missing.clone(),
+                    other_email: error.other_email.clone(),
+                    email: error.email.clone(),
+                },
+            ),
+            Self::Unknown(step) => (step.clone(), StepData::default()),
+        }
+    }
+
+    /// The step a `SignInProgress` signal names. A step or a field it lacks is read as well as
+    /// it can: an unknown step is [`SignInStep::Unknown`], a `failed` without a code is
+    /// `provider_error`.
+    #[must_use]
+    pub fn from_wire(step: &str, data: StepData) -> Self {
+        match step {
+            "checking_store" => Self::CheckingStore,
+            "waiting_for_keyring" => Self::WaitingForKeyring,
+            "creating_keyring" => Self::CreatingKeyring,
+            "browser_opened" => Self::BrowserOpened {
+                host: data.host.unwrap_or_default(),
+            },
+            "browser_failed" => Self::BrowserFailed,
+            "succeeded" => Self::Succeeded {
+                account: data.account_id.unwrap_or_default(),
+            },
+            "failed" => Self::Failed(SignInError {
+                code: data
+                    .code
+                    .unwrap_or_else(|| codes::PROVIDER_ERROR.to_owned()),
+                details: data.details.unwrap_or_default(),
+                reason: data.reason,
+                organisation: data.organisation,
+                admin_consent_address: data.admin_consent_address,
+                retry_at: data.retry_at,
+                missing: data.missing,
+                account_id: data.account_id,
+                other_email: data.other_email,
+                email: data.email,
+            }),
+            other => Self::Unknown(other.to_owned()),
+        }
+    }
+}
+
+/// How a sign-out ended (`SignOutProgress` with `finished`, DESIGN §9.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[zbus(signature = "s")]
+#[serde(rename_all = "snake_case")]
+pub enum SignOutResult {
+    /// The account is gone; its sign-in deleted from the password store, or (with
+    /// [`WhenStoreUnreachable::Defer`]) queued for deletion.
+    Ok,
+    /// The keyring stayed locked (the prompt was dismissed). Nothing changed.
+    KeyringStillLocked,
+    /// The password store is missing or not answering ([`StatusReason`]). Nothing changed.
+    NoSecretStore,
+    /// The password store has no default keyring. Nothing changed.
+    NoDefaultKeyring,
+    /// `CancelSignOut` stopped it before the sign-in was deleted. Nothing changed (the store's
+    /// own window stays open; what the user answers there still counts).
+    Cancelled,
+    /// Something on this computer failed (the account list could not be written). Nothing
+    /// changed; the details say what.
+    Failed,
+    /// A result this version does not know (sent by a newer daemon).
+    #[serde(other)]
+    Unknown,
+}
+
+/// A step of a sign-out, as `SignOutProgress` sends it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignOutStep {
+    /// The keyring is locked; the store's own unlock window is open ("Unlock your keyring").
+    WaitingForKeyring,
+    /// It ended.
+    Finished {
+        /// How.
+        result: SignOutResult,
+        /// For [`SignOutResult::NoSecretStore`]: [`StatusReason::NotRunning`] or
+        /// [`StatusReason::NotAnswering`] (a deletion opens no encrypted session, so
+        /// [`StatusReason::NoEncryption`] never comes here).
+        reason: Option<StatusReason>,
+        /// For [`SignOutResult::Failed`]: what failed, plain text starting "my-drive error:".
+        details: Option<String>,
+    },
+    /// A step this version does not know (sent by a newer daemon); the name it had.
+    Unknown(String),
+}
+
+/// The keys `SignOutProgress` sends with a step.
+#[derive(Debug, Clone, PartialEq, Eq, Default, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}")]
+pub struct SignOutData {
+    /// `finished`: the result.
+    pub result: Option<SignOutResult>,
+    /// `finished` with `no_secret_store`: why.
+    pub reason: Option<StatusReason>,
+    /// `finished` with `failed`: what failed.
+    pub details: Option<String>,
+}
+
+impl SignOutStep {
+    /// The step's name on the bus and its data.
+    #[must_use]
+    pub fn to_wire(&self) -> (String, SignOutData) {
+        match self {
+            Self::WaitingForKeyring => ("waiting_for_keyring".to_owned(), SignOutData::default()),
+            Self::Finished {
+                result,
+                reason,
+                details,
+            } => (
+                "finished".to_owned(),
+                SignOutData {
+                    result: Some(*result),
+                    reason: *reason,
+                    details: details.clone(),
+                },
+            ),
+            Self::Unknown(step) => (step.clone(), SignOutData::default()),
+        }
+    }
+
+    /// The step a `SignOutProgress` signal names; a `finished` without a result reads as
+    /// [`SignOutResult::Unknown`].
+    #[must_use]
+    pub fn from_wire(step: &str, data: SignOutData) -> Self {
+        match step {
+            "waiting_for_keyring" => Self::WaitingForKeyring,
+            "finished" => Self::Finished {
+                result: data.result.unwrap_or(SignOutResult::Unknown),
+                reason: data.reason,
+                details: data.details,
+            },
+            other => Self::Unknown(other.to_owned()),
+        }
+    }
+}
+
+/// The result of `RenameAccount` (DESIGN §9.4, §9.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[zbus(signature = "s")]
+#[serde(rename_all = "snake_case")]
+pub enum RenameResult {
+    /// Renamed (or the name was already that).
+    Ok,
+    /// Nothing is left after trimming: "Enter a name."
+    Empty,
+    /// More than 64 characters: "Use at most 64 characters."
+    TooLong,
+    /// Control or text-direction characters: "A name can't contain control or text-direction
+    /// characters."
+    ForbiddenCharacter,
+    /// A result this version does not know (sent by a newer daemon).
+    #[serde(other)]
+    Unknown,
+}
+
+/// The longest account name, in characters (DESIGN §9.4).
+pub const NAME_MAX: usize = 64;
+
+/// Whether `c` may not appear in an account name: control characters (C0, C1, DEL), the line
+/// and paragraph separators, and the characters that change text direction or hide themselves
+/// (DESIGN §9.4, §14).
+#[must_use]
+pub fn is_forbidden_in_name(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
+/// Checks a name for `RenameAccount`: trimmed, 1 to [`NAME_MAX`] characters, none of
+/// [`is_forbidden_in_name`].
+///
+/// # Errors
+///
+/// The [`RenameResult`] that says what is wrong.
+pub fn check_name(name: &str) -> Result<String, RenameResult> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(RenameResult::Empty);
+    }
+    if trimmed.chars().any(is_forbidden_in_name) {
+        return Err(RenameResult::ForbiddenCharacter);
+    }
+    if trimmed.chars().count() > NAME_MAX {
+        return Err(RenameResult::TooLong);
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use zbus::wire::{LE, serialized::Context, to_bytes};
+
+    fn round_trip<T>(value: &T) -> T
+    where
+        T: Serialize + for<'de> Deserialize<'de> + Type,
+    {
+        let encoded = to_bytes(Context::new(LE, 0), value).unwrap();
+        encoded.deserialize().unwrap().0
+    }
+
+    #[test]
+    fn the_signatures_are_the_documented_ones() {
+        assert_eq!(AccountSummary::SIGNATURE, "a{sv}");
+        assert_eq!(AccountStatus::SIGNATURE, "a{sv}");
+        assert_eq!(AccountStorage::SIGNATURE, "a{sv}");
+        assert_eq!(AccountDetails::SIGNATURE, "a{sv}");
+        assert_eq!(SecretStoreState::SIGNATURE, "a{sv}");
+        assert_eq!(SignInError::SIGNATURE, "a{sv}");
+        assert_eq!(StepData::SIGNATURE, "a{sv}");
+        assert_eq!(SignOutData::SIGNATURE, "a{sv}");
+        assert_eq!(AccountState::SIGNATURE, "s");
+        assert_eq!(Page::SIGNATURE, "s");
+        assert_eq!(WhenStoreUnreachable::SIGNATURE, "s");
+        assert_eq!(RenameResult::SIGNATURE, "s");
+    }
+
+    #[test]
+    fn choices_are_snake_case_strings_and_unknown_ones_are_kept_apart() {
+        let encoded = to_bytes(Context::new(LE, 0), &AccountState::SecretStoreMissing).unwrap();
+        let text: String = encoded.deserialize().unwrap().0;
+        assert_eq!(text, "secret_store_missing");
+        let encoded = to_bytes(Context::new(LE, 0), &"from_a_newer_daemon").unwrap();
+        let state: AccountState = encoded.deserialize().unwrap().0;
+        assert_eq!(state, AccountState::Unknown);
+    }
+
+    #[test]
+    fn every_reason_has_its_documented_name() {
+        for (reason, name) in [
+            (StatusReason::Ended, "ended"),
+            (StatusReason::AccountMismatch, "account_mismatch"),
+            (StatusReason::Missing, "missing"),
+            (StatusReason::AdminConsentRequired, "admin_consent_required"),
+            (StatusReason::BlockedByPolicy, "blocked_by_policy"),
+            (
+                StatusReason::PermissionsNotGranted,
+                "permissions_not_granted",
+            ),
+            (StatusReason::ClientRefused, "client_refused"),
+            (StatusReason::NotRunning, "not_running"),
+            (StatusReason::NotAnswering, "not_answering"),
+            (StatusReason::NoEncryption, "no_encryption"),
+        ] {
+            let encoded = to_bytes(Context::new(LE, 0), &reason).unwrap();
+            let text: String = encoded.deserialize().unwrap().0;
+            assert_eq!(text, name);
+            let status = AccountStatus {
+                state: AccountState::SignedOut,
+                reason: Some(reason),
+                email: "ada@example.com".to_owned(),
+            };
+            assert_eq!(round_trip(&status), status);
+        }
+    }
+
+    #[test]
+    fn records_round_trip_and_absent_keys_are_none() {
+        let summary = AccountSummary {
+            id: "0123456789abcdef0123456789abcdef".to_owned(),
+            name: "Personal".to_owned(),
+            provider: PROVIDER_ONEDRIVE.to_owned(),
+            kind: AccountKind::Personal,
+            email: "ada@example.com".to_owned(),
+            state: AccountState::SetupNotFinished,
+            setup_finished: false,
+        };
+        assert_eq!(round_trip(&summary), summary);
+        let storage = AccountStorage {
+            used: None,
+            total: Some(5),
+            level: StorageLevel::NoLimit,
+            updated_at: None,
+            checking: true,
+            last_error: Some(StorageError::Offline),
+        };
+        assert_eq!(round_trip(&storage), storage);
+        let error = SignInError {
+            code: codes::PERMISSIONS_NOT_GRANTED.to_owned(),
+            details: "my-drive error: permissions_not_granted\n".to_owned(),
+            missing: Some(vec!["User.Read".to_owned()]),
+            ..SignInError::default()
+        };
+        assert_eq!(round_trip(&error), error);
+    }
+
+    #[test]
+    fn steps_go_to_the_wire_and_back() {
+        let steps = [
+            SignInStep::CheckingStore,
+            SignInStep::WaitingForKeyring,
+            SignInStep::CreatingKeyring,
+            SignInStep::BrowserOpened {
+                host: "login.microsoftonline.com".to_owned(),
+            },
+            SignInStep::BrowserFailed,
+            SignInStep::Succeeded {
+                account: "0123456789abcdef0123456789abcdef".to_owned(),
+            },
+            SignInStep::Failed(SignInError {
+                code: codes::ALREADY_ADDED.to_owned(),
+                details: "my-drive error: already_added\n".to_owned(),
+                account_id: Some("0123456789abcdef0123456789abcdef".to_owned()),
+                ..SignInError::default()
+            }),
+            SignInStep::Unknown("from_a_newer_daemon".to_owned()),
+        ];
+        for step in steps {
+            let (name, data) = step.to_wire();
+            assert_eq!(SignInStep::from_wire(&name, round_trip(&data)), step);
+        }
+        let steps = [
+            SignOutStep::WaitingForKeyring,
+            SignOutStep::Finished {
+                result: SignOutResult::NoSecretStore,
+                reason: Some(StatusReason::NotRunning),
+                details: None,
+            },
+            SignOutStep::Unknown("later".to_owned()),
+        ];
+        for step in steps {
+            let (name, data) = step.to_wire();
+            assert_eq!(SignOutStep::from_wire(&name, round_trip(&data)), step);
+        }
+    }
+
+    #[test]
+    fn names_follow_the_design() {
+        assert_eq!(check_name("  Work  "), Ok("Work".to_owned()));
+        assert_eq!(check_name("   "), Err(RenameResult::Empty));
+        assert_eq!(check_name(&"a".repeat(65)), Err(RenameResult::TooLong));
+        assert_eq!(check_name(&"é".repeat(64)), Ok("é".repeat(64)));
+        assert_eq!(
+            check_name("a\u{202e}b"),
+            Err(RenameResult::ForbiddenCharacter)
+        );
+        assert_eq!(check_name("a\nb"), Err(RenameResult::ForbiddenCharacter));
+    }
+
+    proptest! {
+        #[test]
+        fn a_checked_name_is_trimmed_short_and_clean(name in "\\PC{0,80}|.{0,80}") {
+            match check_name(&name) {
+                Ok(checked) => {
+                    prop_assert_eq!(checked.trim(), checked.as_str());
+                    prop_assert!(!checked.is_empty());
+                    prop_assert!(checked.chars().count() <= NAME_MAX);
+                    prop_assert!(!checked.chars().any(is_forbidden_in_name));
+                }
+                Err(RenameResult::Empty) => prop_assert!(name.trim().is_empty()),
+                Err(_) => {}
+            }
+        }
+
+        #[test]
+        fn only_random_ids_have_the_id_shape(id in ".{0,40}") {
+            let shaped = id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+            prop_assert_eq!(is_id(&id), shaped);
+        }
+    }
+}

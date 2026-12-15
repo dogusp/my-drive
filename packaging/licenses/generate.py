@@ -80,6 +80,13 @@ ASSETS = (
         source="https://github.com/lucide-icons/lucide",
         licence_file="app/resources/icons/LICENSE",
     ),
+    Asset(
+        name="xdg-activation-v1 (wayland-protocols)",
+        used_for="the window's Wayland activation code, generated from the protocol",
+        licence="MIT License (MIT)",
+        source="https://gitlab.freedesktop.org/wayland/wayland-protocols",
+        licence_file="app/cpp/protocols/LICENSE",
+    ),
 )
 
 HEADER = """\
@@ -87,8 +94,8 @@ Third-party licences of my-drive
 
 my-drive is free software under the GNU General Public License, version 3 or
 later (the file LICENSE). Its programs, my-drive and my-drived, are built with
-the work of others: the fonts, icons and Rust crates listed below, each under
-the licence whose full text follows in this file.
+the work of others: the fonts, icons, Wayland protocol and Rust crates listed
+below, each under the licence whose full text follows in this file.
 
 Qt is not part of this file. my-drive links it dynamically from the system or
 the Flatpak runtime, which ship it with its own licence (LGPL-3.0).

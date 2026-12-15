@@ -5,7 +5,8 @@
 # system bus, the user's runtime folder, the daemon's D-Bus activation file), then runs the
 # scenarios as the unprivileged user `tester` on a fresh session bus.
 #
-# Usage: entrypoint.sh gnome|kde [drive.py options...]
+# Usage: entrypoint.sh gnome|kde|x11 [drive.py options...]
+#   (x11 runs x11_checks.py, which takes no options)
 #
 # Expects, mounted read-only by run.sh:
 #   /opt/my-drive/bin/my-drive, /opt/my-drive/bin/my-drived   the binaries under test
@@ -25,15 +26,31 @@ if [ ! -e /run/.containerenv ] || [ "${MY_DRIVE_DESKTOP_TESTS:-}" != 1 ]; then
 fi
 
 if [ $# -lt 1 ]; then
-    echo "usage: entrypoint.sh gnome|kde [drive.py options...]" >&2
+    echo "usage: entrypoint.sh gnome|kde|x11 [drive.py options...]" >&2
     exit 2
 fi
 desktop=$1
 shift
 
+# The session's type and the program that runs the checks in it.
+session_type=wayland
+display=(WAYLAND_DISPLAY=wayland-0)
+checks=(/opt/desktop-tests/drive.py --desktop "$desktop")
 case "$desktop" in
     gnome) current_desktop=GNOME ;;
-    kde) current_desktop=KDE ;;
+    kde)
+        current_desktop=KDE
+        # kwin_wayland_wrapper names its socket itself, the first free one from wayland-1 up:
+        # in this new runtime folder, wayland-1 (drive.py waits for it).
+        display=(WAYLAND_DISPLAY=wayland-1)
+        ;;
+    x11)
+        current_desktop=Openbox
+        session_type=x11
+        # x11_checks.py starts the X server on this display itself.
+        display=(DISPLAY=:1)
+        checks=(/opt/desktop-tests/x11_checks.py)
+        ;;
     *) echo "entrypoint.sh: unknown desktop: $desktop" >&2; exit 2 ;;
 esac
 
@@ -95,9 +112,9 @@ exec runuser -u "$user" -- env -i \
     XDG_RUNTIME_DIR="$runtime" \
     XDG_CURRENT_DESKTOP="$current_desktop" \
     XDG_SESSION_DESKTOP="$desktop" \
-    XDG_SESSION_TYPE=wayland \
-    WAYLAND_DISPLAY=wayland-0 \
+    XDG_SESSION_TYPE="$session_type" \
+    "${display[@]}" \
     MY_DRIVE_DESKTOP_TESTS=1 \
     MY_DRIVE_BASE_IMAGE="${MY_DRIVE_BASE_IMAGE:-}" \
     MY_DRIVE_IMAGE="${MY_DRIVE_IMAGE:-}" \
-    dbus-run-session -- python3 -I /opt/desktop-tests/drive.py --desktop "$desktop" "$@"
+    dbus-run-session -- python3 -I "${checks[@]}" "$@"

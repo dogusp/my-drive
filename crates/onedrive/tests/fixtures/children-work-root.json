@@ -1,0 +1,30 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#Collection(driveItem)",
+  "value": [
+    {
+      "id": "01AAAAAAAAPROJECTSAAAAAAAAAAAAAAAA",
+      "name": "Projects",
+      "eTag": "\"{11111111-AAAA-4AAA-8AAA-000000000002},3\"",
+      "cTag": "\"c:{11111111-AAAA-4AAA-8AAA-000000000002},0\"",
+      "lastModifiedDateTime": "2026-11-20T14:00:00Z",
+      "size": 10485760,
+      "fileSystemInfo": { "createdDateTime": "2026-01-05T08:00:00Z", "lastModifiedDateTime": "2026-11-20T14:00:00Z" },
+      "folder": { "childCount": 1 },
+      "parentReference": { "driveId": "b!AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdEfGhIjKlMnOpQrStUvWx", "driveType": "business", "id": "01AAAAAAAAROOTAAAAAAAAAAAAAAAAAAAA", "path": "/drives/b!AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdEfGhIjKlMnOpQrStUvWx/root:", "siteId": "contoso.example,22222222-3333-4444-5555-666666666666,88888888-8888-9999-aaaa-bbbbbbbbbbbb" }
+    },
+    {
+      "id": "01AAAAAAAASHORTCUTAAAAAAAAAAAAAAAA",
+      "name": "Team site documents",
+      "eTag": "\"{11111111-AAAA-4AAA-8AAA-000000000004},1\"",
+      "lastModifiedDateTime": "2026-10-10T10:10:10Z",
+      "size": 0,
+      "fileSystemInfo": { "createdDateTime": "2026-10-10T10:10:10Z", "lastModifiedDateTime": "2026-10-10T10:10:10Z" },
+      "parentReference": { "driveId": "b!AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdEfGhIjKlMnOpQrStUvWx", "driveType": "business", "id": "01AAAAAAAAROOTAAAAAAAAAAAAAAAAAAAA", "path": "/drives/b!AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdEfGhIjKlMnOpQrStUvWx/root:" },
+      "remoteItem": {
+        "id": "01BBBBBBBBTEAMAAAAAAAAAAAAAAAAAAAA",
+        "folder": { "childCount": 12 },
+        "parentReference": { "driveId": "b!ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210_-ZyXwVuTsRqPoNmLkJiHgFeDc", "driveType": "documentLibrary" }
+      }
+    }
+  ]
+}

@@ -2,18 +2,20 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Runs the my-drive window and daemon on GNOME and on KDE Plasma's KWin, each in a throw-away
-# rootless podman container, and drives them with real key events through the compositor; and
-# checks the packaged systemd user unit under systemd and dbus-broker in a third. Never touches
+# rootless podman container, and drives them with real key events through the compositor; checks
+# the window's X11 path under Xvfb and Openbox in a third; and checks the packaged systemd user
+# unit under systemd and dbus-broker in a fourth. Never touches
 # the session you run it from: each container has its own compositor or init, session bus and
 # user. See README.md.
 #
-# Usage: tools/desktop-tests/run.sh [--build] [--desktop gnome|kde|systemd|all] [--bin DIR] [--out DIR]
-#                                   [--render-node DEVICE] [-- drive.py options...]
-#   (options after -- go to drive.py on GNOME and KDE; the systemd checks take none and refuse
-#   any, with exit status 2)
+# Usage: tools/desktop-tests/run.sh [--build] [--desktop gnome|kde|x11|systemd|all] [--bin DIR]
+#                                   [--out DIR] [--render-node DEVICE] [-- drive.py options...]
+#   (options after -- go to drive.py on GNOME and KDE; the X11 and systemd checks take none and
+#   refuse any, with exit status 2)
 #   --build        rebuild the images from scratch, with a newer base image if there is one
-#   --desktop      gnome, kde, systemd (the packaged user unit under systemd and dbus-broker,
-#                  window offscreen) or all (default)
+#   --desktop      gnome, kde, x11 (Xvfb and Openbox: the window's X11 path), systemd (the
+#                  packaged user unit under systemd and dbus-broker, window offscreen) or all
+#                  (default)
 #   --bin          the folder holding my-drive and my-drived (default: target/debug)
 #   --out          where screenshots, logs and results.json go (default: a new folder under
 #                  ${TMPDIR:-/tmp})
@@ -58,7 +60,7 @@ no_colon() {
 }
 
 build=0
-desktops=(gnome kde systemd)
+desktops=(gnome kde x11 systemd)
 bin=$repo/target/debug
 out=
 render_node=
@@ -69,9 +71,9 @@ while [ $# -gt 0 ]; do
         --desktop)
             need_value "$@"
             case "$2" in
-                all) desktops=(gnome kde systemd) ;;
-                gnome | kde | systemd) desktops=("$2") ;;
-                *) die "--desktop takes gnome, kde, systemd or all, not: $2" ;;
+                all) desktops=(gnome kde x11 systemd) ;;
+                gnome | kde | x11 | systemd) desktops=("$2") ;;
+                *) die "--desktop takes gnome, kde, x11, systemd or all, not: $2" ;;
             esac
             shift
             ;;
@@ -205,13 +207,15 @@ read_image_qt() {
     fi
 }
 
-# Builds $image when it is missing or asked to, and makes sure its Qt is the host's.
+# Builds $image (from podman's layer cache, so only what its Containerfile or the files it
+# copies changed is built again; or from scratch when asked to) and makes sure its Qt is the
+# host's.
 ensure_image() {
     local fresh=0
     if [ "$build" = 1 ]; then
         build_image fresh
         fresh=1
-    elif ! podman image exists "$image"; then
+    else
         build_image cached
     fi
     read_image_qt

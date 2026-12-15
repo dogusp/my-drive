@@ -738,11 +738,9 @@ async fn a_user_manager_the_system_does_not_vouch_for_is_not_believed() {
     let refused = statuses.until(Phase::NotOurService).await;
     assert_eq!(
         refused.problem,
-        Some(Problem::NotOurs(Distrust::could_not_check(
-            "the systemd user manager on the session bus is not the one the system started"
-        )))
+        Some(Problem::NotOurs(Distrust::ManagerNotVouched))
     );
-    assert_eq!(systemd.fake.asked(), []);
+    assert_eq!(systemd.fake.asked(), Vec::<i32>::new());
     assert_eq!(fake.calls(), 0);
 }
 
@@ -765,6 +763,21 @@ async fn every_failed_check_says_why() {
         ),
         (SystemdAnswer::NoUnit, Distrust::NotOurUnit),
         (SystemdAnswer::UnitGone, Distrust::NotOurUnit),
+        (
+            SystemdAnswer::Unit(FakeUnit {
+                active_state: "deactivating".to_owned(),
+                ..systemd.unit()
+            }),
+            Distrust::not_active("deactivating"),
+        ),
+        (
+            // PID 1 is never the fake daemon: inside the unit, but not its main process.
+            SystemdAnswer::Unit(FakeUnit {
+                main_pid: Some(1),
+                ..systemd.unit()
+            }),
+            Distrust::NotMainProcess,
+        ),
         (SystemdAnswer::TooOld, Distrust::OldSystemd),
         (
             SystemdAnswer::Unit(FakeUnit::daemon(outside.to_string_lossy())),
@@ -795,12 +808,7 @@ async fn a_systemd_that_does_not_answer_is_told_in_time() {
     let check = systemd.check().with_timeout(Duration::from_millis(300));
     let (_link, mut statuses) = Statuses::link(address(&bus), check);
     let refused = statuses.until(Phase::NotOurService).await;
-    assert_eq!(
-        refused.problem,
-        Some(Problem::NotOurs(Distrust::could_not_check(
-            "the check of the daemon's owner did not finish in time"
-        )))
-    );
+    assert_eq!(refused.problem, Some(Problem::NotOurs(Distrust::TimedOut)));
     assert_eq!(fake.calls(), 0);
 }
 

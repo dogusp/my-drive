@@ -17,6 +17,10 @@ pub enum Status {
     /// Another daemon already owns the bus name in this session. Owning the name is the lock
     /// that keeps one daemon per session, so this is not a fault and must not be retried.
     AlreadyRunning = 3,
+    /// The account file was written by a newer my-drive (`version` above this build's). The
+    /// daemon never overwrites it; restarting cannot help, only a newer my-drive or moving the
+    /// file away (ARCHITECTURE §4, "The core in M1").
+    NewerState = 4,
 }
 
 impl Status {
@@ -44,7 +48,8 @@ mod tests {
             Status::Failure,
             Status::Usage,
             Status::AlreadyRunning,
+            Status::NewerState,
         ];
-        assert_eq!(all.map(Status::code), [0, 1, 2, 3]);
+        assert_eq!(all.map(Status::code), [0, 1, 2, 3, 4]);
     }
 }

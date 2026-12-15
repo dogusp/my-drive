@@ -21,15 +21,15 @@ use crate::guid::TenantId;
 /// | [`TimedOut`](Self::TimedOut) | `timed_out` | Took too long (10 minutes) |
 /// | [`Offline`](Self::Offline) | `offline` | Offline |
 /// | [`DifferentAccount`](Self::DifferentAccount) | `different_account` | Different account (signing in again only) |
-/// | [`DriveReplaced`](Self::DriveReplaced) | `drive_replaced` | Drive replaced (row proposed with M1) |
+/// | [`DriveReplaced`](Self::DriveReplaced) | `drive_replaced` | none at sign-in: from a saved sign-in it is the account page's "OneDrive replaced" (§5.2); signing in again it is a success, and an account without a folder takes the new drive |
 /// | [`NoDrive`](Self::NoDrive) | `no_drive` | No OneDrive (work or school) |
 /// | [`Aborted`](Self::Aborted) | `aborted` | none: the caller cancelled, the flow returns to Ready |
 /// | [`SignInAgain`](Self::SignInAgain), [`AccountMismatch`](Self::AccountMismatch) | `sign_in_again`, `account_mismatch` | none at sign-in: the account page asks to sign in again |
-/// | [`Throttled`](Self::Throttled) | `throttled` | at sign-in, Any other; elsewhere the caller waits `retry_after` and tries again |
+/// | [`Throttled`](Self::Throttled) | `throttled` | Microsoft asked to wait (with the time, when Microsoft gave one); outside a sign-in the caller waits `retry_after` and tries again |
 /// | [`Provider`](Self::Provider) | `provider_error` | Any other |
-/// | [`InvalidResponse`](Self::InvalidResponse) | `invalid_response` | Any other |
-/// | [`PermissionsNotGranted`](Self::PermissionsNotGranted) | `permissions_not_granted` | Any other |
-/// | [`Local`](Self::Local) | `local_failure` | Any other (a failure on this computer) |
+/// | [`InvalidResponse`](Self::InvalidResponse) | `invalid_response` | Unreadable answer |
+/// | [`PermissionsNotGranted`](Self::PermissionsNotGranted) | `permissions_not_granted` | Permissions missing |
+/// | [`Local`](Self::Local) | `local_failure` | Couldn't start (a failure on this computer) |
 ///
 /// [`details_text`](Self::details_text) gives the text behind "Show details" for every
 /// variant that has something to show.

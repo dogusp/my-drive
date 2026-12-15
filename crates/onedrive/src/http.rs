@@ -218,19 +218,29 @@ pub(crate) fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Durati
 }
 
 /// Reads the whole body into a zeroising buffer, refusing more than [`BODY_CAP`] bytes.
-pub(crate) async fn read_body(mut response: Response) -> Result<Zeroizing<Vec<u8>>, Error> {
+pub(crate) async fn read_body(response: Response) -> Result<Zeroizing<Vec<u8>>, Error> {
+    read_body_capped(response, BODY_CAP).await
+}
+
+/// Reads the whole body into a zeroising buffer, refusing more than `cap` bytes: a
+/// `Content-Length` over it is refused before anything is read, and a body without one stops
+/// at the first chunk that would pass it.
+pub(crate) async fn read_body_capped(
+    mut response: Response,
+    cap: usize,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
     let expected = response
         .content_length()
         .and_then(|length| usize::try_from(length).ok())
         .unwrap_or(0);
-    if expected > BODY_CAP {
+    if expected > cap {
         return Err(Error::InvalidResponse {
             reason: "the answer is too large",
         });
     }
     let mut body = Zeroizing::new(Vec::with_capacity(expected.max(1024)));
     while let Some(chunk) = response.chunk().await.map_err(Error::offline)? {
-        if body.len() + chunk.len() > BODY_CAP {
+        if body.len() + chunk.len() > cap {
             return Err(Error::InvalidResponse {
                 reason: "the answer is too large",
             });

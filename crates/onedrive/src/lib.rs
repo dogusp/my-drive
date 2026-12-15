@@ -1,6 +1,8 @@
 //! OneDrive through Microsoft Graph, for my-drive: Microsoft sign-in, tokens, the account's
-//! identity and its quota (ARCHITECTURE §5). A library only: no Qt, no D-Bus, no Secret
-//! Service; the daemon wires those.
+//! identity and its quota, the drive's items (a folder's children and the drive's delta, page
+//! by page: [`Graph::delta_page`], [`Graph::children_page`]), and OneDrive's content hash,
+//! `QuickXorHash` ([`QuickXorHasher`]) (ARCHITECTURE §5). A library only: no Qt, no D-Bus, no
+//! Secret Service; the daemon wires those.
 //!
 //! # Signing in
 //!
@@ -29,6 +31,32 @@
 //! # }
 //! ```
 //!
+//! # Reading the drive
+//!
+//! ```no_run
+//! # async fn example(graph: my_drive_onedrive::Graph, identity: my_drive_onedrive::AccountIdentity) -> Result<(), Box<dyn std::error::Error>> {
+//! use my_drive_onedrive::{DeltaAnswer, DeltaFrom, DeltaPageLink, DriveId, GraphLink};
+//!
+//! let drive = DriveId::new(identity.drive_id())?;
+//! let mut link: Option<GraphLink> = None; // or the stored delta link
+//! loop {
+//!     let from = link.as_ref().map_or(DeltaFrom::Start, DeltaFrom::Link);
+//!     match graph.delta_page(&drive, from).await? {
+//!         DeltaAnswer::Page(page) => {
+//!             // Store `page.items` with `page.link` in one transaction, then go on.
+//!             match page.link {
+//!                 DeltaPageLink::Next(next) => link = Some(next),
+//!                 DeltaPageLink::Final(_delta) => break, // ask it for changes later
+//!             }
+//!         }
+//!         // Start a full enumeration; nothing is deleted because of it alone.
+//!         DeltaAnswer::Resync(_kind) => link = None,
+//!     }
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # What this crate guarantees
 //!
 //! - **Public client, PKCE `S256`**: no client secret anywhere; a fresh verifier and `state`
@@ -43,6 +71,11 @@
 //!   fixed `https` constants; `429`/`503` wait `Retry-After` (at least a second, at most five
 //!   minutes; a longer wait is returned as [`Error::Throttled`] for the caller to schedule),
 //!   throttled per account; `401` refreshes once, then [`Error::SignInAgain`].
+//! - **Drive items**: addresses are built on `graph.microsoft.com` with every id
+//!   percent-encoded as one path segment; Graph's paging links are followed only when they
+//!   point there; a page is capped in bytes and items and refused whole when an item the tree
+//!   needs is invalid (never trimmed, so nothing looks deleted); an expired delta link is a
+//!   typed [`DeltaAnswer::Resync`], never an empty drive.
 //!
 //! # The loopback listener
 //!
@@ -59,11 +92,17 @@ mod graph;
 mod guid;
 mod http;
 mod identity;
+mod items;
+mod listing;
 mod loopback;
 mod oauth;
 mod pkce;
+mod quickxor;
+#[cfg(feature = "fuzzing")]
+mod quickxor_reference;
 mod secret;
 mod session;
+mod timestamp;
 
 pub use cancel::CancelHandle;
 #[cfg(feature = "test-endpoints")]
@@ -74,20 +113,37 @@ pub use guid::{BUILTIN_CLIENT_ID, ClientId, InvalidGuid, PERSONAL_ACCOUNTS_TENAN
 pub use identity::{
     AccountIdentity, AccountKind, DriveType, IdentityParts, InvalidIdentity, Quota, QuotaState,
 };
+pub use items::{
+    DeletedItem, DriveId, DriveItem, FileHash, InvalidValue, ItemChange, ItemId, ItemKind,
+    ItemName, MAX_ID_LEN, MAX_NAME_LEN, MAX_PAGE_ITEMS, ParentReference, RemoteKind, RemoteTarget,
+};
+pub use listing::{
+    ChildrenFrom, ChildrenPage, DeltaAnswer, DeltaFrom, DeltaPage, DeltaPageLink, GraphLink,
+    MAX_LINK_LEN, PAGE_BODY_CAP, PAGE_SIZE, ResyncKind,
+};
 pub use oauth::{
     BrowserSignIn, BrowserSignInOptions, DeviceSignIn, OAuthClient, REDIRECT_URI, SCOPES,
     SignInUrl, TokenSet, VERIFICATION_ADDRESSES,
 };
+pub use quickxor::{InvalidQuickXorHash, QuickXorHash, QuickXorHasher};
 pub use secret::{AccessToken, RefreshToken};
 pub use session::Session;
+pub use timestamp::Timestamp;
 
 /// Entry points for the fuzz targets (`fuzz/`) and the property tests: the parsers of input
-/// that comes from outside, each total (never panics) for any bytes.
+/// that comes from outside, each total (never panics) for any bytes; and `QuickXorHash` with the
+/// slow implementations it is checked against.
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing {
     use crate::guid::BUILTIN_CLIENT_ID;
     use crate::secret::State;
+    use crate::{QuickXorHash, QuickXorHasher};
+
+    pub use crate::quickxor_reference::{
+        MicrosoftReference as QuickXorMicrosoftReference, Naive as QuickXorNaive,
+        naive as quickxor_naive,
+    };
 
     /// The `state` the redirect parser is given.
     pub const STATE: &str = "fuzz-state-0123456789abcdefghijklmnopqrstuv";
@@ -116,6 +172,153 @@ pub mod fuzzing {
         if let Ok(text) = std::str::from_utf8(body) {
             let _ = crate::oauth::parse_id_token(text, &BUILTIN_CLIENT_ID);
             let _ = crate::oauth::checked_verification_uri(text);
+        }
+    }
+
+    /// The drive the drive-item parsers are given: a personal drive id.
+    pub const DRIVE: &str = "0a1b2c3d4e5f6a7b";
+
+    /// Runs every parser of drive items and their pages on `body`, as Graph's answer for
+    /// [`DRIVE`] on Microsoft's own addresses: delta and children pages, the resync codes of
+    /// an error, and, as text, a timestamp, a link and a name.
+    ///
+    /// # Panics
+    ///
+    /// When a page that parsed breaks what the parser guarantees (more than
+    /// [`MAX_PAGE_ITEMS`](crate::MAX_PAGE_ITEMS) items, two roots, a deleted root, a present
+    /// item without a valid name or, unless it is the root, without a parent, a link off
+    /// Graph): that is a bug, and the fuzz target's finding.
+    pub fn drive_items(body: &[u8]) {
+        use crate::{DeltaPageLink, DriveId, GraphLink, ItemChange, ItemKind};
+
+        let Ok(endpoints) = crate::endpoints::Endpoints::microsoft() else {
+            return;
+        };
+        let Ok(drive) = DriveId::new(DRIVE) else {
+            return;
+        };
+        let check = |items: &[ItemChange], links: &[&GraphLink]| {
+            assert!(items.len() <= crate::MAX_PAGE_ITEMS, "too many items");
+            let mut roots = items.iter().filter_map(|item| match item {
+                ItemChange::Present(item) if item.kind == ItemKind::Root => Some(&item.id),
+                _ => None,
+            });
+            if let Some(root) = roots.next() {
+                assert!(roots.all(|other| other == root), "two roots");
+                assert!(
+                    !items
+                        .iter()
+                        .any(|item| matches!(item, ItemChange::Deleted(gone) if &gone.id == root)),
+                    "a deleted root"
+                );
+            }
+            for item in items {
+                if let ItemChange::Present(item) = item {
+                    let name = item.name.as_str();
+                    assert!(!name.is_empty() && !name.contains(['/', '\0']), "a name");
+                    assert_eq!(item.parent.is_none(), item.kind == ItemKind::Root, "parent");
+                    if let Some(parent) = &item.parent {
+                        assert_ne!(parent.id, item.id, "its own parent");
+                    }
+                }
+            }
+            for link in links {
+                assert!(
+                    crate::listing::link_url(link, &endpoints).is_ok(),
+                    "a link off Graph"
+                );
+            }
+        };
+        if let Ok(page) = crate::listing::parse_delta_page(body, &drive, &endpoints) {
+            let (DeltaPageLink::Next(link) | DeltaPageLink::Final(link)) = &page.link;
+            check(&page.items, &[link]);
+        }
+        if let Ok(page) = crate::listing::parse_children_page(body, &drive, &endpoints) {
+            let links: Vec<&GraphLink> = page.next.iter().collect();
+            let items: Vec<ItemChange> = page
+                .items
+                .iter()
+                .cloned()
+                .map(ItemChange::Present)
+                .collect();
+            check(&items, &links);
+        }
+        let _ = crate::listing::resync_kind(410, body);
+        let _ = crate::listing::resync_kind(400, body);
+        if let Ok(text) = std::str::from_utf8(body) {
+            let _ = crate::Timestamp::parse(text);
+            let _ = crate::ItemName::new(text);
+            let _ = crate::ItemId::new(text);
+            if let Ok(link) = GraphLink::new(text) {
+                let _ = crate::listing::link_url(&link, &endpoints);
+            }
+        }
+    }
+
+    /// Hashes `input` with [`QuickXorHasher`] in one piece and in the pieces `input` itself
+    /// describes, with the port of Microsoft's C# in the same pieces and with the naive
+    /// implementation; then reads the hash back from its text and parses `input` as a hash.
+    /// Each piece's length is the next two bytes of `input` (little-endian, cycling), capped
+    /// at what is left: from empty to the whole rest, so pieces within a 160-byte block,
+    /// across one and across many all show up.
+    ///
+    /// # Panics
+    ///
+    /// When any two of them disagree, or the text does not round-trip: that is a bug, and the
+    /// fuzz target's finding.
+    pub fn quickxor(input: &[u8]) {
+        let whole = QuickXorHash::of(input);
+
+        let mut pieces = QuickXorHasher::new();
+        let mut microsoft = QuickXorMicrosoftReference::new();
+        let mut rest = input;
+        let mut lengths = input
+            .chunks(2)
+            .map(|pair| match *pair {
+                [low, high] => u16::from_le_bytes([low, high]),
+                [low] => u16::from(low),
+                _ => 0,
+            })
+            .cycle();
+        while !rest.is_empty() {
+            let length = usize::from(lengths.next().unwrap_or(1)).min(rest.len());
+            if length == 0 {
+                // An empty piece must change nothing; then one byte, so the loop moves on.
+                pieces.update(&[]);
+                microsoft.update(&[]);
+            }
+            let (piece, after) = rest.split_at(length.max(1));
+            pieces.update(piece);
+            microsoft.update(piece);
+            rest = after;
+        }
+        assert_eq!(
+            pieces.byte_count(),
+            u64::try_from(input.len()).unwrap_or(u64::MAX)
+        );
+        assert_eq!(pieces.finish(), whole, "pieces differ from one piece");
+        assert_eq!(
+            &microsoft.finish(),
+            whole.as_bytes(),
+            "differs from Microsoft's"
+        );
+        assert_eq!(
+            &quickxor_naive(input),
+            whole.as_bytes(),
+            "differs from the naive one"
+        );
+
+        let text = whole.to_string();
+        assert_eq!(
+            text.parse::<QuickXorHash>(),
+            Ok(whole),
+            "the text does not round-trip"
+        );
+        if let Ok(text) = std::str::from_utf8(input)
+            && let Ok(parsed) = text.parse::<QuickXorHash>()
+        {
+            // Only Graph's canonical form parses, so the text comes back unchanged.
+            assert_eq!(parsed.to_string(), text, "a non-canonical text parsed");
         }
     }
 }

@@ -2,16 +2,17 @@
 
 Runs the my-drive window and daemon on **GNOME** and on **KDE Plasma's KWin**, each in a throw-away
 rootless podman container with its own compositor, session bus and user, and drives the window
-with **real key events sent through the compositor**. A third container boots **systemd** and
-checks the packaged user unit and D-Bus activation file under **dbus-broker**, the session bus of
-every Fedora desktop. Run it for every milestone, before it is marked done (CLAUDE.md: the app
+with **real key events sent through the compositor**. A third runs the window on **X11**, under
+Xvfb and the Openbox window manager, and checks its X11 path over the X protocol. A fourth boots
+**systemd** and checks the packaged user unit and D-Bus activation file under **dbus-broker**, the
+session bus of every Fedora desktop. Run it for every milestone, before it is marked done (CLAUDE.md: the app
 runs on GNOME and KDE Plasma), and whenever the window, its link to the daemon, the daemon's
 start-up or `packaging/` changes.
 
 It never touches the session it is started from: no units, no services on your session bus, no
 screenshots of your screen (the one trace rootless podman itself leaves is below, under
 "Containers"). The containers have no network. The scripts that run inside the containers
-(`entrypoint.sh`, `drive.py`, `systemd_checks.py`) refuse to run anywhere else: they exit with
+(`entrypoint.sh`, `drive.py`, `x11_checks.py`, `systemd_checks.py`) refuse to run anywhere else: they exit with
 status 2 unless `/run/.containerenv` exists (podman writes it into every container) and
 `MY_DRIVE_DESKTOP_TESTS=1` is set (`run.sh` passes it), because on a real session they would
 change your appearance settings, stop your own daemon and, as root, rewrite `/run` and
@@ -21,23 +22,25 @@ change your appearance settings, stop your own daemon and, as root, rewrite `/ru
 
 ```bash
 cargo build -p my-drive -p my-drived --features my-drive/dev-unchecked-daemon --locked
-tools/desktop-tests/run.sh                        # all three; prints where the output went
-tools/desktop-tests/run.sh --desktop gnome        # one of gnome, kde, systemd
+tools/desktop-tests/run.sh                        # all four; prints where the output went
+tools/desktop-tests/run.sh --desktop gnome        # one of gnome, kde, x11, systemd
 tools/desktop-tests/run.sh --out /some/folder     # a chosen output folder
 tools/desktop-tests/run.sh --build                # rebuild the images from scratch
 tools/desktop-tests/run.sh --desktop gnome -- --schemes light --qt-logging 'qt.quick.focus=true'
 ```
 
 Options after `--` go to `drive.py` on GNOME and KDE; `--schemes` takes `light,dark` (the
-default), `dark,light`, `light` or `dark`. The systemd checks take no options and refuse any
-(exit status 2).
+default), `dark,light`, `light` or `dark`. The X11 and systemd checks take no options and refuse
+any (exit status 2).
 
 ### The images
 
-The first run builds the images (`localhost/my-drive-desktop-{gnome,kde,systemd}:45`, 0.5 to
-1.5 GB each). They hold the distribution's Qt, compositor or init only; the binaries under test
-and the files from `packaging/` are mounted read-only, so the images are rebuilt only when Fedora
-moves on. The host builds the binaries against its own Qt, so the host and the images must be the
+The first run builds the images (`localhost/my-drive-desktop-{gnome,kde,x11,systemd}:45`, 0.5
+to 1.5 GB each). They hold the distribution's Qt, compositor or init only; the binaries under test
+and the files from `packaging/` are mounted read-only, so the images change only when Fedora
+moves on or a Containerfile (or a tool it builds, `kwin-key`, `kwin-launch`) changes. Every run
+builds them from podman's layer cache, which takes a few seconds when nothing changed and
+rebuilds only the steps from the first change on. The host builds the binaries against its own Qt, so the host and the images must be the
 same Fedora release (45) with the same Qt: each image records the `qt6-qtbase` it was built with
 (`/usr/share/my-drive-desktop-tests/qt6-qtbase.version`), and `run.sh` compares it with the
 host's before every run. An image with another Qt is rebuilt from scratch; if the rebuilt one
@@ -92,11 +95,14 @@ thing a run adds to your session, and it holds no unit or service of my-drive.
 | File | Role |
 | --- | --- |
 | `gnome.Containerfile` | Fedora with GNOME Shell (run `--headless --unsafe-mode` with a 1280×800 virtual monitor), the GNOME portal, Qt's Wayland decorations |
-| `kde.Containerfile` | Fedora with KWin (`kwin_wayland --virtual`, 1280×800), Breeze, Plasma's Qt platform theme and portal, and `kwin-key` |
-| `systemd.Containerfile` | Fedora booting systemd, with dbus-broker and the window's Qt (offscreen) |
+| `kde.Containerfile` | Fedora with KWin (`kwin_wayland --virtual`, 1280×800, under `kwin_wayland_wrapper`), Breeze, Plasma's Qt platform theme and portal, and `kwin-key` |
+| `x11.Containerfile` | Fedora with Xvfb (1280×800), the Openbox window manager (EWMH) and the window's Qt with its xcb plugin; `python3-xlib` for the checks |
+| `systemd.Containerfile` | Fedora booting systemd, with dbus-broker, GNOME Keyring (started by the bus on demand) and the window's Qt (offscreen) |
+| `kwin-launch/kwin-launch.c` | starts a program as Plasma's launchers do: asks KWin for an xdg-activation token for the app id and runs the program with it in `XDG_ACTIVATION_TOKEN` (the single-instance check below); built like `kwin-key` |
 | `kwin-key/kwin-key.c` | types keys into KWin through its fake-input protocol, as a remote desktop does; `press:alt tab wait:2500 release:alt` holds a key across others (the window switcher). It checks the whole command line before typing (key names joined by single `+`, none empty; `wait:` takes digits only) and exits 1 with the compositor's error when the connection fails; built with `-std=c17 -Wall -Wextra -Wpedantic -Werror` |
-| `scripts/entrypoint.sh` | GNOME and KDE, in the container, as root: a system bus, the user's runtime folder, the packaged D-Bus activation file pointing at the mounted daemon, and the window installed as a package installs it under `/usr/local` (the binary on `PATH`, the packaged desktop entry unchanged, the icons in `hicolor`, the icon cache refreshed); then the driver as user `tester` on a fresh session bus (the reference `dbus-daemon`, which starts `Exec=` itself) |
+| `scripts/entrypoint.sh` | GNOME, KDE and X11, in the container, as root: a system bus, the user's runtime folder, the packaged D-Bus activation file pointing at the mounted daemon, and the window installed as a package installs it under `/usr/local` (the binary on `PATH`, the packaged desktop entry unchanged, the icons in `hicolor`, the icon cache refreshed); then the driver as user `tester` on a fresh session bus (the reference `dbus-daemon`, which starts `Exec=` itself) |
 | `scripts/drive.py` | starts the compositor, plays the keyboard scenarios, checks them, takes the screenshots |
+| `scripts/x11_checks.py` | the X11 checks, as `tester`: starts Xvfb and Openbox, runs the window with `QT_QPA_PLATFORM=xcb`, reads window properties and catches root-window messages with `python3-xlib` |
 | `scripts/systemd_checks.py` | the systemd checks, as root in the booted container, acting as `tester` |
 | `run.sh` | builds the images when needed (and when their Qt is not the host's), runs each target in its own container and removes it, also on Ctrl+C |
 
@@ -139,6 +145,24 @@ change signal. The window reads both through the Settings portal, as on a real d
    refuses a daemon started by hand, because this session has no systemd user manager to ask;
    the page is drawn in the scheme asked for; **Try again** (Tab, Space) checks again and starts
    nothing.
+9. **Single instance** (DESIGN §4.1): with the window open and minimised (through the
+   compositor: GNOME Shell's `Eval`, a KWin script), a second `my-drive` started as from a
+   terminal exits 0 within 5 seconds without a window of its own, the open window logs that it
+   was asked and that it asked the compositor for activation without a token, and the compositor
+   either brings it back or marks it as demanding attention (its own focus rules decide; GNOME
+   marks it, KWin brings it back). Then, minimised again, a start **from the launcher**, with the
+   activation token the compositor gives a launcher (GNOME: `Shell.App.launch` with the current
+   time, as the dash does; KWin: `kwin-launch`): the window logs that it activated itself with
+   that token, and the compositor shows it unminimised and focused; still one `my-drive` process.
+10. **Remembered size** (DESIGN §4.1): the window's frame resized by the compositor to 1000×700,
+    Ctrl+W, and `~/.local/state/my-drive/window.toml` holds the size, `maximized = false`, mode
+    0600; reopened, the compositor shows the same frame size. Maximised (GNOME: Super+Up; KWin:
+    a script), Ctrl+W: the file keeps the normal size with `maximized = true`, and the window
+    reopens maximised. A file asking for 5000×4000 opens no larger than the 1280×800 screen, and
+    closed without being resized the file still holds 5000×4000, not maximised (a size fitted to
+    the screen, by the window or by the compositor while mapping it, is not the user's, nor is
+    GNOME's maximising of a window that large). The file is removed
+    afterwards, so every other check opens the window at its default size.
 
 These containers have no systemd: their session bus is the reference `dbus-daemon`, which starts
 `Exec=` itself. So the window's owner check (ARCHITECTURE §4) refuses every owner here (a
@@ -148,7 +172,8 @@ runs with `MY_DRIVE_DEV_UNCHECKED_DAEMON=1`, which only a debug build made with 
 above (the default `--bin`), not a release build. The check itself is tested against a real
 systemd in the third container.
 
-At the end, over every window of the run: each window's connection registered the app id and the
+At the end, over every window of the run (a start that handed over to an open window never starts
+Qt and is not counted): each window's connection registered the app id and the
 portal took it (a second `Register` refused only with "Connection already associated with an
 application ID", after a first one that succeeded, counts as taken; see below), and no window's
 log says "App info not found".
@@ -157,6 +182,40 @@ Then, per scheme: text scale 1.5 (GNOME `text-scaling-factor`; Plasma's general 
 reaches the window at start, and on GNOME a change back to 1.0 and a switch of light/dark are
 followed while the window is open. On GNOME, the frame Qt draws with its `adwaita` and its
 `bradient` decoration plugins, and which of the two Qt picks by itself.
+
+On KDE, last, the compositor restarts under an open window (DESIGN §4.1): a window started with
+`QT_WAYLAND_RECONNECT=1` is running when KWin crashes (`SIGKILL`) and `kwin_wayland_wrapper`, which
+holds the Wayland socket as in a Plasma session, starts it again; the window reconnects, is still
+there at the same size (it is not fitted to the empty placeholder screen Qt uses meanwhile), and,
+minimised, a start from the launcher still makes it activate itself with the launcher's token,
+raised and focused. The window binds xdg-activation anew for each activation, so nothing it kept
+from the first KWin is used.
+
+### The X11 checks (`--desktop x11`, DESIGN §4.1)
+
+Xvfb on `:1` (1280×800) with Openbox, a session bus from `dbus-run-session`, the window with
+`QT_QPA_PLATFORM=xcb`, its state in `~/.local/state`. The checks read the X server directly:
+
+1. A start with `DESKTOP_STARTUP_ID` (an id ending in `_TIME` and the X server's current time, as a
+   launcher makes it): the window's X window carries the id as `_NET_STARTUP_ID` before it is
+   mapped (every new top-level window is watched from its `CreateNotify`), and the startup
+   sequence is ended with `remove: ID=…` on the root window. The window takes the id out of its
+   environment before Qt starts, so this is the window's own path.
+2. With the window minimised (`WM_CHANGE_STATE`, `WM_STATE` iconic), a second start with its own
+   startup id exits 0 within 5 seconds without a window; the open window logs that it received a
+   startup id, is shown again (`WM_STATE` normal), ends the second start's sequence with
+   `remove: ID="…"` in 20-byte format-8 `_NET_STARTUP_INFO_BEGIN`/`_NET_STARTUP_INFO` client
+   messages, and is then active (`_NET_ACTIVE_WINDOW`) or marked
+   `_NET_WM_STATE_DEMANDS_ATTENTION` (the window manager's focus rules; which one is recorded). A
+   third start without an id exits 0 too.
+3. Size memory: Openbox resizes the window to 900×640 (`_NET_MOVERESIZE_WINDOW`, as a drag of the
+   frame's edge does); closed through the window manager (`_NET_CLOSE_WINDOW`), `window.toml`
+   holds 900×640 and the next start opens at it; maximised (`_NET_WM_STATE`) and closed, the file
+   keeps 900×640 with `maximized = true`, the next start opens maximised and un-maximised returns
+   to 900×640.
+
+The output folder has each window's log, the Xvfb and Openbox logs, `startup-messages.txt`
+(every startup message and `_NET_STARTUP_ID` seen) and two screenshots as binary PPM files.
 
 ### The systemd checks (`--desktop systemd`)
 
@@ -171,8 +230,12 @@ administrator would. Both are folders the owner check trusts.
    (`systemctl --user show`); `systemd-analyze --user verify` is clean; the journal has no
    complaint about the unit.
 2. `busctl --user get-property … Version` activates the daemon **through the unit** (the unit is
-   active and its main process owns the name, with `no_new_privs` and a seccomp filter); the
-   window does the same, its owner check passes (`verification="SystemdUnit"` in its log), and
+   active and its main process owns the name, with `no_new_privs` and a seccomp filter). Under
+   that sandbox the core answers `ListAccounts` (none) from its state folder, which is `0700`,
+   reaches the Secret Service for `CheckSecretStore` (GNOME Keyring, started by the bus: a state
+   other than `missing`), and refuses `BeginSignIn` from `busctl` with "accepts this only from
+   the my-drive window and my-drive-cli", having told `busctl` from the window through `/proc`.
+   The window does the same, its owner check passes (`verification="SystemdUnit"` in its log), and
    it shows the running page; closing the window leaves the unit running.
 3. A daemon that exits 1 at start (a drop-in with a wrapper): the window shows "my-drive stopped"
    with "It couldn't be started: …", not "isn't installed".
@@ -193,8 +256,9 @@ administrator would. Both are folders the owner check trusts.
    `~/.config/systemd/user/` (which systemd then loads instead of the packaged one) are refused
    with their paths; a debug window with `MY_DRIVE_DEV_UNCHECKED_DAEMON=1` uses the daemon
    started by hand and logs that it did not check it.
-7. `SIGKILL` is restarted (`Restart=on-failure`); exit 3 (another daemon owns the name) and exit
-   2 (a wrong command line) are not (`RestartPreventExitStatus=2 3`).
+7. `SIGKILL` is restarted (`Restart=on-failure`); exit 3 (another daemon owns the name), exit 2
+   (a wrong command line) and exit 4 (an account file of a newer format, put in place by the
+   check and left untouched by the daemon) are not (`RestartPreventExitStatus=2 3 4`).
 
 Every check is observed from outside the window: its process, its log, the daemon's name on the
 bus, the unit's state, the pixels of a screenshot. A screenshot is only a record; the checks are
@@ -226,8 +290,9 @@ is already running (every window on GNOME, every later one on KDE) call it once.
   but keeps answering with what it read at start, so a light/dark or text scale change while the
   window is open is recorded as *not verified* on KDE (it is checked on GNOME). Between windows
   the harness restarts the portal backend, as a session that starts with those settings would.
-- **X11**: both desktops run on Wayland only (GNOME 49 and later have no X11 session; Plasma's
-  is not exercised here).
+- **X11 desktops**: GNOME and KDE run on Wayland only (GNOME 49 and later have no X11 session;
+  Plasma's is not exercised here). The window's X11 path is checked under Openbox instead, whose
+  focus rules are simpler than KWin's or Mutter's on X11.
 - **The real shells' panels and the tray**: GNOME Shell runs headless without extensions; KWin
   runs without Plasma's shell (`plasmashell`), so there is no panel, task manager or system tray:
   the icon is shown in KWin's title bar and window switcher, not in a Plasma task manager.

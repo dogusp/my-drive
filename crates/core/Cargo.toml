@@ -1,0 +1,61 @@
+[package]
+name = "my-drive-core"
+description = "The my-drive daemon's core: accounts, signing in and out, and the work it schedules"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[features]
+# The account file's parser, for the fuzz target (`fuzz/`) and its property tests. No shipped
+# program enables it (a CI check).
+fuzzing = []
+
+[dependencies]
+my-drive-desktop.workspace = true
+my-drive-ipc.workspace = true
+# Error chains in log lines.
+my-drive-log.workspace = true
+my-drive-onedrive.workspace = true
+my-drive-secrets.workspace = true
+# Account and operation ids: 128 bits from the operating system's CSPRNG.
+getrandom = "0.4.4"
+# The account file: opened without following links, written to a temporary file in the same
+# folder, synced, renamed over the old one, the folder synced (src/file.rs).
+rustix = { workspace = true, features = ["fs"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing.workspace = true
+zbus.workspace = true
+
+[dev-dependencies]
+# The crate itself with its fuzz entry point, for `tests/fuzz_entry_points.rs`.
+my-drive-core = { path = ".", features = ["fuzzing"] }
+my-drive-ipc = { workspace = true, features = ["test-support"] }
+# The fake Microsoft server: `OAuthClient::for_tests` (a debug-only feature, never in a program).
+my-drive-onedrive = { workspace = true, features = ["test-endpoints"] }
+my-drive-test-bus.workspace = true
+base64 = "0.23.1"
+form_urlencoded = "1.2.3"
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
+url = "2.5.9"
+wiremock = "0.6.5"
+# The programmable Secret Service of crates/secrets' tests (tests/keyring_states.rs includes its
+# `support` module): what GNOME Keyring cannot be made to do, such as asking for a prompt to store
+# an item. The same crates and versions crates/secrets already depends on; no new crate.
+aes = { version = "0.9.4", features = ["zeroize"] }
+cbc = { version = "0.2.1", features = ["zeroize"] }
+crypto-bigint = { version = "0.7.12", default-features = false, features = ["zeroize"] }
+futures-util.workspace = true
+hkdf = "0.13.0"
+sha2 = { version = "0.11.3", default-features = false, features = ["zeroize"] }
+
+[lints]
+workspace = true

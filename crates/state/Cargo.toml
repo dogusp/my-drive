@@ -1,0 +1,40 @@
+[package]
+name = "my-drive-state"
+description = "my-drive's state database: each account's remote tree, delta cursor, selective-sync exclusions and sync base, in SQLite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[features]
+# The delta-shaped entry point for the fuzz target (`fuzz/`) and its property test
+# (`tests/fuzz_entry_points.rs`), with an in-memory database. No shipped program enables it.
+fuzzing = []
+
+[dependencies]
+# The database id: 128 bits from the operating system's CSPRNG.
+getrandom = { version = "0.4.4", features = ["std"] }
+# SQLite, built from the copy libsqlite3-sys bundles (ARCHITECTURE §6, "The state database":
+# one tested SQLite on every distribution). A distribution that must link its own library sets
+# `LIBSQLITE3_SYS_USE_PKG_CONFIG=1` at build time; `open` refuses a library older than the
+# oldest this crate supports. `cache`: prepared statements are reused across delta pages.
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "cache"] }
+# The state folder and the database file: created and opened without following links, set aside
+# with `renameat2(RENAME_NOREPLACE)`, the folder synced.
+rustix = { workspace = true, features = ["fs"] }
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# The crate itself with its fuzz entry point, for `tests/fuzz_entry_points.rs`.
+my-drive-state = { path = ".", features = ["fuzzing"] }
+proptest.workspace = true
+# The corruption tests write databases this crate refuses (a newer schema, another program's).
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

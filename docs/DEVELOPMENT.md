@@ -10,6 +10,9 @@ my-drive is built and run on Linux only. The owner develops on Fedora.
 | D-Bus daemon | for the tests: each D-Bus test runs its own private bus | `dbus-daemon` | `dbus-daemon` |
 | GNOME Keyring | for the tests: the Secret Service tests run their own `gnome-keyring-daemon` on a private bus | `gnome-keyring` | `gnome-keyring` |
 | Qt | 6.8 or newer: Qt Network (for the window's network guard), Qt Quick, its Templates, Layouts and Shapes; Qt Quick Test for the QML tests | `qt6-qtbase-devel qt6-qtdeclarative-devel` (every QML module below is in `qt6-qtdeclarative`) | `qt6-base-dev qt6-declarative-dev`, and the QML modules the window loads at run time: `qml6-module-qtquick`, `qml6-module-qtquick-templates`, `qml6-module-qtquick-layouts`, `qml6-module-qtquick-shapes`, `qml6-module-qtquick-window`, `qml6-module-qtqml-workerscript`; for the QML tests `qml6-module-qttest` |
+| Qt's private headers | Qt Gui's QPA header `qpa/qplatformnativeinterface.h`, for the window's Wayland surface and the xcb plugin's startup-id functions (single instance, DESIGN §4.1). QPA is Qt's semi-private API: the window is built for one Qt minor version and must be rebuilt when Qt's minor version changes (packages pin it, ARCHITECTURE §9). The Qt must have both Wayland and X11 support, or the build stops | `qt6-qtbase-private-devel` | `qt6-base-private-dev` |
+| Wayland | `wayland-scanner` (generates the xdg-activation client from `app/cpp/protocols/`) and libwayland-client | `wayland-devel` | `libwayland-dev libwayland-bin` |
+| libxcb | the startup-notification message of an open window on X11 | `libxcb-devel` | `libxcb1-dev` |
 | C++ compiler | the one Qt was built with | `gcc-c++` | `g++` |
 | lld | any; programs that link Qt fail to link with GNU `ld.bfd`, so `cxx-qt`'s build script passes `-fuse-ld=lld` when `lld` is installed (and warns when no other linker is) | `lld` | `lld` |
 | pkg-config | for `fuser`, phase 3 | `pkgconf` | `pkgconf` |
@@ -34,8 +37,8 @@ cargo fmt --all
 
 The tests pass in release mode too (`cargo test --release --workspace`): distributions build and
 run them that way in their `%check`, so no test, and no feature a test needs, may depend on debug
-assertions. `crates/onedrive`'s test-only features (`test-endpoints`, `fuzzing`) and
-`crates/ipc`'s (`test-support`, `dev-unchecked-daemon`) are kept out of the shipped programs by
+assertions. `crates/onedrive`'s test-only features (`test-endpoints`, `fuzzing`),
+`crates/core`'s (`fuzzing`) and `crates/ipc`'s (`test-support`, `dev-unchecked-daemon`) are kept out of the shipped programs by
 CI checks instead (the `deny` job; ARCHITECTURE §4, §5). The one exception is the owner check's
 development bypass, which exists only with debug assertions and its feature together: its test
 runs in debug builds, and its counterpart (the check is never skipped) in release, which the
@@ -171,6 +174,19 @@ python3 -I -m unittest discover -s .github/scripts -p 'test_*.py'
   its cache folder, `$XDG_CACHE_HOME/my-drive`, private (0700) before Qt starts, refusing a
   symbolic link or another user's folder there; a missing cache home is made 0700 too, as the XDG
   base directory rules ask (`app/src/cache.rs`).
+- One window per session (DESIGN §4.1): a second `my-drive` on the same session bus checks that
+  the holder of the name is this same program, asks it to show itself and exits 0 (its log says
+  "the window that is already open was asked to show itself"); the open one logs "another start
+  asked to show the window" (the first of a burst at info, each at debug). A program built
+  elsewhere (another `target/` folder, an installed package) is not "this same program": a
+  second start from another build opens its own window and logs that the name is held by a
+  program that is not my-drive's window. Two windows side by side need two session buses
+  (`dbus-run-session`).
+- The window remembers its size and whether it was maximised in
+  `$XDG_STATE_HOME/my-drive/window.toml` (`~/.local/state/my-drive/window.toml`), written when it
+  closes, also on `SIGTERM` and Ctrl+C (`SIGINT`); set `XDG_STATE_HOME` to a scratch folder to
+  start from the defaults (`app/src/window_state.rs`). A folder there that its group or others
+  may write in is not read until the window rewrites it 0700.
 - A daemon that owns its name but does not answer shows "my-drive isn't answering" with **Try
   again**, which asks again without starting anything. To see it, stop a running daemon with
   `kill -STOP` (and `kill -CONT` it afterwards).
@@ -281,9 +297,10 @@ without root: `unshare --map-auto --map-root-user -- target/…/daemon-<hash> it
 `THIRD-PARTY-LICENSES`, at the top of the repository, holds the notices of everything built into
 the programs we ship: the Rust crates compiled into `my-drive` and `my-drived` (their normal and
 build dependencies, proc macros included; no dev-dependencies and nothing of the test-only crates
-`my-drive-test-bus` and `my-drive-qml-tests`), and the fonts and icons under `app/resources/`. Each
-is listed with the full text of its licence. Packages install it next to `LICENSE`
-(`packaging/README.md`) and the window's About page shows it (DESIGN §9.5).
+`my-drive-test-bus` and `my-drive-qml-tests`), the fonts and icons under `app/resources/`, and the
+Wayland protocols under `app/cpp/protocols/`. Each is listed with the full text of its licence.
+Packages install it next to `LICENSE` (`packaging/README.md`) and the window's About page shows it
+(DESIGN §9.5).
 
 It is generated, and committed: whenever `Cargo.lock` changes (a dependency added, removed or
 updated) or a bundled asset's licence does, regenerate it and commit it in the same change. CI's
@@ -321,7 +338,7 @@ those crates' `SPDX-FileCopyrightText` tags under their names. A crate cargo-abo
 licence for stops the run, and so does any text that would put a control character (C0 but the
 line feed, DEL, C1), a Unicode format character (category Cf, bidirectional controls among them)
 or U+2028/U+2029 into the file; the error names the crate or asset it came from. A new bundled
-font or icon set is added to `ASSETS` in the script.
+font, icon set or Wayland protocol is added to `ASSETS` in the script.
 
 ## Rules for changes
 

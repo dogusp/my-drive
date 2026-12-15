@@ -1,0 +1,29 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#drives('a1b2c3d4e5f6a7b')/items('A1B2C3D4E5F6A7B%21102')/children(id,name,size,eTag,cTag,lastModifiedDateTime,fileSystemInfo,parentReference,file,folder,package,remoteItem,root,deleted)",
+  "@odata.count": 3,
+  "@odata.nextLink": "__GRAPH__drives/A1B2C3D4E5F6A7B/items/A1B2C3D4E5F6A7B!102/children?$select=id%2cname%2csize%2ceTag%2ccTag%2clastModifiedDateTime%2cfileSystemInfo%2cparentReference%2cfile%2cfolder%2cpackage%2cremoteItem%2croot%2cdeleted&$top=200&$skiptoken=page-2",
+  "value": [
+    {
+      "id": "A1B2C3D4E5F6A7B!108",
+      "name": "Archive",
+      "eTag": "aQTFCMkMzRDRFNUY2QTdCITEwOC4w",
+      "cTag": "adDpBMUIyQzNENEU1RjZBN0IhMTA4LjYzODcwMDAwMDAwMDAwMDAwMA",
+      "lastModifiedDateTime": "2026-03-03T03:03:03Z",
+      "size": 0,
+      "fileSystemInfo": { "createdDateTime": "2026-03-03T03:03:03Z", "lastModifiedDateTime": "2026-03-03T03:03:03Z" },
+      "folder": { "childCount": 0 },
+      "parentReference": { "driveId": "a1b2c3d4e5f6a7b", "driveType": "personal", "id": "A1B2C3D4E5F6A7B!102", "name": "Documents", "path": "/drive/root:/Documents" }
+    },
+    {
+      "id": "A1B2C3D4E5F6A7B!107",
+      "name": "empty",
+      "eTag": "aQTFCMkMzRDRFNUY2QTdCITEwNy4w",
+      "cTag": "aYzpBMUIyQzNENEU1RjZBN0IhMTA3LjI1Nw",
+      "lastModifiedDateTime": "2026-11-01T00:00:00Z",
+      "size": 0,
+      "fileSystemInfo": { "createdDateTime": "2026-11-01T00:00:00Z", "lastModifiedDateTime": "2026-11-01T00:00:00Z" },
+      "file": { "mimeType": "application/octet-stream", "hashes": { "quickXorHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAA=" } },
+      "parentReference": { "driveId": "a1b2c3d4e5f6a7b", "driveType": "personal", "id": "A1B2C3D4E5F6A7B!102", "name": "Documents", "path": "/drive/root:/Documents" }
+    }
+  ]
+}

@@ -5,23 +5,12 @@
 //! another user's. Qt's caches that are read back are off anyway (`bridge::disk_caches`); this
 //! keeps whatever else Qt writes there to the user.
 
-use std::{
-    fs::DirBuilder,
-    io,
-    os::unix::fs::DirBuilderExt as _,
-    path::{Path, PathBuf},
-};
+use std::{io, path::Path, path::PathBuf};
 
-use rustix::{
-    fs::{Mode, OFlags},
-    process::getuid,
-};
+use crate::private_folder;
 
 /// The folder's name inside the cache home: the application's name, as Qt names it.
-pub const FOLDER: &str = "my-drive";
-
-/// The folder's permissions: the user's alone.
-const PRIVATE: u32 = 0o700;
+pub const FOLDER: &str = private_folder::NAME;
 
 /// Why the cache folder is not private.
 #[derive(Debug, thiserror::Error)]
@@ -49,16 +38,23 @@ pub enum Error {
     },
 }
 
+impl From<private_folder::Error> for Error {
+    fn from(error: private_folder::Error) -> Self {
+        match error {
+            private_folder::Error::Io { path, source } => Self::Io { path, source },
+            // `make` never refuses for this (it makes the folder private); were it to, the folder
+            // is not as the user's alone should be.
+            private_folder::Error::NotOurs { path }
+            | private_folder::Error::OthersMayWrite { path } => Self::NotOurs { path },
+        }
+    }
+}
+
 /// The cache home: `$XDG_CACHE_HOME` when it is absolute, `$HOME/.cache` otherwise (the XDG
 /// base directory rules).
 #[must_use]
 pub fn home() -> Option<PathBuf> {
-    let absolute = |name| {
-        std::env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-    };
-    absolute("XDG_CACHE_HOME").or_else(|| absolute("HOME").map(|home| home.join(".cache")))
+    private_folder::base("XDG_CACHE_HOME", ".cache")
 }
 
 /// Makes the window's cache folder in the cache [`home`] private; see [`make_private`].
@@ -81,42 +77,7 @@ pub fn prepare() -> Result<PathBuf, Error> {
 /// [`Error::NotOurs`] when a symbolic link, a file or another user's folder is in its place;
 /// [`Error::Io`] when it cannot be made or changed.
 pub fn make_private(home: &Path) -> Result<PathBuf, Error> {
-    let path = home.join(FOLDER);
-    let io = |source| Error::Io {
-        path: path.clone(),
-        source,
-    };
-    // The XDG base directory rules: a missing base folder is made private.
-    DirBuilder::new()
-        .recursive(true)
-        .mode(PRIVATE)
-        .create(home)
-        .map_err(io)?;
-    match DirBuilder::new().mode(PRIVATE).create(&path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(io(error)),
-    }
-    let folder = match rustix::fs::open(
-        &path,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(folder) => folder,
-        // A symbolic link (ELOOP) or something that is not a folder (ENOTDIR).
-        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
-            return Err(Error::NotOurs { path });
-        }
-        Err(error) => return Err(io(error.into())),
-    };
-    let stat = rustix::fs::fstat(&folder).map_err(|error| io(error.into()))?;
-    if stat.st_uid != getuid().as_raw() {
-        return Err(Error::NotOurs { path });
-    }
-    if stat.st_mode & 0o7777 != PRIVATE {
-        rustix::fs::fchmod(&folder, Mode::from_raw_mode(PRIVATE))
-            .map_err(|error| io(error.into()))?;
-    }
+    let (path, _folder) = private_folder::make(home)?;
     Ok(path)
 }
 

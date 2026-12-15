@@ -24,7 +24,8 @@ FocusScope {
 
     Accessible.role: Accessible.Pane
     Accessible.name: title
-    Accessible.description: body
+    // The body followed by the detail line, when there is one (DESIGN §4.5).
+    Accessible.description: detail !== "" ? body + " " + detail : body
 
     // What a screen reader is told when the page appears, when its detail changes, and when
     // its action ends without either (a Try again that failed the same way): the page's title

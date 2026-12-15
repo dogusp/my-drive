@@ -1,0 +1,60 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#Collection(driveItem)",
+  "@odata.deltaLink": "https://graph.microsoft.com/v1.0/drives/b!AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdEfGhIjKlMnOpQrStUvWx/root/delta?$select=id%2cname%2csize%2ceTag%2ccTag%2clastModifiedDateTime%2cfileSystemInfo%2cparentReference%2cfile%2cfolder%2cpackage%2cremoteItem%2croot%2cdeleted&$top=200&token=work-delta-1",
+  "value": [
+    {
+      "@odata.type": "#microsoft.graph.driveItem",
+      "id": "01AAAAAAAAROOTAAAAAAAAAAAAAAAAAAAA",
+      "name": "root",
+      "eTag": "\"{11111111-AAAA-4AAA-8AAA-000000000001},1\"",
+      "lastModifiedDateTime": "2026-11-20T14:00:00Z",
+      "size": 10485760,
+      "fileSystemInfo": { "createdDateTime": "2026-01-05T08:00:00Z", "lastModifiedDateTime": "2026-11-20T14:00:00Z" },
+      "folder": { "childCount": 2 },
+      "parentReference": { "driveId": "b!AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdEfGhIjKlMnOpQrStUvWx", "driveType": "business" },
+      "root": {}
+    },
+    {
+      "@odata.type": "#microsoft.graph.driveItem",
+      "@microsoft.graph.sharedChanged": "True",
+      "id": "01AAAAAAAAPROJECTSAAAAAAAAAAAAAAAA",
+      "name": "Projects",
+      "eTag": "\"{11111111-AAAA-4AAA-8AAA-000000000002},3\"",
+      "lastModifiedDateTime": "2026-11-20T14:00:00Z",
+      "size": 10485760,
+      "fileSystemInfo": { "createdDateTime": "2026-01-05T08:00:00Z", "lastModifiedDateTime": "2026-11-20T14:00:00Z" },
+      "folder": { "childCount": 1 },
+      "parentReference": { "driveId": "b!AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdEfGhIjKlMnOpQrStUvWx", "driveType": "business", "id": "01AAAAAAAAROOTAAAAAAAAAAAAAAAAAAAA" }
+    },
+    {
+      "@odata.type": "#microsoft.graph.driveItem",
+      "id": "01AAAAAAAAPLANAAAAAAAAAAAAAAAAAAAA",
+      "name": "Plan.xlsx",
+      "eTag": "\"{11111111-AAAA-4AAA-8AAA-000000000003},7\"",
+      "lastModifiedDateTime": "2026-11-20T13:59:59.0000000Z",
+      "size": 10485760,
+      "fileSystemInfo": { "createdDateTime": "2026-01-05T08:00:00Z", "lastModifiedDateTime": "2026-11-20T13:59:59Z" },
+      "file": {
+        "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "hashes": { "quickXorHash": "DPagBI6hw1UhK2Yw68009GNpGEU=" }
+      },
+      "shared": { "scope": "users" },
+      "parentReference": { "driveId": "b!AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdEfGhIjKlMnOpQrStUvWx", "driveType": "business", "id": "01AAAAAAAAPROJECTSAAAAAAAAAAAAAAAA" }
+    },
+    {
+      "@odata.type": "#microsoft.graph.driveItem",
+      "id": "01AAAAAAAASHORTCUTAAAAAAAAAAAAAAAA",
+      "name": "Team site documents",
+      "eTag": "\"{11111111-AAAA-4AAA-8AAA-000000000004},1\"",
+      "lastModifiedDateTime": "2026-10-10T10:10:10Z",
+      "size": 0,
+      "fileSystemInfo": { "createdDateTime": "2026-10-10T10:10:10Z", "lastModifiedDateTime": "2026-10-10T10:10:10Z" },
+      "parentReference": { "driveId": "b!AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdEfGhIjKlMnOpQrStUvWx", "driveType": "business", "id": "01AAAAAAAAROOTAAAAAAAAAAAAAAAAAAAA" },
+      "remoteItem": {
+        "id": "01BBBBBBBBTEAMAAAAAAAAAAAAAAAAAAAA",
+        "folder": { "childCount": 12 },
+        "parentReference": { "driveId": "b!ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210_-ZyXwVuTsRqPoNmLkJiHgFeDc", "driveType": "documentLibrary", "siteId": "contoso.example,22222222-3333-4444-5555-666666666666,77777777-8888-9999-aaaa-bbbbbbbbbbbb" }
+      }
+    }
+  ]
+}

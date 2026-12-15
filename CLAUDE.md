@@ -139,3 +139,9 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   to create a missing keyring but never picks a default keyring for the user; a store that only
   takes unencrypted messages is refused; my-drive never closes the desktop's unlock window; "Not
   our service" says "isn't" only when the check proved it.
+- **Signed-out reasons, failed sign-outs and unloadable accounts** (2026-12-15, `docs/DESIGN.md`
+  §2): each reason for "signed out" has its own title and fix, with Show details; a refused own
+  client ID offers the built-in one first; "Waiting for your keyring" also covers a renewed
+  sign-in waiting to be saved, and only Unlock shows the store's window; a failed sign-out says
+  nothing changed; accounts that can't be loaded never show the welcome page; the 1,000-account
+  limit is said only when reached.

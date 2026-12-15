@@ -37,7 +37,9 @@ async fn daemon_on_bus() -> (TestBus, Systemd, Connection, Connection) {
     let bus = TestBus::builder().start_or_fail();
     let systemd = Systemd::serve(&bus).await;
     let daemon = bus.connect().await.unwrap();
-    let registration = serve(&daemon, DaemonInterface::new("1.0.0")).await.unwrap();
+    let registration = serve(&daemon, DaemonInterface::for_tests("1.0.0"))
+        .await
+        .unwrap();
     // The registration holds nothing but the connection; dropping it keeps the name.
     drop(registration);
     let client = bus.connect().await.unwrap();
@@ -96,7 +98,9 @@ async fn a_known_owner_is_not_asked_about_again_and_a_new_one_is() {
     assert!(matches!(result, Err(OwnerError::NotRunning)), "{result:?}");
 
     let second = bus.connect().await.unwrap();
-    let _registration = serve(&second, DaemonInterface::new("2.0.0")).await.unwrap();
+    let _registration = serve(&second, DaemonInterface::for_tests("2.0.0"))
+        .await
+        .unwrap();
     let new = check.check(&client, Some(&owner)).await.unwrap();
     assert_ne!(new, owner);
     assert_eq!(new.unique_name(), second.unique_name().unwrap());
@@ -117,7 +121,7 @@ async fn calls_stay_with_the_checked_owner_when_another_takes_the_name() {
         .await
         .unwrap();
     let squatter = bus.connect().await.unwrap();
-    let _registration = serve(&squatter, DaemonInterface::new("squatter"))
+    let _registration = serve(&squatter, DaemonInterface::for_tests("squatter"))
         .await
         .unwrap();
     wait_for_owner(&client, BUS_NAME, TIMEOUT).await.unwrap();
@@ -424,7 +428,9 @@ async fn the_user_manager_is_vouched_for_once_per_manager() {
         .await
         .unwrap();
     let second = bus.connect().await.unwrap();
-    let second_registration = serve(&second, DaemonInterface::new("2.0.0")).await.unwrap();
+    let second_registration = serve(&second, DaemonInterface::for_tests("2.0.0"))
+        .await
+        .unwrap();
     let new = check.check(&client, Some(&first)).await.unwrap();
     assert_ne!(new, first);
     assert_eq!(systemd.system.asked().len(), 1);
@@ -450,7 +456,9 @@ async fn the_user_manager_is_vouched_for_once_per_manager() {
     wait_until_unowned(&client, BUS_NAME, TIMEOUT)
         .await
         .unwrap();
-    let _registration = serve(&third, DaemonInterface::new("3.0.0")).await.unwrap();
+    let _registration = serve(&third, DaemonInterface::for_tests("3.0.0"))
+        .await
+        .unwrap();
     check.check(&client, Some(&new)).await.unwrap();
     assert_eq!(system.asked().len(), 2);
 }
@@ -483,7 +491,9 @@ async fn a_checked_owner_is_valid_on_its_own_bus_only() {
 async fn a_session_without_systemd_is_refused() {
     let bus = TestBus::builder().start_or_fail();
     let daemon = bus.connect().await.unwrap();
-    let _registration = serve(&daemon, DaemonInterface::new("1.0.0")).await.unwrap();
+    let _registration = serve(&daemon, DaemonInterface::for_tests("1.0.0"))
+        .await
+        .unwrap();
     let client = bus.connect().await.unwrap();
     let folder = support::unit_folder();
     let (system_bus, _system) = support::system_manager().await;
@@ -587,7 +597,9 @@ async fn the_system_rules_refuse_a_unit_the_user_owns() {
 async fn a_development_build_can_accept_an_owner_unchecked() {
     let bus = TestBus::builder().start_or_fail();
     let daemon = bus.connect().await.unwrap();
-    let _registration = serve(&daemon, DaemonInterface::new("dev")).await.unwrap();
+    let _registration = serve(&daemon, DaemonInterface::for_tests("dev"))
+        .await
+        .unwrap();
     let client = bus.connect().await.unwrap();
     let owner = OwnerCheck::unchecked_for_development()
         .check(&client, None)

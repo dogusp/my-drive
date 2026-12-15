@@ -1,10 +1,13 @@
-//! Microsoft Graph: the account's identity (`/me`, `/me/drive`, `/organization`) and its quota.
+//! Microsoft Graph: the account's identity (`/me`, `/me/drive`, `/organization`) and its quota;
+//! the drive's items are read in `listing`, through the same requests.
 
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue};
 use serde::Deserialize;
+use url::Url;
 use zeroize::Zeroizing;
 
+use crate::endpoints::Endpoints;
 use crate::error::{Error, ProviderDetails, parse_graph_error};
 use crate::guid::TenantId;
 use crate::http::{self, Idempotent};
@@ -27,10 +30,13 @@ pub struct Graph {
     session: Session,
 }
 
-/// A Graph answer: the body of a success, or Microsoft's error.
-enum Answer {
+/// A Graph answer: the body of a success, or Microsoft's error with the body it came in.
+pub(crate) enum Answer {
     Ok(Zeroizing<Vec<u8>>),
-    Failed(ProviderDetails),
+    Failed {
+        details: ProviderDetails,
+        body: Zeroizing<Vec<u8>>,
+    },
 }
 
 impl Graph {
@@ -59,7 +65,7 @@ impl Graph {
     pub async fn account_identity(&self) -> Result<AccountIdentity, Error> {
         let me = match self.get(ME).await? {
             Answer::Ok(body) => parse_me(&body)?,
-            Answer::Failed(details) => {
+            Answer::Failed { details, .. } => {
                 return Err(Error::Provider {
                     details: Box::new(details),
                 });
@@ -79,7 +85,7 @@ impl Graph {
         }
         let drive = match self.get(DRIVE).await? {
             Answer::Ok(body) => parse_drive(&body)?,
-            Answer::Failed(details) => {
+            Answer::Failed { details, .. } => {
                 return Err(drive_failure(details, kind, Some(me.email)));
             }
         };
@@ -110,7 +116,7 @@ impl Graph {
     pub async fn quota(&self) -> Result<Quota, Error> {
         match self.get(DRIVE_QUOTA).await? {
             Answer::Ok(body) => parse_quota(&body),
-            Answer::Failed(details) => Err(drive_failure(
+            Answer::Failed { details, .. } => Err(drive_failure(
                 details,
                 account_kind(self.session.tenant_id()),
                 None,
@@ -123,7 +129,7 @@ impl Graph {
     async fn organisation_name(&self, tenant: &TenantId) -> Result<Option<String>, Error> {
         let answer = match self.get(ORGANISATION).await {
             Ok(Answer::Ok(body)) => parse_organisation(&body, tenant),
-            Ok(Answer::Failed(_)) => Ok(None),
+            Ok(Answer::Failed { .. }) => Ok(None),
             Err(error) => Err(error),
         };
         match answer {
@@ -140,17 +146,30 @@ impl Graph {
         }
     }
 
-    /// A `GET` with the access token: waits for a request slot, retries what Microsoft asks to
-    /// retry, refreshes once on `401` and then gives up with [`Error::SignInAgain`].
+    /// Where this client's requests go.
+    pub(crate) fn endpoints(&self) -> &Endpoints {
+        &self.session.inner.oauth.inner.endpoints
+    }
+
+    /// A `GET` of `path_and_query` under Graph's base, its answer capped at
+    /// [`BODY_CAP`](http::BODY_CAP).
     async fn get(&self, path_and_query: &str) -> Result<Answer, Error> {
+        let url =
+            self.endpoints()
+                .graph
+                .join(path_and_query)
+                .map_err(|_| Error::InvalidResponse {
+                    reason: "a Graph address could not be built",
+                })?;
+        self.get_url(url, http::BODY_CAP).await
+    }
+
+    /// A `GET` of `url` (on Graph: the caller checked it) with the access token: waits for a
+    /// request slot, retries what Microsoft asks to retry, refreshes once on `401` and then
+    /// gives up with [`Error::SignInAgain`]. Reads at most `cap` bytes of the answer.
+    pub(crate) async fn get_url(&self, url: Url, cap: usize) -> Result<Answer, Error> {
         let inner = &self.session.inner;
         let endpoints = &inner.oauth.inner.endpoints;
-        let url = endpoints
-            .graph
-            .join(path_and_query)
-            .map_err(|_| Error::InvalidResponse {
-                reason: "a Graph address could not be built",
-            })?;
         // The semaphore is never closed; were it, the request would simply go without a slot.
         let _permit = inner.permits.acquire().await.ok();
         let mut refreshed = false;
@@ -173,7 +192,7 @@ impl Graph {
             )
             .await?;
             let status = response.status();
-            let body = http::read_body(response).await?;
+            let body = http::read_body_capped(response, cap).await?;
             if status == StatusCode::UNAUTHORIZED {
                 if refreshed {
                     return Err(Error::SignInAgain {
@@ -188,7 +207,10 @@ impl Graph {
             if status.is_success() {
                 return Ok(Answer::Ok(body));
             }
-            return Ok(Answer::Failed(parse_graph_error(&body, status.as_u16())));
+            return Ok(Answer::Failed {
+                details: parse_graph_error(&body, status.as_u16()),
+                body,
+            });
         }
     }
 }

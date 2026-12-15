@@ -11,8 +11,11 @@ packaging/dbus/io.github.dogusp.MyDrive.Daemon.service for that user, and checks
 
 1. the unit loads on this systemd with every sandbox option, and the journal has no complaint
    about it;
-2. D-Bus activation starts the unit (not a bare process) and Version answers; the window
-   activates it the same way, its owner check passes, and it shows the running page;
+2. D-Bus activation starts the unit (not a bare process) and Version answers; under the unit's
+   sandbox the core answers ListAccounts from its private state folder, reaches the Secret
+   Service (GNOME Keyring, started by the bus) for CheckSecretStore, and refuses BeginSignIn
+   from busctl, which it told from the window through /proc; the window activates it the same
+   way, its owner check passes, and it shows the running page;
 3. a daemon that exits 1 at start: the window shows "my-drive stopped" with "It couldn't be
    started: …", not "isn't installed";
 4. no activation file: "It isn't installed for this session…";
@@ -26,7 +29,8 @@ packaging/dbus/io.github.dogusp.MyDrive.Daemon.service for that user, and checks
    and nothing is started in their place; when the refused owner goes and the unit takes the
    name, the window checks again and runs; a development build (the `dev-unchecked-daemon`
    feature) with `MY_DRIVE_DEV_UNCHECKED_DAEMON=1` accepts the daemon started by hand;
-7. exit statuses 2 and 3 are not restarted (RestartPreventExitStatus=); SIGKILL is
+7. exit statuses 2, 3 and 4 are not restarted (RestartPreventExitStatus=): 4 by a real
+   account file of a newer format, which the daemon leaves as it was; SIGKILL is
    (Restart=on-failure).
 
 Exit status: 0 every check passed, 1 a check failed, 2 the harness itself could not run.
@@ -364,7 +368,7 @@ def unit_loads() -> None:
     check("a system call filter is set", len(props.get("SystemCallFilter", "")) > 100,
           f"{len(props.get('SystemCallFilter', '').split())} calls listed", fatal=False)
     statuses = set(props.get("RestartPreventExitStatus", "").split())
-    check("exit statuses 2 and 3 prevent a restart", statuses == {"2", "3"},
+    check("exit statuses 2, 3 and 4 prevent a restart", statuses == {"2", "3", "4"},
           props.get("RestartPreventExitStatus", ""), fatal=False)
     journal = subprocess.run(["journalctl", "--no-pager", "-o", "cat", f"_UID={UID}"],
                              capture_output=True, text=True).stdout
@@ -414,6 +418,28 @@ def activation() -> None:
           + "; user manager: "
           + " ".join(f"{key}={manager.get(key)}" for key in ("NoNewPrivs", "Seccomp",
                                                               "Seccomp_filters")))
+
+    # The core under the sandbox (ARCHITECTURE §4, §8): what it answers anyone, the Secret
+    # Service it reaches, and a call only the window and the CLI may make, refused for busctl.
+    accounts = as_user("busctl", "--user", "--no-pager", "call", NAME, OBJECT, INTERFACE,
+                       "ListAccounts")
+    check("the sandboxed core answers ListAccounts (no accounts yet)",
+          accounts.returncode == 0 and accounts.stdout.strip() == "aa{sv} 0",
+          (accounts.stdout or accounts.stderr).strip())
+    state = HOME / ".local/state/my-drive"
+    mode = oct(state.stat().st_mode & 0o777) if state.is_dir() else "missing"
+    check("its state folder is private", mode == "0o700", f"{state}: {mode}")
+    store = as_user("busctl", "--user", "--no-pager", "--timeout=30", "call", NAME, OBJECT,
+                    INTERFACE, "CheckSecretStore")
+    reached = re.search(r'"state" s "([a-z_]+)"', store.stdout)
+    check("the sandboxed core reaches the Secret Service (CheckSecretStore)",
+          store.returncode == 0 and reached is not None and reached.group(1) != "missing",
+          (store.stdout or store.stderr).strip())
+    begin = as_user("busctl", "--user", "--no-pager", "call", NAME, OBJECT, INTERFACE,
+                    "BeginSignIn", "ss", "onedrive", "")
+    check("BeginSignIn from busctl is refused: only the window and the CLI may sign in",
+          begin.returncode != 0 and "only from the my-drive window" in begin.stderr,
+          (begin.stderr or begin.stdout).strip())
 
     reset()
     window = Window()
@@ -597,7 +623,7 @@ def owner_check() -> None:
               moved.returncode == 0 and cgroup.endswith(f"/{UNIT}"),
               f"{(moved.stderr or '').strip()} cgroup {cgroup}")
         window = Window()
-        refused(window, "NotOurUnit", f"a process moved into {UNIT}'s cgroup, not its main "
+        refused(window, "NotMainProcess", f"a process moved into {UNIT}'s cgroup, not its main "
                 f"process (MainPID {props.get('MainPID')}, owner {pid})")
         window.close()
     finally:
@@ -693,6 +719,28 @@ def restarts() -> None:
           props.get("ExecMainStatus") == "2" and props.get("NRestarts") == "0"
           and props.get("ActiveState") in ("failed", "inactive"),
           " ".join(f"{k}={v}" for k, v in props.items()))
+
+    # Exit 4: an account file written by a newer my-drive; it is never overwritten.
+    reset()
+    accounts = HOME / ".local/state/my-drive/accounts.json"
+    saved = accounts.read_bytes() if accounts.exists() else None
+    newer = '{"version": 999, "accounts": [], "pending_key_deletions": []}\n'
+    try:
+        install(accounts, newer)
+        accounts.chmod(0o600)
+        systemctl("start", UNIT)
+        time.sleep(8)
+        props = show("ActiveState", "Result", "ExecMainStatus", "NRestarts")
+        check("exit 4 (newer account file): not restarted, the file left as it was",
+              props.get("ExecMainStatus") == "4" and props.get("NRestarts") == "0"
+              and props.get("ActiveState") in ("failed", "inactive")
+              and accounts.read_text() == newer,
+              " ".join(f"{k}={v}" for k, v in props.items()))
+    finally:
+        if saved is None:
+            accounts.unlink(missing_ok=True)
+        else:
+            accounts.write_bytes(saved)
     reset()
 
 

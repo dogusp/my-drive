@@ -1,0 +1,36 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#Collection(driveItem)",
+  "@odata.deltaLink": "https://graph.microsoft.com/v1.0/drives/b!AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdEfGhIjKlMnOpQrStUvWx/root/delta?$select=id%2cname%2csize%2ceTag%2ccTag%2clastModifiedDateTime%2cfileSystemInfo%2cparentReference%2cfile%2cfolder%2cpackage%2cremoteItem%2croot%2cdeleted&$top=200&token=work-delta-2",
+  "value": [
+    {
+      "id": "01AAAAAAAAROOTAAAAAAAAAAAAAAAAAAAA",
+      "name": "root",
+      "eTag": "\"{11111111-AAAA-4AAA-8AAA-000000000001},1\"",
+      "lastModifiedDateTime": "2026-12-02T09:00:00Z",
+      "size": 0,
+      "fileSystemInfo": { "createdDateTime": "2026-01-05T08:00:00Z", "lastModifiedDateTime": "2026-12-02T09:00:00Z" },
+      "folder": { "childCount": 2 },
+      "parentReference": { "driveId": "b!AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdEfGhIjKlMnOpQrStUvWx", "driveType": "business" },
+      "root": {}
+    },
+    {
+      "id": "01AAAAAAAAPROJECTSAAAAAAAAAAAAAAAA",
+      "eTag": "\"{11111111-AAAA-4AAA-8AAA-000000000002},4\"",
+      "lastModifiedDateTime": "2026-12-02T09:00:00Z",
+      "fileSystemInfo": { "createdDateTime": "2026-01-05T08:00:00Z", "lastModifiedDateTime": "2026-12-02T09:00:00Z" },
+      "folder": { "childCount": 0 },
+      "deleted": { "state": "deleted" },
+      "parentReference": { "driveId": "b!AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdEfGhIjKlMnOpQrStUvWx", "driveType": "business", "id": "01AAAAAAAAROOTAAAAAAAAAAAAAAAAAAAA" }
+    },
+    {
+      "id": "01AAAAAAAAPLANAAAAAAAAAAAAAAAAAAAA",
+      "eTag": "\"{11111111-AAAA-4AAA-8AAA-000000000003},8\"",
+      "lastModifiedDateTime": "2026-12-02T09:00:00Z",
+      "size": 10485760,
+      "fileSystemInfo": { "createdDateTime": "2026-01-05T08:00:00Z", "lastModifiedDateTime": "2026-11-20T13:59:59Z" },
+      "file": { "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "hashes": { "quickXorHash": "DPagBI6hw1UhK2Yw68009GNpGEU=" } },
+      "deleted": { "state": "deleted" },
+      "parentReference": { "driveId": "b!AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdEfGhIjKlMnOpQrStUvWx", "driveType": "business", "id": "01AAAAAAAAPROJECTSAAAAAAAAAAAAAAAA" }
+    }
+  ]
+}

@@ -41,7 +41,7 @@ crates/
   onedrive/                Microsoft Graph drive client and Microsoft sign-in (code + PKCE, loopback redirect, device code, refresh)
   gdrive/                  Google Drive API v3 client (phase 2)
   local/                   the local side: scanning, inotify watching, hashing
-  state/                   SQLite: the last synced state of every item on both sides
+  state/                   SQLite, one file per account: the remote tree and its delta link, selective-sync exclusions, sync roots and the base (§6)
   sync/                    the sync engine: compare, plan, execute, conflicts (§6)
   desktop/                 freedesktop integration: trash, notifications, portals (the sign-in browser), the tray icon, inhibit, network (§8)
   secrets/                 refresh tokens in the Secret Service: our own client of its D-Bus API (§8)
@@ -78,10 +78,34 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
 - **IPC:** the D-Bus session bus through `zbus` (pure Rust). The daemon owns
   `io.github.dogusp.MyDrive.Daemon`; the application id `io.github.dogusp.MyDrive` belongs to the
   window, which uses it to stay single-instance (starting the app again raises the open window).
+  The window claims it before Qt starts, without queueing, and serves the freedesktop
+  `org.freedesktop.Application` interface at `/io/github/dogusp/MyDrive` (2026-12-15): a second
+  start finds the name taken, **checks the holder** with the daemon's own caller rules
+  (`CallerPolicy` in `crates/ipc`: same user, a pidfd from the bus, same security label, same
+  pid, mount and user namespaces, no `/.flatpak-info`) plus the same executable file (device and
+  inode of `/proc/<pid>/exe` and `/proc/self/exe`), then calls `Activate` on the checked unique
+  name with its launch ids (the activation token and the startup id, each only when 1 to 512
+  bytes of printable ASCII) and exits with status 0 before loading Qt. A holder that is not this
+  program gets nothing and is logged with its pid and control group: a launch token lets whoever
+  holds it take the focus (2026-12-15, the security review). With no answer within one 5-second
+  deadline for the whole claim, an error, a holder that is not ours, or no session bus, the start
+  opens its own window. The ids leave the environment while `main` still has one thread (checked
+  in `/proc/self/task`), and reach the compositor as values, never through the environment again
+  (DESIGN §4.1). `Activate` changes nothing but the window's visibility and focus, so it needs no
+  caller check; it is coalesced (one showing queued at a time, token-less requests at most once a
+  second), answered only once the window has taken the request to show itself, and refused once
+  the window is closing (as is a request it had not yet taken), and the name is given up as soon
+  as the event loop ends, so a start at that moment opens its own window. `SIGTERM` and `SIGINT` close the
+  window through the same path. `Open` and `ActivateAction` answer "not supported". The desktop
+  entry has no `DBusActivatable`: the bus never starts the window. In the Flatpak the holder
+  cannot be proven from the host's `/proc`; there the second start proves it with a key in the
+  app-private runtime folder and an HMAC challenge (recorded 2026-12-15, built with the Flatpak;
+  DESIGN §4.1).
   The interface lives in `crates/ipc`: commands as methods, state as properties, events as signals.
   It is served at `/io/github/dogusp/MyDrive/Daemon` as `io.github.dogusp.MyDrive.Daemon1`; the
   trailing number is its major version, and a change that breaks clients becomes `Daemon2`, served
-  beside it. M0 has one member, the constant property `Version`. The daemon's own errors use only
+  beside it. M1's members are below ("The interface in M1"), with the table of signatures in
+  `crates/ipc/src/lib.rs`. The daemon's own errors use only
   names under `io.github.dogusp.MyDrive.Error.`; clients read every `org.freedesktop.DBus.Error.*`
   reply as coming from the bus (zbus keeps no sender for those), so the daemon never sends one
   itself, and a test of the interface enforces it.
@@ -129,7 +153,9 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
   taken logs who owns it (unique name, pid, cgroup) to make a squatter visible. The daemon serves
   its object first, then asks for the name without queueing and without allowing replacement, so no
   other program can take it over; a second daemon exits with status 3 ("already running", never
-  retried), a failure is status 1, a wrong command line status 2. Connecting to the bus and claiming
+  retried), a failure is status 1, a wrong command line status 2, an account file of a newer
+  format status 4 (never retried either: only a newer my-drive can read it, and the daemon never
+  overwrites it; 2026-12-15). Connecting to the bus and claiming
   the name are bounded (25 s, the bus's own activation timeout; exit 1 when it runs out), every
   method call has the same limit, and `SIGTERM` or `SIGINT` stop the daemon at any point, start-up
   included. `SIGTERM` and `SIGINT` release the name and exit 0; so does the end of the session bus.
@@ -228,6 +254,13 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
       the unit's `MainPID`.
     - change the manager's environment (`systemctl --user set-environment`, `environment.d`), and so
       what runs inside the trusted unit (`LD_PRELOAD`, `PATH`).
+    - read what the daemon tells the window and the CLI (2026-12-15). Being "ours" and receiving a
+      unicast signal give no secrecy from a program of the same user: it can start the installed
+      `my-drive` or `my-drive-cli` itself and steer it (a fork and `exec` of our binary with its
+      own arguments, or `ptrace` on it, since our clients stay dumpable), or watch the whole bus
+      (`BecomeMonitor` is allowed to any connection of the bus's own user). So nothing the daemon
+      sends is a secret: no token ever crosses the interface, and the sign-in address carries only
+      the PKCE challenge, never the verifier.
     The check also does not look at `ExecStart=`: a root-owned unit file is trusted as root wrote
     it, wherever it points. DEVELOPMENT.md's recipe for running the build tree's daemon as the
     checked unit relies on that, and is a development-only setup removed afterwards.
@@ -266,6 +299,154 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
     (ROADMAP), when its open details are settled: the token file's name, the nonce length, the
     exact, length-prefixed byte layout of each HMAC input, the D-Bus signatures and error names,
     how the window knows it runs sandboxed, and the `hmac` and `sha2` crates it needs.
+- **The interface in M1** (decided 2026-12-15). Still `Daemon1`: every change since M0 adds
+  members, keys and values, which a client reads as `Unknown` when it does not know them. Records
+  are `a{sv}` and choices snake-case strings (`crates/ipc/src/types.rs`). Constant properties
+  `Version`, `Providers` (`a(ss)`) and `RedirectUri`; methods for any admitted caller:
+  `ListAccounts`, `AccountStatus`, `AccountStorage`, `AccountDetails`, `CheckNow`,
+  `CheckSecretStore`, `UnlockKeyring`; methods for our own window and CLI only: `BeginSignIn`,
+  `CancelSignIn`, `SignInAddress`, `ReauthenticateAccount`, `SetClientId`, `RenameAccount`,
+  `SignOut`, `CancelSignOut`, `ReportView`; signals `AccountsChanged()` and `AccountChanged(s)`
+  to everyone (names only), `SignInProgress(s, s, a{sv})` and `SignOutProgress(s, s, a{sv})` to
+  the connection that started the operation only (a unicast signal, which reaches it without a
+  match rule; the client subscribes before it starts). Errors: `NotAllowed`, `UnknownAccount`,
+  `UnknownSignIn`, `UnknownSignOut`, `InvalidArgument`, `Busy`, `Failed`. Where this differs
+  from DESIGN §15.8, and why:
+  - `Accounts`, `AccountStatus(account)`, `AccountStorage(account)` and `AccountDetails(account)`
+    are **methods**, not properties: a property takes no argument, D-Bus gives no caller check or
+    error name of ours on `Get`, and a changed property's value reaches every listener (the rule
+    above). `ListAccounts` with `AccountsChanged` and `AccountChanged(account)` is DESIGN's
+    "invalidation only", by name.
+  - `SignOut` returns an operation id and ends in `SignOutProgress(id, "finished", {result,
+    reason?, details?})`, with a `waiting_for_keyring` step before: unlocking a keyring waits for
+    the user, longer than the 25-second limit of a method call. `CancelSignOut(id)` is DESIGN's
+    Cancel while the keyring is asked; it leaves the account as it was.
+  - `AccountStatus` carries the account's `email` (for "Sign in as {email}") instead of DESIGN's
+    `detail_values`, and nothing of transfers yet (no sync in M1); `AccountDetails` is
+    `{client_id, builtin_client_id}` for the client id row; `already_added` names the account in
+    `account_id`.
+  - `signed_out` has a reason for every cause (2026-12-15, after review): `ended` (Microsoft ended
+    the sign-in), `account_mismatch`, `missing` (the store answers but holds no sign-in; never
+    written to the file, as it may come back with its keyring), `admin_consent_required`,
+    `blocked_by_policy`, `permissions_not_granted` and `client_refused` (Microsoft refuses the
+    app registration: a user's own client id deleted, `invalid_client`, `unauthorized_client`,
+    or another lasting client error to a refresh).
+  - `ListAccounts` fails with `Failed` like every other call when the core could not start: an
+    empty list would say "no accounts".
+  - Not built yet: `Quitting` (with `Quit`, M6) and the Flatpak handshake (`Hello`, `Prove`).
+- **How the daemon checks its callers** (built with M1, 2026-12-15; `crates/ipc`,
+  `CallerPolicy`). Each method call is judged before its arguments are used (zbus decodes them
+  as it dispatches; the method reads none before the check, and they are bounded by the bus's
+  message limit): a call without a sender (a peer-to-peer connection) is refused; then `GetConnectionCredentials` from the bus:
+  the caller's uid must be the daemon's, its security label the daemon's own (read once from the
+  bus; any difference, a label on one side only included, is refused, so a `snap.*` AppArmor
+  profile or another SELinux domain is out), and a `ProcessFD` is required. From the pidfd, in
+  `spawn_blocking`: the pid (`/proc/self/fdinfo`), the caller's pid, mount and user namespaces
+  (`/proc/<pid>/ns/*`, compared with the daemon's own), the absence of `/proc/<pid>/root/.flatpak-info`
+  and the executable (`/proc/<pid>/exe`, not ending in " (deleted)"); then the pidfd's pid is read
+  again, and a process gone in between is refused. Any read that fails refuses the call, so a
+  caller that made itself non-dumpable (its `/proc` entries unreadable) cannot call at all; the
+  window and the CLI therefore stay dumpable (only the daemon turns dumping off, §12). A caller
+  in another namespace is told to run it on the host. A caller that passes is "ours" when its
+  executable is `my-drive` or `my-drive-cli` in the daemon's own folder (`/proc/self/exe`'s
+  folder), and "another program of the user" otherwise, which may make only the "any" calls.
+  Refusals are logged with the caller's unique name, never its arguments: the first of each
+  caller at info, later ones at debug, so a program calling in a loop cannot fill the journal (the
+  daemon remembers up to 4,096 refused names, then starts again). Reading the properties
+  (`Version`, `RedirectUri`, `Providers`) is not checked: they are constants of the installed
+  program, the same for every caller. A caller that leaves the bus while its call starts a
+  sign-in or reports a view is found out when the call returns (`NameHasOwner`, answered in order
+  with the bus's own `NameOwnerChanged`), and what the call started is cancelled at once, as for
+  a caller that leaves later. Tests run the
+  rule against a real bus, the test binary standing for our program and a hard-linked copy of it
+  for another; the namespace rule was checked by hand with `unshare` (user, and user with pid
+  namespaces: both refused with the message), since CI's containers cannot make namespaces.
+- **The core in M1** (`crates/core`, decided 2026-12-15). The daemon claims its name first and
+  only then starts the core, so a second daemon that finds the name taken has read and written
+  nothing; calls that come in between wait for the start. It stops the core (five seconds at
+  most) before it gives the name up.
+  - **The account file**, `$XDG_STATE_HOME/my-drive/accounts.json` (`~/.local/state/my-drive/`),
+    beside the window's `window.toml`: what the daemon keeps of each account between runs, never a
+    token. JSON (`"version": 1`), because M1 keeps a handful of records written whole; the state
+    database of the sync engine (`crates/state`, SQLite) comes with M2 and may take the accounts
+    over then. Per account: a random 128-bit id (never reused), the provider, the name, the
+    canonical identity (§5), the client id, why it is signed out (the reasons above but
+    `missing`), the last storage figure with its time; and the queue of sign-ins to delete from
+    the password store. The folder is made 0700 and must be ours and not a link; the file is
+    0600, at most 16 MiB, opened without following links and without blocking (a FIFO in its
+    place is refused, not waited on), and written atomically (a new file in the same folder with
+    `O_EXCL`, synced, renamed over the old one, the folder synced; a test kills a writer at
+    random moments and finds a whole file every time). Every new field or value raises `version`,
+    so a version-1 file with something this build does not know was not written by my-drive:
+    unknown fields are refused, not carried along (2026-12-15, after review). A file that cannot
+    be read (not JSON, an unknown field at the top, more than 1,000 accounts) is renamed aside
+    (`accounts.json.set-aside-<time>`) and the daemon starts without accounts; when only some
+    records break a rule (unreadable, an unknown field, a duplicate or malformed id, an unknown
+    provider), they are dropped and the original is kept under that name too before the cleaned
+    file replaces it. The sign-in of a dropped record is left in the password store, never
+    queued for deletion: the record may be a newer my-drive's. The deletion queue holds at most
+    10,000 ids without duplicates; past it the oldest entry is given up (logged), its sign-in left
+    in the store. A file of a newer version stops the daemon with exit status 4, which the unit
+    does not restart, and is left alone. The parser is total and has a fuzz target
+    (`crates/core/fuzz`, `account_file`): any bytes, and whatever it reads reads back as itself
+    once written again; the largest file allowed reads in well under a second (a test).
+  - **Changes cut short.** An account being added is written with `"pending": "adding"` before
+    its token is stored and loses the mark after; one being signed out is marked `signing_out`
+    before its token is deleted. At start a marked record is dropped and its token queued for
+    deletion, so a crash never leaves half an account or one the user removed. A change of client
+    id writes the new id with the old one as `previous_client_id` before the new token is stored;
+    if the daemon stops in between, or the store is cut short (cancelled, no answer), the next
+    check tries the current id and, when Microsoft's answer stops the session (any of the reasons
+    above but another account's sign-in), the other one, and keeps whichever works.
+  - **Each account's task** loads its token, builds its session and checks the account: it renews
+    the access token when due, then reads the identity and compares it with the stored one before
+    anything else (§5, §12); another account's tokens sign it out with `account_mismatch`, kept
+    in the file, and nothing of them is used or stored; the same person with a new drive is
+    taken, and logged (no folder exists in M1); then the storage (DESIGN §5.5: at start, every 30
+    minutes, after a sign-in, when the window starts showing the account and the figure is older
+    than five minutes, and on `CheckNow`). Every answer that stops the session (the session's own
+    rule: `sign_in_again`, another account, admin consent, a policy, a missing permission, any
+    other OAuth client error to a refresh) signs the account out with its reason, kept in the
+    file, and drops the session: nothing more is asked of Microsoft until the user signs in again
+    (2026-12-15, after review). Failures wait one minute, doubling to 30; a throttled answer waits
+    Microsoft's time, never less than that doubling wait. `CheckNow` wakes the task at most once
+    in 30 seconds, counted from the last check and from the last wake-up, whatever the account's
+    state, and never before the time a throttled answer gave. A refresh token Microsoft rotates
+    is stored by the account's writer, and only once that session's identity check passed: a
+    personal account's ID token cannot name the account, so until then the token is held in
+    memory, and dropped when the check fails (2026-12-15). The newest only, one store at a time
+    per account (a lock per account shared with sign-in, sign-out and the deletion queue),
+    waiting for an unlock when the keyring is locked; signing out or signing in again stops the
+    writer first, an account being added or signed out starts no task, and the writer checks
+    under the account's lock that the account is not being signed out, which the sign-out holds
+    until the record is gone: no old token is written after a new one or after a deletion.
+  - **Background work never prompts** (2026-12-15, after review). The account's task waits for a
+    locked keyring instead of unlocking it; the writer and the deletion queue store and delete
+    with `SecretStore::store_without_prompt` and `delete_without_prompt`, which hand a prompt the
+    store asks for back to it unshown (`Prompt.Dismiss` before `Prompt.Prompt`). The account then
+    reads "keyring locked", and the work waits for the user's next own dealing with the store
+    (**Unlock** in the window, a sign-in or sign-out that reached it); only then is the prompt
+    shown, once. A store that shows no keyring, no default one or does not answer is watched for
+    changes (its signals, a service starting, quitting or replaced) and tried again at once,
+    with the doubling wait as a bound.
+  - **Signing in** follows DESIGN §7.3: the store is made ready before any browser opens (unlock,
+    or create the keyring); the browser is opened through the portal and, when none opens, the
+    address waits for **Copy sign-in address**; the identity is read; a new account already added
+    is refused, and a sign-in again must be the same account (§5). Four sign-ins at most run at
+    once, one per account; each is bound to the connection that started it, which alone sees its
+    progress and address, and is cancelled when that connection leaves the bus.
+  - **Signing out** deletes the token, then the record (`refuse`), or removes the record at once
+    and queues the deletion (`defer`, **Remove anyway**). A deletion that finds nothing while the
+    store shows no keyring at all is not taken for done (2026-12-15, after review): the keyring
+    holding the sign-in may be closed (KeePassXC with its database closed, a GNOME keyring file
+    that is not there), so `SecretStore::read` and `delete` answer `NoKeyring` then, the sign-out
+    asks the store to open a keyring as it does to unlock one (`waiting_for_keyring`), and a
+    queued deletion stays queued. Should the user create a new keyring at that prompt instead,
+    a sign-in kept in a keyring the store no longer opens cannot be reached by any program; it
+    stays there. The queue lives in the account file and is worked through whenever the store
+    answers (at start, after an unlock, when a keyring or a Secret Service appears), without
+    ever prompting by itself. Nothing is revoked at Microsoft: a public client has no
+    per-app revocation, and revoking the user's sessions would sign them out everywhere.
 - **Threads:** the daemon is a Tokio runtime. In the window, Qt's main thread draws; a Tokio thread
   holds the D-Bus proxy and delivers its signals to the Qt thread with `qt_thread().queue`.
 
@@ -287,6 +468,18 @@ and quota. The engine knows nothing provider-specific.
     clipboard managers. The redirect is registered as `http://localhost` (2026-12-15),
     `http://127.0.0.1` (RFC 8252 §8.3) is added if Entra accepts it, and the listener binds only
     loopback addresses: `127.0.0.1`, and `::1` too while the address is `localhost`. The reply page is static, loads nothing, and shows any error text escaped.
+  - **What the loopback redirect cannot prevent** (2026-12-15, after review). Any local program can
+    connect to the listener, and one that learns the `state` (it is in the sign-in address, which
+    a program of the same user can read: the browser's command line, the clipboard on request)
+    can send its own authorisation code first; RFC 8252 §8.3 accepts this residual risk for
+    native apps. PKCE stops it from using *our* code, but not from making us redeem *its* code,
+    which signs us in to the attacker's account, not to the user's. Its consequence would be the
+    user's files uploaded to someone else's OneDrive. So: **no file is uploaded for an account
+    before the user has seen and confirmed "Signed in as {email}"** in the folder step (DESIGN
+    §7.4), which is mandatory; the daemon enforces it when sync comes (M3): an account whose
+    confirmation is not recorded in the account file syncs nothing, and the confirmation is
+    recorded only through the window's or CLI's own call, after the identity check of that
+    session.
   - Without a browser on the machine (the CLI): first a flow that keeps PKCE (the CLI prints the
     sign-in address, the user signs in on another device and pastes the final redirect address
     back), then the device code flow. Device codes are what phishing campaigns abuse and many
@@ -307,13 +500,32 @@ and quota. The engine knows nothing provider-specific.
   Scopes: `offline_access`, `User.Read`, `Files.ReadWrite.All` (own files and files shared with
   you). SharePoint document libraries need `Sites.ReadWrite.All`, which many organisations reserve
   for administrator approval, so they come later and only when asked for.
-- Changes: `GET /me/drive/root/delta`, keeping the delta link per account. Personal and work
-  drives differ in details (deleted items, what a delta page carries); both are tested.
+- Changes: `GET /drives/{drive-id}/root/delta`, keeping the delta link per account. Personal and
+  work drives differ in details (deleted items, what a delta page carries); both are tested.
+  "Reading the drive" below has the decisions.
 - Uploads: simple `PUT` for small files, an **upload session** for large ones (chunks a multiple of
   320 KiB), resumed after a restart. An upload session's `uploadUrl` and a download URL are
   pre-authenticated, so they are secrets: never logged; `uploadUrl` is kept only in the state
   database and deleted when the session ends; download URLs are never stored.
-- Hash: **QuickXorHash**, the one hash every OneDrive type reports; implemented in `onedrive/`.
+- Hash: **QuickXorHash** (`hashes.quickXorHash`), the only hash Microsoft guarantees on both
+  personal and work or school drives (Graph's `hashes` resource; `sha256Hash` "isn't supported",
+  `sha1Hash` and `crc32Hash` only "if available"). Even it is documented "if available": a file
+  without one has an unknown hash, never a matching or a different one. Implemented in
+  `onedrive/` (`QuickXorHasher`, `QuickXorHash`, 2026-12-15). Microsoft defines it on the
+  QuickXorHash snippet page on learn.microsoft.com, by pseudo-code and a reference C#; the two
+  agree (the pseudo-code's block read as a 160-bit number, its length bytes landing where the
+  C# puts them), and where the prose is loose the C# decides: byte `k` of the content XORed
+  into a 160-bit vector at bit `11·k mod 160`, wrapping; the length as 64-bit little-endian
+  XORed into the last 8 bytes; the 20 bytes in standard base64 with padding. Because bytes 160
+  apart land on the same bits, ours folds the content into 160 one-byte columns as it streams
+  (wide XORs the compiler vectorises, no `unsafe`) and places the columns once at the end, so
+  any split of the content gives the same hash. A file is read through a 128 KiB buffer; the
+  call blocks, so async callers run it off the runtime's threads. Microsoft publishes no test
+  vectors, so it is checked against a port of Microsoft's C#, a naive bit-by-bit
+  implementation from the definition, the published vectors of rclone's Go port of Microsoft's
+  C# (used against OneDrive since 2018), vectors of our own past 4 GiB, property tests and a
+  fuzz target. The port and rclone's vectors are MIT-licensed test material, never installed
+  (`packaging/README.md`). Hashes are compared as bytes; only Graph's canonical text parses.
 - Throttling: obey `Retry-After` on `429`/`503`; back off, never hammer.
 - No push (webhooks need a public server); delta is polled, faster while local changes are pending.
 
@@ -470,6 +682,109 @@ URLs live on other hosts). The only plain HTTP is the loopback sign-in listener.
   in buffers wiped when it drops them; response bodies are read into zeroising buffers capped at
   1 MiB. Buffers inside hyper and rustls are beyond our reach.
 
+**Reading the drive** (`crates/onedrive`, decided 2026-12-15 with M2). Graph's contract as read
+that day from Microsoft's pages: [driveItem: delta](https://learn.microsoft.com/graph/api/driveitem-delta),
+[list children](https://learn.microsoft.com/graph/api/driveitem-list-children),
+[driveItem](https://learn.microsoft.com/graph/api/resources/driveitem),
+[itemReference](https://learn.microsoft.com/graph/api/resources/itemreference),
+[remoteItem](https://learn.microsoft.com/graph/api/resources/remoteitem),
+[hashes](https://learn.microsoft.com/graph/api/resources/hashes),
+[fileSystemInfo](https://learn.microsoft.com/graph/api/resources/filesysteminfo),
+[best practices for scanning](https://learn.microsoft.com/onedrive/developer/rest-api/concepts/scan-guidance)
+and the [OneDrive error codes](https://learn.microsoft.com/onedrive/developer/rest-api/concepts/errors).
+- **Addresses.** `GET /drives/{drive-id}/root/delta`, `/drives/{drive-id}/root/children` and
+  `/drives/{drive-id}/items/{item-id}/children`, never `/me/drive/…`: every request names the
+  drive the account was bound to, so after an organisation replaces a user's OneDrive the old
+  drive's requests fail instead of quietly reading another drive (§6, one root, one drive). Each
+  id is percent-encoded as one path segment (only ASCII letters, digits and `-._~!` stay as
+  they are, so `/`, `%`, `?`, `#`, `:` and `\` cannot add a segment, a query or Graph's
+  `:path:` syntax), ids are 1 to 512 bytes of visible ASCII and never `.` or `..`, and the
+  address built is checked to be on Graph exactly as built.
+- **What is asked for.** `$select=id,name,size,eTag,cTag,lastModifiedDateTime,fileSystemInfo,
+  parentReference,file,folder,package,remoteItem,root,deleted` and `$top=200` (children's
+  documented default page size; delta documents `$select` and `$top`). Graph carries the query
+  into the links it returns (the scanning guide's example shows `$select` in a `deltaLink`).
+  `fileSystemInfo.lastModifiedDateTime` is the time the uploading client gave the file (the one
+  to give the local copy); `lastModifiedDateTime` is the service's.
+- **Links.** `@odata.nextLink` and `@odata.deltaLink` are followed only when they are `https` on
+  `graph.microsoft.com` (no other port, no user name, no fragment) under `/v1.0/`: checked when
+  a page is read and again before the access token goes with one, since stored links come back
+  from the state database. At most 16 KiB of visible ASCII; never logged (`Debug` prints the
+  length), since the link is the account's position in its change feed. A delta page must carry
+  exactly one of the two (the documented shape); neither or both refuses it.
+- **A page is taken whole or refused whole.** Its body is capped at 8 MiB (a `Content-Length`
+  over it is refused unread) and it holds at most 5,000 items, counted while it is parsed, so a
+  hostile server can make a page fail but not make us allocate without bound; JSON nesting is
+  bounded by serde_json's recursion limit, and nothing read is indexed or unwrapped. Unknown
+  fields are ignored, and an optional field that is missing, `null` or of another type counts as
+  absent (a size, a time, a tag). What the tree is built from is required: every id; a present
+  item's name (non-empty, no `/`, no NUL, at most 2,048 bytes: OneDrive's 400 UTF-16 units of
+  path are at most 1,200 bytes) and, unless it is the root, its parent's id; that its
+  `parentReference.driveId`, when given, is the drive asked for (personal ids compared in their
+  canonical form); at most one root per page, never reported deleted; no item its own parent.
+  Anything else is `InvalidResponse` and nothing of the page is used. An item is never dropped
+  on its own: once a full enumeration ends, the state database marks what it did not list as
+  missing, so a dropped item would look deleted. Names `.` and `..` and names over 255 bytes are
+  kept and left to the local side to report (§6); a deleted item's name that breaks the rules is
+  dropped (deleted items are matched by id).
+- **The hash** is `Known`, `Missing` or `Malformed` (`FileHash`); only `Known` compares, the
+  other two are an unknown hash. A malformed one is logged at `warn` with the item's id (never
+  its name), since Graph documents the hash as "if available", not as another text (decided
+  2026-12-15 with the QuickXorHash review).
+- **Personal and work drives** (the delta page's tables): delta never carries
+  `parentReference.path` ("track items by id"); on work drives created and modified items have
+  no `cTag`, and deleted items no `cTag` and no name; on personal drives deleted items have no
+  `cTag` and no size. The root is in the first enumeration on both; a work drive's root carries a
+  `parentReference` naming only its drive, which the parser checks and drops (the root has no
+  parent). The same id may appear more than once in a sequence; every entry is handed on in
+  Graph's order and the last one counts. Graph's note that a folder is deleted locally "only if
+  it is empty after syncing all the changes" is the engine's rule too (§6).
+- **Expired links and resyncs.** Graph answers `410 Gone` when it cannot give the changes since a
+  link, with `resyncChangesApplyDifferences` or `resyncChangesUploadDifferences` (the OneDrive
+  error list also spells them `resyncApplyDifferences`, `resyncUploadDifferences`, and has
+  `resyncRequired`), at the top or in any `innerError` (read 16 deep at most). Each becomes a
+  typed `DeltaAnswer::Resync(ApplyDifferences | UploadDifferences | Unspecified)`, never an
+  error and never an empty page; any resync code under another status counts too, and a `410`
+  without a known code is `Unspecified`, handled as `UploadDifferences`, the more careful one.
+  The `Location` header's fresh link is not followed: a new enumeration from our own address is
+  the same "fresh enumeration from scratch", with our `$select` and `$top`, and one fewer
+  address taken from outside. What the engine does with it (§6): a full enumeration compared
+  with the base, never a deletion because of the resync alone; items it does not list become
+  missing in the state database and fall under the safety limits. `ApplyDifferences` lets the
+  server's version win, deletions included (to the trash, within the limits), for items whose
+  local copy still matches the base; `UploadDifferences` and `Unspecified` upload again local
+  items the server did not list, and files that differ keep both copies.
+- **Headers.** No `Prefer` header is sent. `hierarchicalsharing` and `deltashowsharingchanges`
+  are about sharing information, which we do not ask for; `deltashowsharingchanges` needs
+  `deltashowremovedasdeleted` and `deltatraversepermissiongaps` and, to be processed correctly,
+  `Sites.FullControl.All`; all of them are for permission scanning on work drives, where a
+  user's own drive has no permission gaps. They come back with shared folders (phase 4), where
+  losing access to an item matters. `deltaExcludeParent` is not sent: the parents keep each page's
+  tree whole. `token=latest` is not used: Graph says a full local copy must start with a full
+  delta enumeration.
+- **Children** are for looking at one folder now; the tree comes from delta only (Graph: paging
+  children is not guaranteed to return every item while the folder changes). Deleted items in a
+  listing are left out.
+- **Shared items** (`remoteItem`: a folder someone shared that the user added to their OneDrive,
+  or a work drive's shortcut to a library) are `ItemKind::Shortcut` with their target's drive,
+  id and kind. Decided for M2 to M6: shown in the folder tree for what they are, never as an
+  empty folder or a file, and never entered, downloaded, uploaded into or deleted; syncing them
+  is phase 4 ("OneDrive shared folders"). Their content lives in another drive and is not in this
+  drive's delta, so a folder in their place would hold nothing and would later look as if
+  everything in it had been deleted; and writing into someone else's folder needs its own design
+  (their drive's delta, permissions that can be withdrawn). A local item with a shortcut's name
+  is reported as a name the remote side holds, never merged into it. Packages (`package`, such as
+  a OneNote notebook) are shown as one item and not synced, the same way.
+- **Errors.** Any other Graph error is `Provider` with its status and code (`404` on delta means
+  the drive is not there, on children that the folder is not), never an empty page. Throttling,
+  retries, the four-request limit and the `401` refresh are the session's, as for every Graph
+  call.
+- **Checked live** (waiting for the test accounts, ROADMAP M2): that personal drives honour
+  `$select` and `$top` in delta, accept `/drives/{id}` with the canonical (lowercase, padded) id,
+  and write `parentReference.driveId` in a form the canonical comparison matches; that children
+  and delta give the same item the same id byte for byte; that no `quickXorHash` is malformed;
+  and the shapes of deleted items on both drive types. The fixtures change if Graph differs.
+
 **Later:** Dropbox, Box, Nextcloud/WebDAV, others, each as one more `Remote`.
 
 ## 6. The sync engine
@@ -588,6 +903,148 @@ the folder with `O_DIRECTORY | O_NOFOLLOW` before comparing its identity.
   disk without stable inodes (FAT, exFAT) is refused with an explanation: changes made elsewhere
   are invisible to inotify, and identity by inode does not hold.
 
+### The state database
+
+`crates/state` (`my-drive-state`, built with M2, decided 2026-12-15) keeps, for each account, the
+remote tree as the provider last described it (item id, parent id, name, kind, size, content
+hash, `eTag`, `cTag`, modified time, and whether it exists) with the drive's delta link, the
+selective-sync exclusions, the sync roots and the base with each local file's identity. M3 and
+M4 add the plan journal, the temporary files and the upload sessions to it, each as a migration.
+
+- **SQLite, through `rusqlite`, with the SQLite that `libsqlite3-sys` bundles** (3.55.0 today).
+  SQLite is what sync clients use for this (OneDrive's and Nextcloud's own clients, abraunegg's
+  `onedrive`): transactions that survive a power cut, recursive queries for tree walks, and a
+  file the user's tools can open. Bundled rather than the system's, so every distribution and the
+  Flatpak run the one library, with the one set of options, that the crash and corruption tests
+  ran against, and building needs no `-dev` package. Distributions whose policy forbids bundled
+  copies (Fedora, Debian) build with `LIBSQLITE3_SYS_USE_PKG_CONFIG=1`, which links their own
+  library instead: checked on 2026-12-15 with Fedora 45's SQLite 3.54.1, against which every test
+  of the crate passes. `Store::open` refuses a library older than 3.45.3, the oldest
+  `libsqlite3-sys` builds against. A key-value store (`redb`, `sled`) would need the tree walks
+  written by hand; a JSON file cannot apply a page of a million-item drive atomically.
+- **One file per account**, `$XDG_STATE_HOME/my-drive/state/<account id>.sqlite3`, with SQLite's
+  `-wal` and `-shm` beside it: damage, a lock or the removal of one account's database touches no
+  other, and accounts never wait for each other's writes. The account list therefore stays in the
+  core's `accounts.json` (§4, "The account file"); each database records the account it belongs
+  to and is refused (`OtherAccount`, left as it is) when opened for another. The folder is made
+  0700 and the files 0600 whatever the umask, and put back when found wider; the folder and the
+  file must be the user's own and are never followed through a symbolic link (`O_NOFOLLOW`,
+  `SQLITE_OPEN_NOFOLLOW`); a link, a folder, a FIFO or another user's file is refused untouched.
+- **Each connection:** the write-ahead log, so the daemon answers D-Bus calls from a read-only
+  connection (`Store::reader`) while the engine writes; `synchronous = FULL`, because every plan
+  step is recorded before it runs and that record must survive a power cut (with the log,
+  `NORMAL` can lose the last commits); foreign keys on, every table `STRICT`; defensive mode, no
+  double-quoted strings, an untrusted schema, `cell_size_check`; `secure_delete`, so a removed
+  row (an upload address, M4) is overwritten; a five-second busy wait; the log cut back to 32 MiB
+  after a checkpoint. On a file system without the shared memory the log needs, the rollback
+  journal stays, which is as safe, only without concurrent readers, and a warning is logged.
+- **Schema and migrations:** `PRAGMA application_id` marks the file as ours (`MyDr`) and
+  `user_version` is the schema version. Each migration runs in one `IMMEDIATE` transaction with
+  its version bump, so a crash leaves the version before or after it; a released migration is
+  never edited (a test pins each one's fingerprint), a change is a new one. A database of a newer
+  version is refused and left as it is (`Newer`), like the account file.
+- **Creating, and the final name:** a new database is built as `<name>.new` with a rollback
+  journal, synced, renamed into place with `RENAME_NOREPLACE`, and the folder synced, so the final
+  name only ever holds a whole, initialised database; a `.new` left by a crash is removed at the
+  next open, and nothing else ever is. SQLite files left without their database (`-wal`, `-shm`,
+  `-journal`) are renamed aside as `.orphaned-<time>` before a new database takes the name: a log
+  of another database would be replayed into it. Each database gets a random 128-bit id at
+  creation; the core can keep it to notice a database that was replaced or lost.
+- **Damage is set aside, never reset in silence.** Every open runs `PRAGMA integrity_check` and
+  `foreign_key_check` (a few seconds once per start on a very large drive). Only SQLite's own
+  verdict (`SQLITE_CORRUPT`, `SQLITE_NOTADB`), a failed check, a file under the final name that
+  holds no my-drive data (an empty or truncated file), or a record it cannot read makes a file
+  unreadable; it is then renamed, with its `-wal`, `-shm` and `-journal`, to
+  `<name>.unreadable-<time>` (a number added rather than replace anything), a new database is made
+  that records it replaced one (`Origin::ReplacedUnreadable`, kept across restarts), and the
+  caller is told (`OpenEvent::Replaced`) to tell the user. Every other failure (I/O, a lock held
+  past the busy wait, a full disk, permissions, a newer version, another program's or account's
+  file) is an error that leaves the file exactly as it was. An empty new database can never look
+  like "everything was deleted": its base is empty, so no local file looks deleted (sync-safety,
+  invariant 3: unknown base means both changed), and its remote tree is incomplete until a full
+  enumeration ends (`TreeStatus::complete`), before which the engine plans nothing. Damage found
+  while running (`SQLITE_CORRUPT`, or a value that breaks its type's rule) is `Error::Corrupt`:
+  the account stops, and the next open checks the file and sets it aside if it is.
+- **The change feed, one page at a time:** each delta page is applied with its link in one
+  `IMMEDIATE` transaction, all of it or nothing; a test kills a writer at random moments,
+  mostly inside a page's transaction, and every time the database opens unharmed with the tree
+  of exactly the pages its cursor names. The cursor is the next link while a sequence runs (so a
+  long first enumeration resumes after a restart), the delta link at rest, or the start of a full
+  enumeration; a page is applied only with the cursor it was fetched with (`StaleCursor`), so a
+  page fetched before a restart or a resync can never land after it. An expired next link starts
+  the sequence again (`restart_sequence`); Graph's `410 Gone` starts a full enumeration
+  (`begin_resync`) while the old tree stays whole until it ends. Each attempt at a sequence has
+  a generation of its own (it goes up when a sequence completes or restarts and when a full
+  enumeration begins), and every item carries the generation that last listed it, so a
+  sequence's last page knows exactly what the sequence listed, and nothing listed only by an
+  abandoned attempt counts. When a full enumeration completes, what it did not list becomes
+  `missing`, never deleted by us: the engine compares it with the base under the safety limits.
+  Why the resync happened (Graph's `resyncChangesApplyDifferences` or
+  `resyncChangesUploadDifferences`; a `410 Gone` that does not say counts as the second, the
+  more careful) is recorded with it and kept through the enumeration, restarts and crashes until
+  the engine has compared the result with its base (`clear_resync`, refused while the
+  enumeration runs); a second resync before that keeps the more careful kind. The same item may
+  come more than once in a sequence, in one page or across pages: each entry is applied in
+  order, so its last entry is what it is.
+- **Deletions and the tree's shape:** a deleted item stays as a tombstone that keeps its last
+  known name, parent and content (work drives leave the name out). Personal drives report only
+  a deleted folder, not what was in it, and Graph promises no order within a sequence: the
+  folder's tombstone can come pages before the entry that moved a subfolder out of it first.
+  So a tombstone deletes nothing below it at once; when the sequence's last page is applied,
+  what is still present below a folder the sequence reported deleted is deleted with it, except
+  what the sequence listed itself (moved out, or listed as present there) and what is below
+  that. Until then those items are present without a path, like a child whose parent has not
+  arrived. (The first version deleted below a tombstone at once; the property test found
+  the order that lost a moved folder's contents, 2026-12-15.) An item restored from the
+  recycle bin comes back by its id. Parents have no foreign key: within a sequence a child may
+  arrive before its parent and a move may briefly close a loop. So every walk is bounded (2048
+  levels, the most a path within `PATH_MAX` can have) and only items joined to the root through
+  present items have a path; after a completed sequence of a consistent drive there are no
+  others. A page that breaks a rule (a second root, an item that is its own parent, a non-root
+  without a parent, a size beyond any file) is refused whole. A drive's root is never lost: a
+  tombstone for it, the root listed as another kind, and the last page of a full enumeration
+  that did not list it are refused too (the fuzz target checks that no accepted page ever loses
+  the root); taking them would leave every item without a path. Names are stored as the provider
+  sent them, two siblings of one name included (a path lookup then answers `Ambiguous`, never a
+  guess): the local side decides what Linux can hold (above, "Names one side cannot hold").
+- **The folder tree for selective sync:** a folder's subfolders, each with everything below it
+  (files, folders, bytes, whether it has subfolders), and the files directly in it ("Files outside
+  folders" at the root), summed from the files by a recursive query when asked (DESIGN §8). The
+  tree's summary also counts what is kept (not under an excluded folder). Packages (Graph's
+  `package` facet, such as `OneNote` notebooks), shortcuts to another drive's folder (the
+  `remoteItem` facet, "Add to my files"; their content is not in this drive's change feed) and
+  items with no facet this version knows are kept with a path, so a page stays whole, but are
+  neither files nor folders there. Exclusions are stored by folder id, so a rename or a move
+  keeps them; only present folders other than the root can be excluded, and a list with any other
+  id is refused whole. Storing them removes nothing: that is the engine's, under "Excluding a
+  folder" above.
+- **Sync roots and the base** (kept now, used from M3): a root is a local folder bound to a drive
+  folder, with its path as bytes and its identity, unique per drive folder and per path. A base
+  item is what both sides had at its last sync: the remote id, parent, name, kind, size, hash,
+  tags and time, and the local identity, size and modification time. Base items are found by
+  id, by parent and by local identity; a hard link's paths share an identity, and the same inode
+  with another birth time is another file.
+- **The boundary with the provider:** `my-drive-state` has its own types (`DeltaPage`,
+  `DeltaItem`, `RemoteEntry`, `Tombstone`, `ItemKind`, `ResyncKind`) and does not depend on
+  `my-drive-onedrive`, nor the provider on it: the database serves Google Drive in phase 2 with
+  the same tables, and the provider crate stays free of SQLite. The engine (`crates/sync`) maps
+  one to the other, field by field, and the mapping cannot fail: the provider's ids and links
+  are checked against the same limits (1 to 512 bytes of visible ASCII; links up to 16 KiB). A
+  shortcut (`remoteItem`) and an item with no known facet keep kinds of their own, shown but
+  never entered or synced; a tombstone of unknown kind has no kind (it keeps the last known
+  one); a missing or malformed hash is no hash (unknown, never equal or different); a folder's
+  child count is not kept (counts come from the tree). The provider checks a link's host
+  before it sends the account's token to it.
+- **Blocking:** every call blocks; the daemon runs the account's `Store` on a thread of its own or
+  in `spawn_blocking`, and answers D-Bus calls from a `Reader`. One `Store` per account at a time:
+  the daemon's bus name is the lock.
+- **Tests:** scripted scenarios against a database in a temporary folder; property tests against
+  a model drive (random creates, renames, moves, edits, deletions, restores and resyncs, sent in
+  random order and random pages, with or without the children of a deleted folder), checking
+  that the database holds exactly the model's tree, that page by page equals all at once, and
+  that the readers keep their rules mid-sequence; the crash test above; corruption, permission and
+  migration tests; and the `delta_sequence` fuzz target (`crates/state/fuzz`).
+
 ## 7. Files on demand (phase 3)
 
 The sync engine stays the same; only how files appear locally changes. A **FUSE** file system
@@ -691,14 +1148,24 @@ Everything goes through freedesktop standards, and through the portal when runni
     identity the provider reports (tenant id, user's object id, drive id; §5) with the one
     recorded for the account: on a mismatch it refuses the token, syncs nothing and asks the
     user to sign in again (see "Who else can reach the tokens" below).
-  - **What each error becomes** (`SecretStore` errors to the daemon's results; DESIGN §7.3,
-    §9.4, §9.7): `Locked`, `NoKeyring`, `Dismissed` and a cancelled `delete` whose items are
-    still there are `KeyringStillLocked` for `SignOut(refuse)`, and the sign-in step's "Unlock
-    your keyring" / "The keyring is still locked"; `NoService`, `ServiceVanished`, `TimedOut`,
-    `BusClosed`, `Refused`, `Protocol`, `Crypto` and `Bus` are `NoSecretStore` (the cause
-    logged); `EncryptionUnsupported` is `NoSecretStore` with its own sentence (DESIGN has no row
-    for it yet); `SignOut(defer)` queues the deletion for every error. The full table is in
-    `crates/secrets/src/error.rs`.
+  - **What each error becomes** (`SecretStore` errors to the daemon's results; DESIGN §5.2,
+    §7.3, §9.4, §9.7; updated 2026-12-15 with M1). Signing in: `Locked` is the
+    `waiting_for_keyring` step and an unlock, then `keyring_still_locked` if it stays locked;
+    `NoKeyring` is the `creating_keyring` step when the store has no keyring at all
+    (`no_keyring_open` when the user closes its window) and `no_default_keyring` when it has
+    keyrings but no default; `Dismissed` is `keyring_still_locked`; `Cancelled` is `aborted`;
+    every other error is `no_secret_store` with a reason: `not_running` (`NoService`),
+    `no_encryption` (`EncryptionUnsupported`) or `not_answering` (the rest, the cause in the
+    details). `SignOut(refuse)` answers `ok`, `keyring_still_locked` (also when the store shows
+    no keyring and the user does not open or create one), `no_secret_store{reason}` (`not_running`
+    or `not_answering`: a deletion opens no encrypted session, so `no_encryption` never comes),
+    `no_default_keyring` (the store has keyrings but no default), `cancelled`, or `failed` with
+    details when the account file cannot be written (the account stays as it was);
+    `SignOut(defer)` queues the deletion for every store error. An account's task makes the same
+    errors its state (`keyring_locked`, `no_default_keyring`, `secret_store_missing{reason}`);
+    `PromptNeeded`, which only the calls that never prompt return, is `keyring_locked` until the
+    user deals with the store; a store that answers but holds no sign-in is
+    `signed_out{missing}`. The full table is in `crates/secrets/src/error.rs`.
   - **Who else can reach the tokens** (recorded 2026-12-15, after review): the Secret Service
     has no access control between programs of the same user. Any program in the session can
     read our items from an unlocked keyring, plant an item with our attributes, or, where no
@@ -710,7 +1177,11 @@ Everything goes through freedesktop standards, and through the portal when runni
     a planted token cannot make it sync another account into the user's folders.
   - **Prompts:** reading never prompts; a locked keyring is reported (`Locked`) and the daemon
     either asks the service to unlock it (`Unlock`, the service shows its own dialog; one prompt at
-    a time, DESIGN §4.5) or waits until something else unlocks it. A service that answers
+    a time, DESIGN §4.5) or waits until something else unlocks it. Only what the user started
+    asks: a sign-in, a sign-out, **Unlock**; work the user did not start (storing a rotated
+    sign-in, the deletion queue) uses the calls that never prompt (`store_without_prompt`,
+    `delete_without_prompt`: a prompt the service asks for is handed back unshown,
+    `PromptNeeded`) and waits for the user (§4, "Background work never prompts"). A service that answers
     `Unlock` with no prompt while things stay locked (it unlocks in a window of its own) is
     waited for like any other unlock; `Dismissed` means only that the service said the prompt
     was dismissed, and a prompt that ends without that while something is still locked is
@@ -810,6 +1281,24 @@ portals and need no permission. Flathub's linter is run on this list before the 
 Ubuntu 25.04 or newer, or a current Fedora or openSUSE; older releases (Ubuntu 24.04 ships Qt 6.4)
 use the Flatpak.
 
+**The window is tied to its Qt minor version** (2026-12-15, the code review). The window reaches
+the compositor and the X server through Qt's QPA interface (`qpa/qplatformnativeinterface.h`,
+DESIGN §4.1), which Qt keeps stable only within a minor version, and it calls virtual functions
+of it. A native package is therefore built against one Qt and runs only with that Qt, exactly as
+every distribution handles programs that use Qt's private API:
+
+- **Fedora**: `Requires: qt6-qtbase%{?_isa} = %{_qt6_version}` (the Fedora Qt packaging
+  guideline for private API users); a Qt update rebuilds the package.
+- **Debian and Ubuntu**: `Depends: qt6-base-private-abi (= <the Qt version built against>)`, the
+  virtual package Qt's core library provides for this (Debian 13: `libqt6core6t64` provides
+  `qt6-base-private-abi (= 6.8.2)`, checked in a `debian:trixie` container on 2026-12-15); a Qt
+  transition rebuilds it.
+- **Flatpak**: nothing to do: the runtime pins Qt, and a runtime update is a new build.
+
+The build also refuses a Qt Gui without Wayland or X11 support (`QT_CONFIG(wayland)`,
+`QT_CONFIG(xcb)`); Debian 13's and Fedora's Qt have both (Debian 13 checked in the same container:
+`QT_FEATURE_wayland 1`, `QT_FEATURE_xcb 1`).
+
 ## 10. The interface
 
 Our own controls on Qt Quick's Basic style, one `Theme` singleton with light and dark tokens,
@@ -906,4 +1395,5 @@ A notification when something needs the user; silence otherwise.
   line limit, whose split would start a new entry. When stderr is the journal,
   each line starts with its syslog priority (`<3>`, `<4>`, `<6>`, `<7>`), so `journalctl -p err`
   finds errors.
-- The state database is created 0600 under `$XDG_STATE_HOME`; the cache 0700.
+- The state database is created 0600 in a 0700 folder under `$XDG_STATE_HOME` (§6, "The state
+  database"); the cache 0700.

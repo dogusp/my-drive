@@ -1,36 +1,337 @@
-//! The server side of the daemon's interface: the object the daemon serves and how it claims
-//! its name on the bus.
+//! The server side of the daemon's interface: the object the daemon serves, what it asks of the
+//! daemon's core ([`Backend`]), the signals it sends ([`Event`], [`emit`]) and how it claims its
+//! name on the bus.
+
+use std::{
+    collections::HashSet,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use zbus::{
     Connection,
     fdo::{RequestNameFlags, RequestNameReply},
     interface,
-    object_server::Interface,
+    message::Header,
+    names::{BusName, OwnedUniqueName},
+    object_server::{Interface, SignalEmitter},
 };
 
-use crate::{BUS_NAME, Error, OBJECT_PATH};
+use crate::{
+    BUS_NAME, Error, OBJECT_PATH,
+    caller::{Admitted, CallerPolicy, Refusal},
+    error::DaemonError,
+    types::{
+        AccountDetails, AccountStatus, AccountStorage, AccountSummary, PROVIDER_ONEDRIVE,
+        PROVIDER_ONEDRIVE_NAME, Page, RenameResult, SecretStoreState, SignInStep, SignOutData,
+        SignOutStep, StepData, WhenStoreUnreachable, is_id,
+    },
+};
+
+/// A boxed future the [`Backend`] returns, so the trait can be used as `dyn Backend`.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// What the interface asks of the daemon's core. The interface checks the caller (see
+/// [`CallerPolicy`]) and the shape of every argument before it calls one of these: account and
+/// operation ids have the shape of [`is_id`], choices are parsed, texts are bounded. The core
+/// checks the rest (whether an id exists and belongs to the caller).
+///
+/// `caller` is the unique bus name of the connection that made the call: the core binds the
+/// sign-ins and sign-outs it starts, and the view it reports, to it, and forgets them when that
+/// connection leaves the bus.
+pub trait Backend: Send + Sync + 'static {
+    /// The accounts in the order they were added; `Failed` when the core could not start (an
+    /// empty list would say "no accounts").
+    fn list_accounts(&self) -> BoxFuture<'_, Result<Vec<AccountSummary>, DaemonError>>;
+    /// The connection `caller` left the bus: its sign-ins stop and its view is forgotten. The
+    /// daemon calls it for every connection that leaves; the interface also calls it when the
+    /// caller of a call that started something for it is gone by the time the call returns.
+    fn caller_left(&self, caller: &OwnedUniqueName);
+    /// One account's status.
+    fn account_status(&self, account: String) -> BoxFuture<'_, Result<AccountStatus, DaemonError>>;
+    /// One account's storage.
+    fn account_storage(
+        &self,
+        account: String,
+    ) -> BoxFuture<'_, Result<AccountStorage, DaemonError>>;
+    /// One account's details.
+    fn account_details(
+        &self,
+        account: String,
+    ) -> BoxFuture<'_, Result<AccountDetails, DaemonError>>;
+    /// Checks the sign-in and the storage of an account now (ignored while a check runs and
+    /// within 30 seconds of the last one).
+    fn check_now(&self, account: String) -> BoxFuture<'_, Result<(), DaemonError>>;
+    /// What the password store can do now.
+    fn check_secret_store(&self) -> BoxFuture<'_, SecretStoreState>;
+    /// Asks the password store to unlock (or create) its default keyring, without waiting for
+    /// the user's answer.
+    fn unlock_keyring(&self) -> BoxFuture<'_, ()>;
+    /// Starts adding an account; returns the sign-in's id. `client_id` is `None` for the
+    /// built-in one.
+    fn begin_sign_in(
+        &self,
+        caller: OwnedUniqueName,
+        provider: String,
+        client_id: Option<String>,
+    ) -> BoxFuture<'_, Result<String, DaemonError>>;
+    /// Stops a sign-in the caller started.
+    fn cancel_sign_in(
+        &self,
+        caller: OwnedUniqueName,
+        id: String,
+    ) -> BoxFuture<'_, Result<(), DaemonError>>;
+    /// The address of a sign-in the caller started, for **Copy sign-in address**.
+    fn sign_in_address(
+        &self,
+        caller: OwnedUniqueName,
+        id: String,
+    ) -> BoxFuture<'_, Result<String, DaemonError>>;
+    /// Starts signing an account in again; returns the sign-in's id.
+    fn reauthenticate_account(
+        &self,
+        caller: OwnedUniqueName,
+        account: String,
+    ) -> BoxFuture<'_, Result<String, DaemonError>>;
+    /// Starts signing an account in again with another client id (`None`: the built-in one);
+    /// returns the sign-in's id. The id is replaced only when it succeeds as the same account.
+    fn set_client_id(
+        &self,
+        caller: OwnedUniqueName,
+        account: String,
+        client_id: Option<String>,
+    ) -> BoxFuture<'_, Result<String, DaemonError>>;
+    /// Renames an account; `name` was checked with [`crate::types::check_name`] already.
+    fn rename_account(
+        &self,
+        account: String,
+        name: String,
+    ) -> BoxFuture<'_, Result<RenameResult, DaemonError>>;
+    /// Starts signing an account out; returns the sign-out's id.
+    fn sign_out(
+        &self,
+        caller: OwnedUniqueName,
+        account: String,
+        when_store_unreachable: WhenStoreUnreachable,
+    ) -> BoxFuture<'_, Result<String, DaemonError>>;
+    /// Stops a sign-out the caller started, if its sign-in is not deleted yet.
+    fn cancel_sign_out(
+        &self,
+        caller: OwnedUniqueName,
+        id: String,
+    ) -> BoxFuture<'_, Result<(), DaemonError>>;
+    /// What the caller's window shows.
+    fn report_view(
+        &self,
+        caller: OwnedUniqueName,
+        account: Option<String>,
+        page: Page,
+        focused: bool,
+    ) -> BoxFuture<'_, Result<(), DaemonError>>;
+}
+
+/// The constants the object serves as properties.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct About {
+    /// The daemon's version, as in its `Cargo.toml`.
+    pub version: String,
+    /// The redirect address registered for the client id (`http://localhost`), for the client
+    /// id dialogs (DESIGN §9.4).
+    pub redirect_uri: String,
+}
+
+/// The longest client id accepted, in bytes; a GUID is 36.
+const CLIENT_ID_MAX: usize = 64;
+/// The longest account name accepted before it is checked, in bytes: 64 characters of 4 bytes,
+/// with room for the spaces trimming removes.
+const NAME_BYTES_MAX: usize = 1024;
+/// The longest provider id accepted, in bytes.
+const PROVIDER_MAX: usize = 64;
 
 /// The object the daemon serves at [`OBJECT_PATH`], implementing [`crate::INTERFACE`].
 ///
-/// Everything it answers comes from the state the daemon gives it; it decides nothing itself.
+/// It decides nothing itself: it checks who calls ([`CallerPolicy`]) and the shape of every
+/// argument, then asks the [`Backend`]. Its members are listed in the crate's documentation.
 ///
 /// Every error a member of the interface returns is named under [`crate::ERROR_PREFIX`], never
 /// `org.freedesktop.DBus.Error.*`, which clients read as the bus's answers (the crate's "Error
 /// names"). The tests below call the interface every way it can fail and check that.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DaemonInterface {
-    version: String,
+    about: About,
+    backend: Arc<dyn Backend>,
+    policy: CallerPolicy,
+    /// The callers refused so far, so only the first refusal of each is logged at info.
+    refused: Arc<Mutex<HashSet<OwnedUniqueName>>>,
+}
+
+/// How many refused callers are remembered; past it the set starts again, and the next refusal
+/// of each is logged at info once more. Unique names are never reused on a bus.
+const REFUSED_REMEMBERED: usize = 4096;
+
+impl std::fmt::Debug for DaemonInterface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonInterface")
+            .field("about", &self.about)
+            .field("policy", &self.policy)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DaemonInterface {
-    /// Creates the object. `version` is the daemon's own version, as in its `Cargo.toml`
-    /// (`env!("CARGO_PKG_VERSION")` in the daemon).
+    /// Creates the object: `about` for its constant properties, `backend` for everything else,
+    /// `policy` to decide who may call.
     #[must_use]
-    pub fn new(version: impl Into<String>) -> Self {
+    pub fn new(about: About, backend: Arc<dyn Backend>, policy: CallerPolicy) -> Self {
         Self {
-            version: version.into(),
+            about,
+            backend,
+            policy,
+            refused: Arc::default(),
         }
     }
+
+    /// Whether `caller` is refused for the first time: a program that keeps calling is logged
+    /// once at info, then at debug, so it cannot fill the journal.
+    fn first_refusal(&self, caller: &OwnedUniqueName) -> bool {
+        let mut refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+        if refused.len() >= REFUSED_REMEMBERED {
+            refused.clear();
+        }
+        refused.insert(caller.clone())
+    }
+
+    /// Checks the caller of the call `header` belongs to; `own` for the calls only our own
+    /// window and CLI may make.
+    async fn admit(
+        &self,
+        connection: &Connection,
+        header: &Header<'_>,
+        own: bool,
+    ) -> Result<OwnedUniqueName, DaemonError> {
+        let Some(sender) = header.sender() else {
+            // A peer-to-peer connection has no sender: nobody the bus vouches for.
+            return Err(DaemonError::NotAllowed(
+                "the call came without a sender on the bus".to_owned(),
+            ));
+        };
+        let member = header.member().map(ToString::to_string);
+        let caller: OwnedUniqueName = sender.to_owned().into();
+        match self.policy.check(connection, sender).await {
+            Ok(Admitted::Own) => Ok(caller),
+            Ok(Admitted::Other) if !own => Ok(caller),
+            Ok(Admitted::Other) => {
+                if self.first_refusal(&caller) {
+                    tracing::info!(
+                        caller = %sender,
+                        member,
+                        "refused a call only my-drive's own window and CLI may make; \
+                         later refusals of this caller are logged at debug"
+                    );
+                } else {
+                    tracing::debug!(caller = %sender, member, "refused an own-only call again");
+                }
+                Err(DaemonError::NotAllowed(
+                    "my-drive's background service accepts this only from the my-drive window \
+                     and my-drive-cli installed on this system"
+                        .to_owned(),
+                ))
+            }
+            Err(refusal) => {
+                if self.first_refusal(&caller) {
+                    tracing::info!(
+                        caller = %sender,
+                        member,
+                        reason = %refusal,
+                        "refused a caller it does not admit; later refusals of this caller are \
+                         logged at debug"
+                    );
+                } else {
+                    tracing::debug!(caller = %sender, member, reason = %refusal, "refused a caller again");
+                }
+                Err(DaemonError::NotAllowed(refusal_text(&refusal)))
+            }
+        }
+    }
+
+    /// After a call that started something bound to `caller` (a sign-in, a view): when the
+    /// caller left the bus while the call ran, the departure may have come before the thing
+    /// existed and been missed, so it is told again now. The bus answers `NameHasOwner` in
+    /// order with its `NameOwnerChanged`, so a caller still there is told later by the
+    /// departure itself.
+    async fn forget_if_gone(&self, connection: &Connection, caller: &OwnedUniqueName) {
+        forget_if_gone(&*self.backend, connection, caller).await;
+    }
+}
+
+/// [`DaemonInterface::forget_if_gone`].
+async fn forget_if_gone(backend: &dyn Backend, connection: &Connection, caller: &OwnedUniqueName) {
+    let present = async {
+        zbus::fdo::DBusProxy::builder(connection)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await?
+            .name_has_owner(BusName::from(caller.as_ref()))
+            .await
+            .map_err(zbus::Error::from)
+    };
+    match present.await {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::debug!(caller = %caller, "the caller left while its call ran");
+            backend.caller_left(caller);
+        }
+        Err(error) => {
+            // Fail closed: what cannot be confirmed alive is treated as gone.
+            tracing::debug!(caller = %caller, %error, "cannot tell whether the caller is still on the bus");
+            backend.caller_left(caller);
+        }
+    }
+}
+
+/// What a refused caller is told.
+fn refusal_text(refusal: &Refusal) -> String {
+    match refusal {
+        Refusal::OtherNamespace(_) => "my-drive's background service accepts calls only from \
+                                       programs running on this system itself, not inside a \
+                                       container (toolbox, distrobox) or a sandbox; run it on \
+                                       the host"
+            .to_owned(),
+        other => format!("my-drive's background service does not accept this caller: {other}"),
+    }
+}
+
+/// Checks an account id's shape.
+fn account_id(account: &str) -> Result<String, DaemonError> {
+    if is_id(account) {
+        Ok(account.to_owned())
+    } else {
+        Err(DaemonError::UnknownAccount(
+            "no account has this id".to_owned(),
+        ))
+    }
+}
+
+/// Checks a client id's length; its form is checked by the core. Empty means the built-in one.
+fn client_id(text: &str) -> Result<Option<String>, DaemonError> {
+    if text.len() > CLIENT_ID_MAX {
+        return Err(DaemonError::InvalidArgument(
+            "that isn't a client id".to_owned(),
+        ));
+    }
+    Ok((!text.is_empty()).then(|| text.to_owned()))
+}
+
+/// Parses a choice sent as a string.
+fn choice<T: serde::de::DeserializeOwned>(text: &str, what: &str) -> Result<T, DaemonError> {
+    if text.len() > 64 {
+        return Err(DaemonError::InvalidArgument(format!("unknown {what}")));
+    }
+    let deserializer: serde::de::value::StrDeserializer<'_, serde::de::value::Error> =
+        serde::de::IntoDeserializer::into_deserializer(text);
+    T::deserialize(deserializer)
+        .map_err(|_| DaemonError::InvalidArgument(format!("unknown {what}")))
 }
 
 #[interface(name = "io.github.dogusp.MyDrive.Daemon1")]
@@ -38,7 +339,349 @@ impl DaemonInterface {
     /// The daemon's version, as in its `Cargo.toml`. It never changes while a daemon runs.
     #[zbus(property(emits_changed_signal = "const"))]
     fn version(&self) -> String {
-        self.version.clone()
+        self.about.version.clone()
+    }
+
+    /// The providers accounts can be added for, `(id, name)`: OneDrive only in phase 1.
+    #[zbus(property(emits_changed_signal = "const"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "a D-Bus property is a method of the interface object"
+    )]
+    fn providers(&self) -> Vec<(String, String)> {
+        vec![(
+            PROVIDER_ONEDRIVE.to_owned(),
+            PROVIDER_ONEDRIVE_NAME.to_owned(),
+        )]
+    }
+
+    /// The redirect address of the client id dialogs (DESIGN §9.4).
+    #[zbus(property(emits_changed_signal = "const"))]
+    fn redirect_uri(&self) -> String {
+        self.about.redirect_uri.clone()
+    }
+
+    /// The accounts in the order they were added (DESIGN §7.8). Any admitted caller.
+    async fn list_accounts(
+        &self,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<Vec<AccountSummary>, DaemonError> {
+        self.admit(connection, &header, false).await?;
+        self.backend.list_accounts().await
+    }
+
+    /// An account's status (DESIGN §5.4). Any admitted caller.
+    async fn account_status(
+        &self,
+        account: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<AccountStatus, DaemonError> {
+        self.admit(connection, &header, false).await?;
+        self.backend.account_status(account_id(account)?).await
+    }
+
+    /// An account's storage (DESIGN §5.5). Any admitted caller.
+    async fn account_storage(
+        &self,
+        account: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<AccountStorage, DaemonError> {
+        self.admit(connection, &header, false).await?;
+        self.backend.account_storage(account_id(account)?).await
+    }
+
+    /// An account's details (DESIGN §9.7). Any admitted caller.
+    async fn account_details(
+        &self,
+        account: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<AccountDetails, DaemonError> {
+        self.admit(connection, &header, false).await?;
+        self.backend.account_details(account_id(account)?).await
+    }
+
+    /// Checks an account's sign-in and storage now (DESIGN §5.4). Any admitted caller.
+    async fn check_now(
+        &self,
+        account: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(), DaemonError> {
+        self.admit(connection, &header, false).await?;
+        self.backend.check_now(account_id(account)?).await
+    }
+
+    /// What the password store can do now (DESIGN §7.8). Any admitted caller.
+    async fn check_secret_store(
+        &self,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<SecretStoreState, DaemonError> {
+        self.admit(connection, &header, false).await?;
+        Ok(self.backend.check_secret_store().await)
+    }
+
+    /// Asks the password store to unlock its keyring, or to create one; returns at once (DESIGN
+    /// §5.4). Any admitted caller.
+    async fn unlock_keyring(
+        &self,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(), DaemonError> {
+        self.admit(connection, &header, false).await?;
+        self.backend.unlock_keyring().await;
+        Ok(())
+    }
+
+    /// Starts adding an account (DESIGN §7.8); `client_id` empty for the built-in one. Own.
+    async fn begin_sign_in(
+        &self,
+        provider: &str,
+        client_id: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<String, DaemonError> {
+        let caller = self.admit(connection, &header, true).await?;
+        if provider.len() > PROVIDER_MAX {
+            return Err(DaemonError::InvalidArgument("unknown provider".to_owned()));
+        }
+        let client_id = self::client_id(client_id)?;
+        let id = self
+            .backend
+            .begin_sign_in(caller.clone(), provider.to_owned(), client_id)
+            .await?;
+        self.forget_if_gone(connection, &caller).await;
+        Ok(id)
+    }
+
+    /// Stops a sign-in this connection started (DESIGN §7.8). Own.
+    async fn cancel_sign_in(
+        &self,
+        id: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(), DaemonError> {
+        let caller = self.admit(connection, &header, true).await?;
+        if !is_id(id) {
+            return Err(DaemonError::UnknownSignIn(
+                "no sign-in has this id".to_owned(),
+            ));
+        }
+        self.backend.cancel_sign_in(caller, id.to_owned()).await
+    }
+
+    /// The address of a sign-in this connection started, for **Copy sign-in address** (DESIGN
+    /// §7.8). Own.
+    async fn sign_in_address(
+        &self,
+        id: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<String, DaemonError> {
+        let caller = self.admit(connection, &header, true).await?;
+        if !is_id(id) {
+            return Err(DaemonError::UnknownSignIn(
+                "no sign-in has this id".to_owned(),
+            ));
+        }
+        self.backend.sign_in_address(caller, id.to_owned()).await
+    }
+
+    /// Starts signing an account in again (DESIGN §5.4). Own.
+    async fn reauthenticate_account(
+        &self,
+        account: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<String, DaemonError> {
+        let caller = self.admit(connection, &header, true).await?;
+        let id = self
+            .backend
+            .reauthenticate_account(caller.clone(), account_id(account)?)
+            .await?;
+        self.forget_if_gone(connection, &caller).await;
+        Ok(id)
+    }
+
+    /// Starts signing an account in with another client id, empty for the built-in one
+    /// (DESIGN §9.7). Own.
+    async fn set_client_id(
+        &self,
+        account: &str,
+        client_id: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<String, DaemonError> {
+        let caller = self.admit(connection, &header, true).await?;
+        let account = account_id(account)?;
+        let client_id = self::client_id(client_id)?;
+        let id = self
+            .backend
+            .set_client_id(caller.clone(), account, client_id)
+            .await?;
+        self.forget_if_gone(connection, &caller).await;
+        Ok(id)
+    }
+
+    /// Renames an account (DESIGN §9.7). Own.
+    async fn rename_account(
+        &self,
+        account: &str,
+        name: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<RenameResult, DaemonError> {
+        self.admit(connection, &header, true).await?;
+        let account = account_id(account)?;
+        if name.len() > NAME_BYTES_MAX {
+            return Ok(RenameResult::TooLong);
+        }
+        match crate::types::check_name(name) {
+            Ok(name) => self.backend.rename_account(account, name).await,
+            Err(refused) => Ok(refused),
+        }
+    }
+
+    /// Starts signing an account out, `when_store_unreachable` being `refuse` or `defer`
+    /// (DESIGN §9.7). Own.
+    async fn sign_out(
+        &self,
+        account: &str,
+        when_store_unreachable: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<String, DaemonError> {
+        let caller = self.admit(connection, &header, true).await?;
+        let account = account_id(account)?;
+        let when = choice(
+            when_store_unreachable,
+            "choice for an unreachable password store",
+        )?;
+        self.backend.sign_out(caller, account, when).await
+    }
+
+    /// Stops a sign-out this connection started, while its sign-in is not deleted yet. Own.
+    async fn cancel_sign_out(
+        &self,
+        id: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(), DaemonError> {
+        let caller = self.admit(connection, &header, true).await?;
+        if !is_id(id) {
+            return Err(DaemonError::UnknownSignOut(
+                "no sign-out has this id".to_owned(),
+            ));
+        }
+        self.backend.cancel_sign_out(caller, id.to_owned()).await
+    }
+
+    /// Tells the daemon which account (empty for none) and page the window shows and whether it
+    /// has focus (DESIGN §4.5). Own.
+    async fn report_view(
+        &self,
+        account: &str,
+        page: &str,
+        focused: bool,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(), DaemonError> {
+        let caller = self.admit(connection, &header, true).await?;
+        let account = if account.is_empty() {
+            None
+        } else {
+            Some(account_id(account)?)
+        };
+        let page = choice(page, "page")?;
+        self.backend
+            .report_view(caller.clone(), account, page, focused)
+            .await?;
+        self.forget_if_gone(connection, &caller).await;
+        Ok(())
+    }
+
+    /// The list of accounts changed: one was added, removed, renamed or changed state. Ids
+    /// only (none here); read `ListAccounts` again.
+    #[zbus(signal)]
+    async fn accounts_changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+
+    /// The status, storage or details of `account` changed. Ids only.
+    #[zbus(signal)]
+    async fn account_changed(emitter: &SignalEmitter<'_>, account: &str) -> zbus::Result<()>;
+
+    /// A step of the sign-in `id`; sent only to the connection that started it.
+    #[zbus(signal)]
+    async fn sign_in_progress(
+        emitter: &SignalEmitter<'_>,
+        id: &str,
+        step: &str,
+        data: StepData,
+    ) -> zbus::Result<()>;
+
+    /// A step of the sign-out `id`; sent only to the connection that started it.
+    #[zbus(signal)]
+    async fn sign_out_progress(
+        emitter: &SignalEmitter<'_>,
+        id: &str,
+        step: &str,
+        data: SignOutData,
+    ) -> zbus::Result<()>;
+}
+
+/// A signal the daemon's core asks to send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// `AccountsChanged`, to every listener.
+    AccountsChanged,
+    /// `AccountChanged(account)`, to every listener: ids only.
+    AccountChanged(String),
+    /// `SignInProgress`, only to the connection `to`: it may carry e-mail addresses and
+    /// Microsoft's messages, which are own-only (DESIGN §4.5).
+    SignInProgress {
+        /// The connection that started the sign-in.
+        to: OwnedUniqueName,
+        /// The sign-in's id.
+        id: String,
+        /// The step.
+        step: SignInStep,
+    },
+    /// `SignOutProgress`, only to the connection `to`.
+    SignOutProgress {
+        /// The connection that started the sign-out.
+        to: OwnedUniqueName,
+        /// The sign-out's id.
+        id: String,
+        /// The step.
+        step: SignOutStep,
+    },
+}
+
+/// Sends `event` on `connection` from the daemon's object.
+///
+/// # Errors
+///
+/// When the signal cannot be built or sent (the connection closed).
+pub async fn emit(connection: &Connection, event: Event) -> zbus::Result<()> {
+    let emitter = SignalEmitter::new(connection, OBJECT_PATH)?;
+    match event {
+        Event::AccountsChanged => DaemonInterface::accounts_changed(&emitter).await,
+        Event::AccountChanged(account) => {
+            DaemonInterface::account_changed(&emitter, &account).await
+        }
+        Event::SignInProgress { to, id, step } => {
+            let emitter = emitter.set_destination(BusName::from(to));
+            let (step, data) = step.to_wire();
+            DaemonInterface::sign_in_progress(&emitter, &id, &step, data).await
+        }
+        Event::SignOutProgress { to, id, step } => {
+            let emitter = emitter.set_destination(BusName::from(to));
+            let (step, data) = step.to_wire();
+            DaemonInterface::sign_out_progress(&emitter, &id, &step, data).await
+        }
     }
 }
 
@@ -149,12 +792,57 @@ async fn remove_object(connection: &Connection) {
 
 #[cfg(test)]
 mod tests {
-    use super::DaemonInterface;
+    use super::{DaemonInterface, choice};
     use crate::{
         ERROR_PREFIX, INTERFACE, OBJECT_PATH,
         error::{SERVICE_ANSWERS, error_name},
+        types::{Page, WhenStoreUnreachable},
     };
     use zbus::{Guid, Variant, connection::Builder, object_server::Interface};
+
+    /// A caller gone by the time its call returns is forgotten; one still there is not.
+    #[tokio::test]
+    async fn what_a_caller_started_does_not_outlive_it() {
+        let bus = my_drive_test_bus::TestBus::builder().start_or_fail();
+        let connection = bus.connect().await.unwrap();
+        let fake = std::sync::Arc::new(crate::testing::FakeBackend::default());
+        let present: zbus::names::OwnedUniqueName = connection.unique_name().unwrap().to_owned();
+        super::forget_if_gone(&*fake, &connection, &present).await;
+        assert_eq!(fake.state().calls, Vec::<String>::new());
+
+        let other = bus.connect().await.unwrap();
+        let gone: zbus::names::OwnedUniqueName = other.unique_name().unwrap().to_owned();
+        drop(other);
+        let bus_proxy = zbus::fdo::DBusProxy::new(&connection).await.unwrap();
+        for _ in 0..500 {
+            let name = zbus::names::BusName::from(gone.as_ref());
+            if !bus_proxy.name_has_owner(name).await.unwrap() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        super::forget_if_gone(&*fake, &connection, &gone).await;
+        assert_eq!(fake.state().calls, ["CallerLeft()"]);
+        assert_eq!(fake.state().callers, [Some(gone.to_string())]);
+    }
+
+    #[test]
+    fn a_refused_caller_is_logged_at_info_once() {
+        let daemon = DaemonInterface::for_tests("1");
+        let caller: zbus::names::OwnedUniqueName =
+            zbus::names::UniqueName::try_from(":1.7").unwrap().into();
+        assert!(daemon.first_refusal(&caller));
+        assert!(!daemon.first_refusal(&caller));
+        for n in 0..super::REFUSED_REMEMBERED {
+            let other: zbus::names::OwnedUniqueName =
+                zbus::names::UniqueName::try_from(format!(":2.{n}"))
+                    .unwrap()
+                    .into();
+            daemon.first_refusal(&other);
+        }
+        // The memory is bounded: past it, a caller is logged at info again.
+        assert!(daemon.first_refusal(&caller));
+    }
 
     #[test]
     fn the_object_implements_the_published_interface() {
@@ -162,8 +850,26 @@ mod tests {
     }
 
     #[test]
-    fn the_object_reports_the_version_it_was_given() {
-        assert_eq!(DaemonInterface::new("1.2.3-test").version(), "1.2.3-test");
+    fn the_object_reports_the_constants_it_was_given() {
+        let daemon = DaemonInterface::for_tests("1.2.3-test");
+        assert_eq!(daemon.version(), "1.2.3-test");
+        assert_eq!(daemon.redirect_uri(), "http://localhost");
+        assert_eq!(
+            daemon.providers(),
+            [("onedrive".to_owned(), "OneDrive".to_owned())]
+        );
+    }
+
+    #[test]
+    fn choices_are_read_by_their_names_only() {
+        assert_eq!(choice::<Page>("account", "page").unwrap(), Page::Account);
+        assert_eq!(
+            choice::<WhenStoreUnreachable>("defer", "choice").unwrap(),
+            WhenStoreUnreachable::Defer
+        );
+        assert!(choice::<Page>("Account", "page").is_err());
+        assert!(choice::<Page>("", "page").is_err());
+        assert!(choice::<Page>(&"a".repeat(100), "page").is_err());
     }
 
     /// The standard interface of property reads and writes.
@@ -180,16 +886,106 @@ mod tests {
             .collect()
     }
 
+    /// Every method, with arguments of the right types.
+    pub(crate) const METHODS: &[&str] = &[
+        "ListAccounts",
+        "AccountStatus",
+        "AccountStorage",
+        "AccountDetails",
+        "CheckNow",
+        "CheckSecretStore",
+        "UnlockKeyring",
+        "BeginSignIn",
+        "CancelSignIn",
+        "SignInAddress",
+        "ReauthenticateAccount",
+        "SetClientId",
+        "RenameAccount",
+        "SignOut",
+        "CancelSignOut",
+        "ReportView",
+    ];
+
     #[test]
     fn the_interface_has_exactly_the_members_whose_errors_are_tested() {
         // A new method, property or signal changes this list: it comes with its error cases in
-        // `every_error_the_interface_returns_is_named_as_the_daemons_or_its_object_servers`,
-        // and its own errors named under `ERROR_PREFIX`.
+        // `every_error_the_interface_returns_is_named_as_the_daemons_or_its_object_servers`
+        // and in the bus tests (`tests/interface.rs`), and its own errors named under
+        // `ERROR_PREFIX`.
         let mut xml = String::new();
-        DaemonInterface::new("1").introspect_to_writer(&mut xml, 0);
-        assert_eq!(members(&xml, "method"), Vec::<&str>::new(), "{xml}");
-        assert_eq!(members(&xml, "signal"), Vec::<&str>::new(), "{xml}");
-        assert_eq!(members(&xml, "property"), ["Version"], "{xml}");
+        DaemonInterface::for_tests("1").introspect_to_writer(&mut xml, 0);
+        let mut methods = members(&xml, "method");
+        methods.sort_unstable();
+        let mut expected = METHODS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(methods, expected, "{xml}");
+        let mut signals = members(&xml, "signal");
+        signals.sort_unstable();
+        assert_eq!(
+            signals,
+            [
+                "AccountChanged",
+                "AccountsChanged",
+                "SignInProgress",
+                "SignOutProgress"
+            ],
+            "{xml}"
+        );
+        let mut properties = members(&xml, "property");
+        properties.sort_unstable();
+        assert_eq!(properties, ["Providers", "RedirectUri", "Version"], "{xml}");
+    }
+
+    /// The arguments each method is called with in the error test: the right types, so only
+    /// the daemon's own checks can refuse them.
+    async fn call(client: &zbus::Connection, method: &str) -> zbus::Result<zbus::message::Message> {
+        let id = "0123456789abcdef0123456789abcdef";
+        let send = async |body: &(dyn erased::Body + Sync)| body.send(client, method).await;
+        match method {
+            "ListAccounts" | "CheckSecretStore" | "UnlockKeyring" => send(&()).await,
+            "AccountStatus"
+            | "AccountStorage"
+            | "AccountDetails"
+            | "CheckNow"
+            | "CancelSignIn"
+            | "SignInAddress"
+            | "ReauthenticateAccount"
+            | "CancelSignOut" => send(&(id,)).await,
+            "BeginSignIn" => send(&("onedrive", "")).await,
+            "SetClientId" => send(&(id, "")).await,
+            "RenameAccount" => send(&(id, "Personal")).await,
+            "SignOut" => send(&(id, "refuse")).await,
+            "ReportView" => send(&(id, "account", true)).await,
+            other => panic!("no arguments for {other}"),
+        }
+    }
+
+    /// Message bodies of different types behind one reference.
+    mod erased {
+        use crate::{INTERFACE, OBJECT_PATH};
+        use std::{future::Future, pin::Pin};
+
+        pub(super) trait Body {
+            fn send<'a>(
+                &'a self,
+                client: &'a zbus::Connection,
+                method: &'a str,
+            ) -> Pin<Box<dyn Future<Output = zbus::Result<zbus::message::Message>> + 'a>>;
+        }
+
+        impl<T> Body for T
+        where
+            T: serde::Serialize + zbus::zvariant::DynamicType + Sync,
+        {
+            fn send<'a>(
+                &'a self,
+                client: &'a zbus::Connection,
+                method: &'a str,
+            ) -> Pin<Box<dyn Future<Output = zbus::Result<zbus::message::Message>> + 'a>>
+            {
+                Box::pin(client.call_method(None::<()>, OBJECT_PATH, Some(INTERFACE), method, self))
+            }
+        }
     }
 
     #[tokio::test]
@@ -198,15 +994,15 @@ mod tests {
         let server = Builder::unix_stream(server_socket)
             .p2p()
             .server(Guid::generate())
-            .serve_at(OBJECT_PATH, DaemonInterface::new("1"))
+            .serve_at(OBJECT_PATH, DaemonInterface::for_tests("1"))
             .build();
         let client = Builder::unix_stream(client_socket).p2p().build();
         let (server, client) = tokio::join!(server, client);
         let (_server, client) = (server.unwrap(), client.unwrap());
 
-        let calls: Vec<(&str, zbus::Result<zbus::message::Message>)> = vec![
+        let mut calls: Vec<(String, zbus::Result<zbus::message::Message>)> = vec![
             (
-                "an unknown property",
+                "an unknown property".to_owned(),
                 client
                     .call_method(
                         None::<()>,
@@ -218,7 +1014,7 @@ mod tests {
                     .await,
             ),
             (
-                "setting the read-only version",
+                "setting the read-only version".to_owned(),
                 client
                     .call_method(
                         None::<()>,
@@ -230,19 +1026,19 @@ mod tests {
                     .await,
             ),
             (
-                "a property read with wrong arguments",
+                "a property read with wrong arguments".to_owned(),
                 client
                     .call_method(None::<()>, OBJECT_PATH, Some(PROPERTIES), "Get", &(7_u32,))
                     .await,
             ),
             (
-                "an unknown method",
+                "an unknown method".to_owned(),
                 client
                     .call_method(None::<()>, OBJECT_PATH, Some(INTERFACE), "Nope", &())
                     .await,
             ),
             (
-                "an unknown interface",
+                "an unknown interface".to_owned(),
                 client
                     .call_method(
                         None::<()>,
@@ -254,12 +1050,26 @@ mod tests {
                     .await,
             ),
             (
-                "an unknown object",
+                "an unknown object".to_owned(),
                 client
                     .call_method(None::<()>, "/nope", Some(INTERFACE), "Ping", &())
                     .await,
             ),
         ];
+        // Every method from a peer the bus does not vouch for (no sender): refused under our
+        // prefix. With arguments of the wrong type: the object server's own answer.
+        for method in METHODS {
+            calls.push((
+                format!("{method} without a sender"),
+                call(&client, method).await,
+            ));
+            calls.push((
+                format!("{method} with wrong arguments"),
+                client
+                    .call_method(None::<()>, OBJECT_PATH, Some(INTERFACE), *method, &(7_u32,))
+                    .await,
+            ));
+        }
         for (case, result) in calls {
             let Err(error) = result else {
                 panic!("{case}: succeeded");
@@ -269,6 +1079,9 @@ mod tests {
                 name.starts_with(ERROR_PREFIX) || SERVICE_ANSWERS.contains(&name.as_str()),
                 "{case}: {name}"
             );
+            if case.ends_with("without a sender") {
+                assert_eq!(name, crate::NOT_ALLOWED, "{case}");
+            }
         }
     }
 }

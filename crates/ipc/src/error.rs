@@ -92,6 +92,67 @@ pub enum Error {
     Watch(#[source] zbus::Error),
 }
 
+/// The daemon's own answers to calls it refuses or cannot carry out, each named under
+/// [`crate::ERROR_PREFIX`] (`io.github.dogusp.MyDrive.Error.<variant>`). The text is for logs
+/// and people; clients decide by the name.
+#[derive(Debug, Clone, PartialEq, Eq, zbus::DBusError)]
+#[zbus(prefix = "io.github.dogusp.MyDrive.Error")]
+#[non_exhaustive]
+pub enum DaemonError {
+    /// The caller is not admitted (another user, a sandbox or container, a process the daemon
+    /// cannot read), or the call is one only our own window and CLI may make and the caller is
+    /// not one of them (ARCHITECTURE §4, "Who may call"). [`crate::NOT_ALLOWED`].
+    NotAllowed(String),
+    /// No account has this id (or the id does not have an id's shape).
+    UnknownAccount(String),
+    /// No sign-in has this id, or it belongs to another connection.
+    UnknownSignIn(String),
+    /// No sign-out has this id, or it belongs to another connection.
+    UnknownSignOut(String),
+    /// An argument is out of its bounds: a malformed client id, an unknown provider, page or
+    /// choice, a text too long.
+    InvalidArgument(String),
+    /// The account is signing in or signing out already; or too many sign-ins run at once.
+    Busy(String),
+    /// Something on the daemon's side failed (its account list could not be written).
+    Failed(String),
+}
+
+impl DaemonError {
+    /// The daemon's error a reply carries, read from its name and message; `None` for any other
+    /// reply.
+    #[must_use]
+    pub fn from_reply(name: &str, message: &str) -> Option<Self> {
+        let message = message.to_owned();
+        let variant = name.strip_prefix(crate::ERROR_PREFIX)?;
+        Some(match variant {
+            "NotAllowed" => Self::NotAllowed(message),
+            "UnknownAccount" => Self::UnknownAccount(message),
+            "UnknownSignIn" => Self::UnknownSignIn(message),
+            "UnknownSignOut" => Self::UnknownSignOut(message),
+            "InvalidArgument" => Self::InvalidArgument(message),
+            "Busy" => Self::Busy(message),
+            "Failed" => Self::Failed(message),
+            _ => return None,
+        })
+    }
+}
+
+impl Error {
+    /// The daemon's own error behind [`Error::Call`] or [`Error::NotAllowed`], when the daemon
+    /// answered with one of [`DaemonError`]'s names.
+    #[must_use]
+    pub fn daemon_error(&self) -> Option<DaemonError> {
+        let (Self::Call(error) | Self::NotAllowed(error)) = self else {
+            return None;
+        };
+        let zbus::Error::MethodError(name, message, _) = error else {
+            return None;
+        };
+        DaemonError::from_reply(name.as_str(), message.as_deref().unwrap_or_default())
+    }
+}
+
 /// The `org.freedesktop.DBus.Error.*` answers a service's own object server gives to a call it
 /// does not understand: they come from the daemon, not the bus.
 pub(crate) const SERVICE_ANSWERS: &[&str] = &[

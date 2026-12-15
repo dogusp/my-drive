@@ -2,7 +2,12 @@
 //! D-Bus API (<https://specifications.freedesktop.org/secret-service-spec/latest/>).
 
 use std::{
-    cell::Cell, cmp::Ordering, collections::HashMap, future::Future, num::NonZeroUsize, pin::pin,
+    cmp::Ordering,
+    collections::HashMap,
+    future::Future,
+    num::NonZeroUsize,
+    pin::pin,
+    sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
     time::Duration,
 };
 
@@ -358,6 +363,85 @@ impl SecretStore {
         .await
     }
 
+    /// Tells the service a prompt it returned will not be shown (`Prompt.Dismiss` before
+    /// `Prompt.Prompt`, which shows nothing), so it does not keep it. Best effort: a service
+    /// that does not answer keeps it until it times it out itself.
+    async fn forget_prompt(&self, owner: &OwnedUniqueName, prompt: &OwnedObjectPath) {
+        if let Err(error) = self
+            .call(
+                Target::Owner(owner),
+                prompt.as_str(),
+                PROMPT_INTERFACE,
+                "Dismiss",
+                &(),
+            )
+            .await
+        {
+            tracing::debug!(%error, "the password store did not take back a prompt");
+        }
+    }
+
+    /// Waits, without prompting and without starting a service, until something about the
+    /// Secret Service may have changed: the service sends any signal (a collection created,
+    /// changed or deleted, an item changed, a keyring locked or unlocked), or another program
+    /// takes or leaves `org.freedesktop.secrets` (a service starting, quitting or replaced).
+    /// For a daemon waiting on a store state other than locked (no keyring, no default one, a
+    /// service that went away) to look again as soon as it may have changed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Cancelled`] when `cancel` completed first; [`Error::BusClosed`] when the
+    /// session bus connection closed; [`Error::TimedOut`] or [`Error::Bus`] when the bus cannot
+    /// be asked.
+    pub async fn wait_for_change(&self, cancel: impl Future<Output = ()>) -> Result<(), Error> {
+        cancellable(cancel, async {
+            // Owner changes first, so a change between asking for the owner and subscribing to
+            // its signals is seen.
+            let mut owners = self.owner_changes().await?;
+            let reply = self.bus_call("NameHasOwner", &(SERVICE_NAME,)).await?;
+            let has_owner: bool = body(&reply, "NameHasOwner")?;
+            let mut signals = if has_owner {
+                let reply = self.bus_call("GetNameOwner", &(SERVICE_NAME,)).await;
+                match reply {
+                    Ok(reply) => {
+                        let owner: String = body(&reply, "GetNameOwner")?;
+                        let rule = zbus::MatchRule::builder()
+                            .msg_type(MessageType::Signal)
+                            .sender(owner.as_str())
+                            .build()
+                            .map_err(Error::Bus)?;
+                        Some(self.subscribe(rule, 64).await?)
+                    }
+                    // It left between the two calls: that is a change.
+                    Err(Error::Bus(_)) => return Ok(()),
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            };
+            loop {
+                let signal = async {
+                    match signals.as_mut() {
+                        Some(signals) => signals.next().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    signal = signal => return match signal {
+                        Some(_) => Ok(()),
+                        None => Err(Error::BusClosed(None)),
+                    },
+                    change = owners.next() => match change {
+                        Some(Ok(_)) => return Ok(()),
+                        Some(Err(_)) => {}
+                        None => return Err(Error::BusClosed(None)),
+                    },
+                }
+            }
+        })
+        .await
+    }
+
     /// Stores `token` as the sign-in of `account`, replacing the one stored before.
     ///
     /// The item goes to the default collection with `label`, and is read back and compared
@@ -383,9 +467,42 @@ impl SecretStore {
         token: &SecretString,
         cancel: impl Future<Output = ()>,
     ) -> Result<(), Error> {
+        self.store_with(Prompts::Allowed, account, label, token, cancel)
+            .await
+    }
+
+    /// [`SecretStore::store`] for work the user did not start (a token Microsoft rotated in the
+    /// background): when the service asks for a prompt to allow the change, nothing is shown
+    /// and the call fails with [`Error::PromptNeeded`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::PromptNeeded`] as above, and the errors of [`SecretStore::store`] but
+    /// [`Error::Dismissed`].
+    pub async fn store_without_prompt(
+        &self,
+        account: &AccountKey,
+        label: &ItemLabel,
+        token: &SecretString,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<(), Error> {
+        self.store_with(Prompts::Refused, account, label, token, cancel)
+            .await
+    }
+
+    async fn store_with(
+        &self,
+        prompts: Prompts,
+        account: &AccountKey,
+        label: &ItemLabel,
+        token: &SecretString,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<(), Error> {
         cancellable(cancel, async {
             let session = self.open_session(KeyPair::generate()?).await?;
-            let result = self.store_in(&session, account, label, token).await;
+            let result = self
+                .store_in(&session, prompts, account, label, token)
+                .await;
             session.close().await;
             result
         })
@@ -395,6 +512,7 @@ impl SecretStore {
     async fn store_in(
         &self,
         session: &Session,
+        prompts: Prompts,
         account: &AccountKey,
         label: &ItemLabel,
         token: &SecretString,
@@ -439,6 +557,10 @@ impl SecretStore {
                     "CreateItem returned neither an item nor a prompt",
                 ));
             }
+            if prompts == Prompts::Refused {
+                self.forget_prompt(owner, &prompt).await;
+                return Err(Error::PromptNeeded);
+            }
             let result = self.prompt_once(owner, &prompt).await?;
             item = OwnedObjectPath::try_from(result)
                 .map_err(|_| Error::Protocol("the CreateItem prompt did not return an item"))?;
@@ -471,6 +593,8 @@ impl SecretStore {
     /// [`Error::Locked`] when no unlocked item of the account exists and one may be locked: a
     /// locked item that may be ours, or a locked default collection (call
     /// [`SecretStore::unlock`] or [`SecretStore::wait_until_unlocked`] and try again);
+    /// [`Error::NoKeyring`] when nothing was found and the service has no default collection,
+    /// so the keyring holding the item may just not be open;
     /// [`Error::Protocol`] when the stored secret is not UTF-8 text; [`Error::Crypto`] when it
     /// does not decrypt or the key exchange fails; [`Error::EncryptionUnsupported`],
     /// [`Error::NoService`], [`Error::ServiceVanished`], [`Error::TimedOut`],
@@ -514,10 +638,23 @@ impl SecretStore {
                 Err(error) => return Err(error),
             }
         }
-        if !items.locked.is_empty() || self.default_is_locked(owner).await? {
+        if !items.locked.is_empty() {
             return Err(Error::Locked);
         }
-        Ok(None)
+        self.nothing_found(owner).await.map(|()| None)
+    }
+
+    /// What a search that found nothing of an account means: nothing (`Ok`) only when the
+    /// default collection exists and is unlocked; [`Error::Locked`] when it is locked (it may
+    /// hide the item), [`Error::NoKeyring`] when there is none (the keyring that holds the item
+    /// may not be open: KeePassXC with its database closed, GNOME Keyring whose keyring file is
+    /// missing).
+    async fn nothing_found(&self, owner: &OwnedUniqueName) -> Result<(), Error> {
+        match self.default_collection_of(owner).await? {
+            None => Err(Error::NoKeyring),
+            Some(default) if self.is_locked(owner, &default).await? => Err(Error::Locked),
+            Some(_) => Ok(()),
+        }
     }
 
     /// Deletes every stored token of `account` and returns how many items it found to delete
@@ -534,7 +671,9 @@ impl SecretStore {
     ///
     /// [`Error::Locked`] when an item that may be the account's is locked, or nothing unlocked
     /// matches while the default collection is locked (nothing is deleted then: call
-    /// [`SecretStore::unlock`] and try again); [`Error::Dismissed`] when a prompt was needed
+    /// [`SecretStore::unlock`] and try again); [`Error::NoKeyring`] when nothing matches and the
+    /// service has no default collection: the keyring holding the item may not be open, so
+    /// nothing counts as deleted; [`Error::Dismissed`] when a prompt was needed
     /// and the user dismissed it (items deleted before it stay deleted); [`Error::Cancelled`]
     /// as above; [`Error::NoService`], [`Error::ServiceVanished`], [`Error::TimedOut`],
     /// [`Error::BusClosed`], [`Error::Refused`], [`Error::Protocol`] or [`Error::Bus`] when the
@@ -544,9 +683,35 @@ impl SecretStore {
         account: &AccountKey,
         cancel: impl Future<Output = ()>,
     ) -> Result<usize, Error> {
-        let found = Cell::new(0);
+        self.delete_with(Prompts::Allowed, account, cancel).await
+    }
+
+    /// [`SecretStore::delete`] for work the user did not start (a queued deletion): when the
+    /// service asks for a prompt to allow a deletion, nothing is shown and the call fails with
+    /// [`Error::PromptNeeded`] (items deleted before it stay deleted).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::PromptNeeded`] as above, and the errors of [`SecretStore::delete`] but
+    /// [`Error::Dismissed`].
+    pub async fn delete_without_prompt(
+        &self,
+        account: &AccountKey,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<usize, Error> {
+        self.delete_with(Prompts::Refused, account, cancel).await
+    }
+
+    async fn delete_with(
+        &self,
+        prompts: Prompts,
+        account: &AccountKey,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<usize, Error> {
+        // Atomic rather than a `Cell`, so the future stays `Send` for a multi-threaded runtime.
+        let found = AtomicUsize::new(0);
         let outcome = {
-            let body = Box::pin(self.delete_now(account, &found));
+            let body = Box::pin(self.delete_now(prompts, account, &found));
             let cancel = pin!(cancel);
             tokio::select! {
                 biased;
@@ -557,13 +722,18 @@ impl SecretStore {
         match outcome {
             Some(result) => result,
             None => match Box::pin(self.remaining(account)).await {
-                Ok(false) => Ok(found.get()),
+                Ok(false) => Ok(found.load(AtomicOrdering::Relaxed)),
                 Ok(true) | Err(_) => Err(Error::Cancelled),
             },
         }
     }
 
-    async fn delete_now(&self, account: &AccountKey, found: &Cell<usize>) -> Result<usize, Error> {
+    async fn delete_now(
+        &self,
+        prompts: Prompts,
+        account: &AccountKey,
+        found: &AtomicUsize,
+    ) -> Result<usize, Error> {
         let attributes = account_attributes(account);
         // The first call goes to the well-known name, so an installed service is started.
         let reply = self
@@ -583,13 +753,9 @@ impl SecretStore {
             return Err(Error::Locked);
         }
         if items.unlocked.is_empty() {
-            return if self.default_is_locked(&owner).await? {
-                Err(Error::Locked)
-            } else {
-                Ok(0)
-            };
+            return self.nothing_found(&owner).await.map(|()| 0);
         }
-        found.set(items.unlocked.len());
+        found.store(items.unlocked.len(), AtomicOrdering::Relaxed);
         let mut deleted = 0;
         for item in items.unlocked {
             match self
@@ -605,6 +771,10 @@ impl SecretStore {
                 Ok(reply) => {
                     let prompt: OwnedObjectPath = body(&reply, "Delete")?;
                     if !is_none(&prompt) {
+                        if prompts == Prompts::Refused {
+                            self.forget_prompt(&owner, &prompt).await;
+                            return Err(Error::PromptNeeded);
+                        }
                         self.prompt_once(&owner, &prompt).await?;
                     }
                 }
@@ -618,7 +788,7 @@ impl SecretStore {
     }
 
     /// Whether an item that may be `account`'s is left, or the store cannot tell (a locked
-    /// default collection that hides its items).
+    /// default collection that hides its items, or none at all).
     async fn remaining(&self, account: &AccountKey) -> Result<bool, Error> {
         let attributes = account_attributes(account);
         let reply = self
@@ -637,7 +807,7 @@ impl SecretStore {
         if !items.unlocked.is_empty() || !items.locked.is_empty() {
             return Ok(true);
         }
-        self.default_is_locked(&owner).await
+        Ok(self.nothing_found(&owner).await.is_err())
     }
 
     /// The service's unique name and its default collection (`None` when it has none). The
@@ -772,14 +942,6 @@ impl SecretStore {
     ) -> Result<bool, Error> {
         self.property(owner, collection, COLLECTION_INTERFACE, "Locked")
             .await
-    }
-
-    /// Whether the default collection exists and is locked.
-    async fn default_is_locked(&self, owner: &OwnedUniqueName) -> Result<bool, Error> {
-        match self.default_collection_of(owner).await? {
-            Some(default) => self.is_locked(owner, &default).await,
-            None => Ok(false),
-        }
     }
 
     /// `SearchItems` on the service at `owner`: (unlocked, locked) items.
@@ -1139,6 +1301,15 @@ async fn cancellable<T>(
     }
 }
 
+/// Whether an operation may show a prompt the service asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Prompts {
+    /// It shows it and waits for the user.
+    Allowed,
+    /// It shows nothing and fails with [`Error::PromptNeeded`].
+    Refused,
+}
+
 /// The items a search returned, sorted (see [`SecretStore::sort`]).
 #[derive(Debug, Default)]
 struct Items {
@@ -1347,6 +1518,48 @@ mod tests {
         OwnedObjectPath::try_from(text).unwrap()
     }
 
+    /// Fails to compile when `future` is not `Send`.
+    fn assert_send<T: Send>(future: T) -> T {
+        future
+    }
+
+    #[test]
+    fn every_operation_can_run_on_a_multi_threaded_runtime() {
+        // The daemon spawns these on Tokio's multi-threaded runtime, which needs `Send`
+        // futures; a `Cell` held across an await once made `delete` unusable there. Only the
+        // types are checked: no store exists, so no future is made or polled.
+        fn check(store: &SecretStore) {
+            let key = AccountKey::new("acc-1").unwrap();
+            let label = ItemLabel::sign_in("OneDrive", "ada@example.com");
+            let token = SecretString::from("token");
+            drop(assert_send(store.availability()));
+            drop(assert_send(store.unlock(std::future::pending())));
+            drop(assert_send(
+                store.wait_until_unlocked(std::future::pending()),
+            ));
+            drop(assert_send(store.wait_for_service(std::future::pending())));
+            drop(assert_send(store.store(
+                &key,
+                &label,
+                &token,
+                std::future::pending(),
+            )));
+            drop(assert_send(store.read(&key)));
+            drop(assert_send(store.delete(&key, std::future::pending())));
+            drop(assert_send(store.store_without_prompt(
+                &key,
+                &label,
+                &token,
+                std::future::pending(),
+            )));
+            drop(assert_send(
+                store.delete_without_prompt(&key, std::future::pending()),
+            ));
+            drop(assert_send(store.wait_for_change(std::future::pending())));
+        }
+        let _ = check;
+    }
+
     #[test]
     fn our_items_carry_the_schema_the_application_and_the_account() {
         let attributes = account_attributes(&AccountKey::new("acc-1").unwrap());
@@ -1498,7 +1711,7 @@ mod tests {
         };
         let label = ItemLabel::sign_in("OneDrive", "zero@example.com");
         store
-            .store_in(&session, &account, &label, &token)
+            .store_in(&session, Prompts::Allowed, &account, &label, &token)
             .await
             .unwrap();
         session.close().await;

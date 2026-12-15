@@ -1,0 +1,64 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#Collection(driveItem)",
+  "@odata.deltaLink": "__GRAPH__drives/A1B2C3D4E5F6A7B/root/delta?$select=id%2cname%2csize%2ceTag%2ccTag%2clastModifiedDateTime%2cfileSystemInfo%2cparentReference%2cfile%2cfolder%2cpackage%2cremoteItem%2croot%2cdeleted&$top=200&token=delta-2",
+  "value": [
+    {
+      "id": "A1B2C3D4E5F6A7B!101",
+      "name": "root",
+      "eTag": "aQTFCMkMzRDRFNUY2QTdCITEwMS4w",
+      "cTag": "adDpBMUIyQzNENEU1RjZBN0IhMTAxLjYzODcwMDAwMDAwMDAwMDAwMQ",
+      "lastModifiedDateTime": "2026-12-01T10:00:00Z",
+      "size": 4422470,
+      "fileSystemInfo": { "createdDateTime": "2025-02-01T10:00:00Z", "lastModifiedDateTime": "2026-12-01T10:00:00Z" },
+      "folder": { "childCount": 4 },
+      "root": {}
+    },
+    {
+      "id": "A1B2C3D4E5F6A7B!103",
+      "name": "Notes.txt",
+      "deleted": {},
+      "file": {},
+      "parentReference": { "driveId": "A1B2C3D4E5F6A7B", "driveType": "personal", "id": "A1B2C3D4E5F6A7B!101" }
+    },
+    {
+      "id": "A1B2C3D4E5F6A7B!108",
+      "name": "Old archive",
+      "eTag": "aQTFCMkMzRDRFNUY2QTdCITEwOC4x",
+      "cTag": "adDpBMUIyQzNENEU1RjZBN0IhMTA4LjYzODcwMDAwMDAwMDAwMDAwMQ",
+      "lastModifiedDateTime": "2026-12-01T10:00:00Z",
+      "size": 0,
+      "fileSystemInfo": { "createdDateTime": "2026-03-03T03:03:03Z", "lastModifiedDateTime": "2026-03-03T03:03:03Z" },
+      "folder": { "childCount": 0 },
+      "parentReference": { "driveId": "A1B2C3D4E5F6A7B", "driveType": "personal", "id": "A1B2C3D4E5F6A7B!101" }
+    },
+    {
+      "id": "A1B2C3D4E5F6A7B!106",
+      "name": "Résumé – 2026 ☃.docx",
+      "eTag": "aQTFCMkMzRDRFNUY2QTdCITEwNi4y",
+      "cTag": "aYzpBMUIyQzNENEU1RjZBN0IhMTA2LjI1OQ",
+      "lastModifiedDateTime": "2026-12-01T09:59:00Z",
+      "size": 2101248,
+      "fileSystemInfo": { "createdDateTime": "2026-11-29T18:00:00Z", "lastModifiedDateTime": "2026-12-01T09:58:57Z" },
+      "file": { "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "hashes": { "quickXorHash": "F9IP/aBzvIQ+V+u+pQQGwonO0zo=" } },
+      "parentReference": { "driveId": "A1B2C3D4E5F6A7B", "driveType": "personal", "id": "A1B2C3D4E5F6A7B!102" }
+    },
+    {
+      "id": "A1B2C3D4E5F6A7B!106",
+      "name": "Résumé – 2026 ☃.docx",
+      "eTag": "aQTFCMkMzRDRFNUY2QTdCITEwNi4z",
+      "cTag": "aYzpBMUIyQzNENEU1RjZBN0IhMTA2LjI2MA",
+      "lastModifiedDateTime": "2026-12-01T10:00:00Z",
+      "size": 2105344,
+      "fileSystemInfo": { "createdDateTime": "2026-11-29T18:00:00Z", "lastModifiedDateTime": "2026-12-01T09:59:58Z" },
+      "file": { "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "hashes": { "quickXorHash": "LPsHFHGzZ3+zpYaTyYcrjEoW+bo=" } },
+      "parentReference": { "driveId": "A1B2C3D4E5F6A7B", "driveType": "personal", "id": "A1B2C3D4E5F6A7B!108" }
+    },
+    {
+      "id": "A1B2C3D4E5F6A7B!107",
+      "name": "empty",
+      "deleted": {},
+      "file": {},
+      "parentReference": { "driveId": "A1B2C3D4E5F6A7B", "driveType": "personal", "id": "A1B2C3D4E5F6A7B!102" }
+    }
+  ]
+}

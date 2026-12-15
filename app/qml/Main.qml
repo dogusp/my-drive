@@ -7,18 +7,48 @@ Window {
     id: window
 
     // What the window shows, with the shape of DaemonStatus: `phase`, `appVersion`,
-    // `daemonVersion`, `problem`, `busy` and `startAgain()`. App.qml gives it the real link;
-    // tests give it a stand-in. The bindings below read it with `?.`: when the window closes,
+    // `daemonVersion`, `problem`, `body`, `busy` and `startAgain()`. App.qml gives it the real
+    // link; tests give it a stand-in. The bindings below read it with `?.`: when the window closes,
     // its status can be destroyed first.
     required property QtObject status
 
+    // The size and state the window opens with, with the shape of WindowMemory: `width`,
+    // `height`, `maximized`, `report(width, height, visibility)`, which hears every change, and
+    // `screenChanged()`, after which `width` and `height` may change, and `shown()`, once, after
+    // the first frame. App.qml gives the real one
+    // (DESIGN §4.1: remembered, fitted to the screen); without one the window opens at its
+    // default size and nothing is remembered.
+    property QtObject memory: null
+
     title: "my-drive"
-    width: Theme.windowWidth
-    height: Theme.windowHeight
+    width: memory?.width ?? Theme.windowWidth
+    height: memory?.height ?? Theme.windowHeight
     minimumWidth: Theme.windowMinWidth
     minimumHeight: Theme.windowMinHeight
     color: Theme.surface
-    visible: true
+    visibility: (memory?.maximized ?? false) ? Window.Maximized : Window.Windowed
+
+    function reportSize() {
+        window.memory?.report(window.width, window.height, window.visibility)
+    }
+
+    onWidthChanged: reportSize()
+    onHeightChanged: reportSize()
+    onVisibilityChanged: reportSize()
+    onScreenChanged: window.memory?.screenChanged()
+
+    // Once, after the first frame: sizes from then on are the user's (DESIGN §4.1). The
+    // connection is dropped right after, so nothing runs per frame.
+    property bool firstFrameShown: false
+    Connections {
+        target: window
+        enabled: !window.firstFrameShown
+
+        function onFrameSwapped() {
+            window.firstFrameShown = true
+            window.memory?.shown()
+        }
+    }
 
     // Closing the window never stops syncing (DESIGN §2).
     Shortcut {
@@ -122,6 +152,7 @@ Window {
 
         NotOurServicePage {
             focus: true
+            body: window.status?.body ?? ""
             detail: window.status?.problem ?? ""
             retrying: window.status?.busy ?? false
             onRetryRequested: window.status?.startAgain()

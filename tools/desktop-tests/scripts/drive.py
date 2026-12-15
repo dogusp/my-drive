@@ -243,6 +243,33 @@ class Desktop:
         """Takes `shot(label)` where the desktop shows the app's icon beyond the title bar."""
         raise NotImplementedError
 
+    # The window under test as the compositor sees it, found by its app id (focused or not).
+
+    def window_state(self) -> dict | None:
+        """{"width", "height"} of its frame, "minimized", "maximized", "attention" (it demands
+        attention: the desktop says it is ready), "focused"; None when the compositor has no
+        such window."""
+        raise NotImplementedError
+
+    def minimize(self) -> None:
+        raise NotImplementedError
+
+    def resize(self, width: int, height: int) -> None:
+        """Gives its frame this size, as the user dragging an edge would."""
+        raise NotImplementedError
+
+    def maximize(self) -> None:
+        raise NotImplementedError
+
+    def launch(self) -> bool:
+        """Starts the app as the desktop's launcher does, with the activation token the
+        compositor gives a launcher; False where this harness has no such launcher."""
+        return False
+
+    def launch_log(self) -> Path:
+        """Where the output of a program started by `launch` goes."""
+        raise NotImplementedError
+
     def stop(self) -> None:
         if self.process and self.process.poll() is None:
             self.process.terminate()
@@ -387,6 +414,43 @@ class Gnome(Desktop):
         wait_for(lambda: self.eval("Main.overview.visible") == "false", "the overview to close")
         time.sleep(0.5)
 
+    # The window under test, focused or not.
+    OURS = (f"global.get_window_actors().map(a => a.meta_window)"
+            f".find(w => w.get_wm_class() === '{APP_ID}')")
+
+    def window_state(self):
+        seen = self.eval(
+            f"(() => {{ const w = {self.OURS}; if (!w) return ''; const r = w.get_frame_rect();"
+            " return JSON.stringify({width: r.width, height: r.height,"
+            " minimized: w.minimized, maximized: w.is_maximized(),"
+            " attention: w.demands_attention || w.urgent,"
+            " focused: global.display.focus_window === w}); })()")
+        return json.loads(seen) if seen else None
+
+    def minimize(self):
+        self.eval(f"{self.OURS}.minimize()")
+
+    def resize(self, width, height):
+        self.eval(f"(() => {{ const w = {self.OURS}; const r = w.get_frame_rect();"
+                  f" w.move_resize_frame(true, r.x, r.y, {width}, {height}); }})()")
+
+    def maximize(self):
+        # Super+Up, GNOME's own shortcut for it.
+        self.keys("super+up")
+
+    def launch(self):
+        # What the dash's "New window" does: Shell.App starts the program with a launch
+        # context, which gives it XDG_ACTIVATION_TOKEN (and DESKTOP_STARTUP_ID) carrying the time
+        # of the click; here "now", the time of a click made at this moment.
+        self.eval(f"Shell.AppSystem.get_default().lookup_app('{APP_ID}.desktop')"
+                  ".launch(global.display.get_current_time_roundtrip(), -1,"
+                  " Shell.AppLaunchGpu.APP_PREF)")
+        return True
+
+    def launch_log(self):
+        # The Shell's children write to its own output.
+        return self.out / "gnome-shell.log"
+
     def describe(self) -> dict:
         return {
             "gnome-shell": subprocess.run(["gnome-shell", "--version"], capture_output=True,
@@ -400,6 +464,8 @@ KDE_FONT = "Noto Sans,{size},-1,5,400,0,0,0,0,0,0,0,0,0,0,1"
 
 class Kde(Desktop):
     name = "kwin_wayland"
+    # The desktop entry's Exec line, which `kwin-launch` runs (set by the desktop entry check).
+    launch_command: list[str] = [WINDOW]
     follows_live = False
     follows_live_note = (
         "Plasma's portal (xdg-desktop-portal-kde) receives KConfig's ConfigChanged for "
@@ -419,14 +485,35 @@ class Kde(Desktop):
         # The focus probe's answer (a KWin script's print()) is a debug message.
         env["QT_LOGGING_RULES"] = "js.debug=true"
         with open(self.out / "kwin_wayland.log", "w") as log:
+            # As Plasma runs it: the wrapper holds the Wayland socket and starts KWin again when
+            # it crashes, so clients can reconnect (`restart_compositor`). KWin's output is
+            # forwarded to the wrapper's.
             self.process = subprocess.Popen(
                 # Global shortcuts stay on: Alt+Tab shows the window switcher with the app's icon.
-                ["kwin_wayland", "--virtual", "--width", "1280", "--height", "800",
-                 "--no-lockscreen", "--socket", os.environ["WAYLAND_DISPLAY"]],
+                # The wrapper names the socket itself (the entrypoint sets the name it takes).
+                ["kwin_wayland_wrapper", "--virtual", "--width", "1280", "--height", "800",
+                 "--no-lockscreen"],
                 stdout=log, stderr=subprocess.STDOUT, env=env,
             )
         self.wait_for_socket()
         wait_for(lambda: has_owner("org.kde.KWin"), "KWin on the bus", timeout=60)
+
+    def kwin_pid(self) -> int | None:
+        """KWin's own process, the wrapper's child."""
+        found = subprocess.run(["pgrep", "-P", str(self.process.pid), "-x", "kwin_wayland"],
+                               capture_output=True, text=True, check=False).stdout.split()
+        return int(found[0]) if found else None
+
+    def restart_compositor(self) -> None:
+        """KWin crashes (SIGKILL) and its wrapper starts it again on the same socket, as in a
+        Plasma session; returns once the new KWin is on the bus."""
+        old = self.kwin_pid()
+        if old is None:
+            raise HarnessError("KWin's process under its wrapper was not found")
+        os.kill(old, signal.SIGKILL)
+        wait_for(lambda: (pid := self.kwin_pid()) is not None and pid != old,
+                 "the wrapper to start KWin again", timeout=30)
+        wait_for(lambda: has_owner("org.kde.KWin"), "the new KWin on the bus", timeout=60)
 
     def set_appearance(self, scheme, text_scale, notify=True):
         colours = Path("/usr/share/color-schemes") / (
@@ -512,14 +599,13 @@ class Kde(Desktop):
         image = Image.frombuffer("RGBA", (width, height), data, "raw", mode, stride, 1)
         image.convert("RGB").save(path)
 
-    def focused_window(self):
-        """Asks KWin through a one-line KWin script, which prints to KWin's log."""
+    def script(self, body: str) -> str:
+        """Runs a KWin script whose last line is `return <expression>;` inside a function, and
+        gives back the expression's value: the script prints it to KWin's log."""
         self.probes = getattr(self, "probes", 0) + 1
-        marker = f"my-drive-focus-probe-{self.probes}"
+        marker = f"my-drive-probe-{self.probes}"
         script = self.out / f".{marker}.js"
-        script.write_text(
-            f'print("{marker}=" + (workspace.activeWindow ? '
-            f'workspace.activeWindow.desktopFileName : ""));\n')
+        script.write_text(f'print("{marker}=" + (function () {{ {body} }})());\n')
         try:
             (script_id,) = call("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting",
                                 "loadScript", GLib.Variant("(ss)", (str(script), marker)), "(i)")
@@ -532,14 +618,51 @@ class Kde(Desktop):
                         return line.split(f"{marker}=", 1)[1].strip()
                 return None
 
-            found = wait_for(lambda: answer() is not None, "KWin to run the focus probe",
-                             timeout=5)
-            del found
+            wait_for(lambda: answer() is not None, "KWin to run a script", timeout=5)
             return answer()
         finally:
             call("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "unloadScript",
                  GLib.Variant("(s)", (marker,)), "(b)")
             script.unlink(missing_ok=True)
+
+    def focused_window(self):
+        """Asks KWin through a one-line KWin script, which prints to KWin's log."""
+        return self.script("return workspace.activeWindow ? "
+                           "workspace.activeWindow.desktopFileName : '';")
+
+    # The window under test, focused or not.
+    OURS = (f"const w = workspace.windowList()"
+            f".find(w => w.desktopFileName === '{APP_ID}');")
+
+    def window_state(self):
+        seen = self.script(
+            f"{self.OURS} if (!w) return ''; const r = w.frameGeometry;"
+            " return JSON.stringify({width: r.width, height: r.height, minimized: w.minimized,"
+            " maximized: r.width === workspace.clientArea(KWin.MaximizeArea, w).width"
+            " && r.height === workspace.clientArea(KWin.MaximizeArea, w).height,"
+            " attention: w.demandsAttention, focused: workspace.activeWindow === w});")
+        return json.loads(seen) if seen else None
+
+    def minimize(self):
+        self.script(f"{self.OURS} w.minimized = true; return '';")
+
+    def resize(self, width, height):
+        self.script(f"{self.OURS} const r = w.frameGeometry;"
+                    f" w.frameGeometry = {{x: r.x, y: r.y, width: {width}, height: {height}}};"
+                    " return '';")
+
+    def maximize(self):
+        self.script(f"{self.OURS} w.setMaximize(true, true); return '';")
+
+    def launch(self):
+        # As Plasma's launchers do: a token from KWin for the app id, in XDG_ACTIVATION_TOKEN.
+        with open(self.out / "kwin-launch.log", "a") as log:
+            subprocess.Popen(["kwin-launch", APP_ID, *self.launch_command],
+                             stdout=log, stderr=subprocess.STDOUT)
+        return True
+
+    def launch_log(self):
+        return self.out / "kwin-launch.log"
 
     def app_identity(self):
         return [("KWin's desktopFileName for the window", self.focused_window() or "", APP_ID)]
@@ -670,6 +793,8 @@ class Window:
     process: subprocess.Popen
     log: Path
     seen: int = 0
+    # A second start that handed over to the open window (DESIGN §4.1): it never starts Qt.
+    handed_over: bool = False
 
     def lines(self) -> list[str]:
         return self.log.read_text(errors="replace").splitlines()
@@ -709,6 +834,8 @@ class Run:
     windows: int = 0
     hand_started: list[subprocess.Popen] = field(default_factory=list)
     opened: list[Window] = field(default_factory=list)
+    # Windows the desktop's launcher opened (single instance), which this run has no handle to.
+    launched_windows: int = 0
     monitor: BusMonitor | None = None
     # How the window is started: by the desktop entry's Exec once it is checked.
     command: list[str] = field(default_factory=lambda: [WINDOW])
@@ -836,10 +963,13 @@ class Run:
                    if "App info not found" in line]
         self.check("no window's log says the portal found no app info", not unknown,
                    unknown[0] if unknown else f"{self.windows} window logs read", fatal=False)
+        handed_over = sum(window.handed_over for window in self.opened)
+        windows = self.windows - handed_over + self.launched_windows
         self.check("every window registered its app id with the portal",
-                   len(by_connection) == self.windows and not failed,
-                   f"{len(by_connection)} windows' connections registered of {self.windows}"
-                   f" windows; {repeated} registered twice"
+                   len(by_connection) == windows and not failed,
+                   f"{len(by_connection)} windows' connections registered of {windows}"
+                   f" windows ({self.launched_windows} opened by the launcher; {handed_over}"
+                   f" starts handed over to an open window); {repeated} registered twice"
                    + (f"; failed: {failed}" if failed else ""),
                    fatal=False)
 
@@ -853,6 +983,7 @@ class Run:
                    f"Exec={values.get('Exec')!r} -> {program}")
         # From here on the window starts as a launcher would start it.
         self.command = values["Exec"].split()
+        self.desktop.launch_command = self.command
         self.check("the desktop entry names the app id as its icon",
                    values.get("Icon") == APP_ID, repr(values.get("Icon")))
 
@@ -1009,6 +1140,288 @@ class Run:
         self.stop_daemon()
         by_hand.wait(TIMEOUT)
 
+    def single_instance(self, tag: str) -> None:
+        """DESIGN §4.1: one window per session. A second start, from a terminal or from the
+        desktop's launcher, shows the open window (unminimised, raised, focused) and exits 0
+        without a window of its own."""
+        window = self.start_window()
+        window.wait_phase("Running")
+        self.focus_check(window)
+        self.desktop.minimize()
+        wait_for(lambda: (self.desktop.window_state() or {}).get("minimized"),
+                 "the window to be minimised")
+
+        def asked_count():
+            return sum("another start asked to show the window" in line
+                       for line in window.lines())
+
+        def shown_count(how: str) -> int:
+            return sum(f"shown for another start: {how}" in line for line in window.lines())
+
+        def shown():
+            state = self.desktop.window_state() or {}
+            return not state.get("minimized", True) and state.get("focused", False)
+
+        # From a terminal: no activation token. The window asks to be activated all the same
+        # (Qt asks the compositor for a token of its own); the compositor's focus-stealing
+        # prevention decides whether it comes forward or is marked as ready, as for every app
+        # (DESIGN §16).
+        started = time.monotonic()
+        second = self.start_window()
+        try:
+            status = second.process.wait(TIMEOUT)
+        except subprocess.TimeoutExpired:
+            status = None
+        took = time.monotonic() - started
+        self.check(f"[{tag}] a second start exits 0 at once", status == 0 and took < 5,
+                   f"exit status {status} after {took:.1f} s")
+        self.check(f"[{tag}] the second start opens no window of its own",
+                   not any("window started" in line for line in second.lines()),
+                   second.log.name)
+        second.handed_over = True
+        wait_for(lambda: asked_count() == 1, "the open window to be asked to show itself")
+        self.check(f"[{tag}] the open window is asked to show itself", True,
+                   "its log: another start asked to show the window")
+        wait_for(lambda: shown_count("no launch token, Qt asks for one") == 1,
+                 "the window to ask the compositor to activate it")
+
+        def answered():
+            state = self.desktop.window_state() or {}
+            return shown() or state.get("attention", False)
+
+        try:
+            wait_for(answered, "the compositor to answer the activation", timeout=5)
+        except CheckFailed:
+            pass
+        state = self.desktop.window_state()
+        self.check(f"[{tag}] a start from a terminal brings the window back or marks it ready",
+                   answered(), f"compositor: {state}", fatal=False)
+        if shown():
+            self.desktop.park_pointer()
+            self.settle()
+            self.shot(f"{tag}-after-start-from-terminal")
+        else:
+            # Back to where the launcher's start begins.
+            self.desktop.minimize()
+
+        # From the launcher, with the compositor's activation token.
+        if self.desktop.launch.__func__ is Desktop.launch:
+            self.not_verified(f"[{tag}] a start from the launcher raises the open window",
+                              "this harness has no launcher on this desktop that gives an "
+                              "activation token")
+        else:
+            if not (self.desktop.window_state() or {}).get("minimized"):
+                self.desktop.minimize()
+            wait_for(lambda: (self.desktop.window_state() or {}).get("minimized"),
+                     "the window to be minimised again")
+            self.desktop.launch()
+            wait_for(lambda: asked_count() == 2, "the launcher's start to reach the window")
+            token = [line for line in window.lines()
+                     if "another start asked to show the window" in line][-1]
+            self.check(f"[{tag}] the launcher's start passes its activation token",
+                       'activation_token="true"' in token, token[-120:], fatal=False)
+            try:
+                wait_for(lambda: shown_count("activated with its launch token") == 1,
+                         "the window to activate itself with the token", timeout=5)
+            except CheckFailed:
+                pass
+            self.check(f"[{tag}] the window activates itself with the launcher's token",
+                       shown_count("activated with its launch token") == 1,
+                       "window log: 'shown for another start: activated with its launch token'",
+                       fatal=False)
+            try:
+                wait_for(shown, "the window to come back", timeout=5)
+            except CheckFailed:
+                pass
+            self.check(f"[{tag}] a start from the launcher raises and focuses the open window",
+                       shown(), f"compositor: {self.desktop.window_state()}", fatal=False)
+            if shown():
+                self.desktop.park_pointer()
+                self.settle()
+                self.shot(f"{tag}-after-start-from-launcher")
+            self.check(f"[{tag}] still one window", len(self.window_pids()) == 1,
+                       f"my-drive processes: {self.window_pids()}", fatal=False)
+        self.focus_check(window)
+        self.desktop.keys("ctrl+q")
+        window.process.wait(TIMEOUT)
+
+        # The first start from the launcher: the window activates itself with the token.
+        if self.desktop.launch.__func__ is not Desktop.launch:
+            wait_for(lambda: not self.window_pids(), "every window to close")
+            marker = "shown with the launch token it was started with"
+            log = self.desktop.launch_log()
+            before = log.read_text(errors="replace").count(marker) if log.exists() else 0
+            self.desktop.launch()
+            self.launched_windows += 1
+            wait_for(lambda: self.desktop.window_state() is not None,
+                     "the launcher's window to open")
+            try:
+                wait_for(lambda: log.read_text(errors="replace").count(marker) > before,
+                         "the window to use its launch token", timeout=10)
+            except CheckFailed:
+                pass
+            self.check(f"[{tag}] a window started from the launcher shows itself with its token",
+                       log.read_text(errors="replace").count(marker) > before,
+                       f"{log.name}: {marker!r}", fatal=False)
+            try:
+                wait_for(lambda: (self.desktop.window_state() or {}).get("focused"),
+                         "the launcher's window to have the focus", timeout=10)
+            except CheckFailed:
+                pass
+            self.check(f"[{tag}] a window started from the launcher has the focus",
+                       bool((self.desktop.window_state() or {}).get("focused")),
+                       f"compositor: {self.desktop.window_state()}", fatal=False)
+            self.desktop.keys("ctrl+q")
+            try:
+                wait_for(lambda: not self.window_pids(), "the launcher's window to close",
+                         timeout=10)
+            except CheckFailed:
+                # Not focused, so Ctrl+Q went elsewhere: the window must not outlive the check,
+                # or every later start would hand over to it.
+                for pid in self.window_pids():
+                    os.kill(pid, signal.SIGTERM)
+                wait_for(lambda: not self.window_pids(), "the launcher's window to stop")
+
+    def window_pids(self) -> list[int]:
+        found = subprocess.run(["pgrep", "-x", "my-drive"], capture_output=True, text=True)
+        return [int(pid) for pid in found.stdout.split()]
+
+    def remembered_size(self, tag: str) -> None:
+        """DESIGN §4.1: the window opens at the size it was closed at, maximised if it was, and
+        never larger than the screen."""
+        state_file = Path(os.environ["HOME"]) / ".local/state/my-drive/window.toml"
+        state_file.unlink(missing_ok=True)
+        try:
+            window = self.start_window()
+            window.wait_phase("Running")
+            self.focus_check(window)
+            first = self.desktop.window_state()
+            self.desktop.resize(1000, 700)
+            wait_for(lambda: (self.desktop.window_state() or {}).get("width") == 1000,
+                     "the compositor to resize the window")
+            resized = self.desktop.window_state()
+            time.sleep(0.5)
+            self.desktop.keys("ctrl+w")
+            window.process.wait(TIMEOUT)
+            saved = state_file.read_text() if state_file.exists() else ""
+            mode = oct(state_file.stat().st_mode & 0o777) if state_file.exists() else None
+            self.check(f"[{tag}] closing the window remembers its size",
+                       "maximized = false" in saved and mode == "0o600",
+                       f"{saved!r}, mode {mode}")
+            window = self.start_window()
+            window.wait_phase("Running")
+            self.focus_check(window)
+            reopened = self.desktop.window_state()
+            self.check(f"[{tag}] the window reopens at the size it was closed at",
+                       reopened and (reopened["width"], reopened["height"])
+                       == (resized["width"], resized["height"]),
+                       f"first {first}, resized {resized}, reopened {reopened}")
+
+            # Maximised: reopens maximised, and returns to the remembered size.
+            self.desktop.maximize()
+            wait_for(lambda: (self.desktop.window_state() or {}).get("maximized"),
+                     "the window to be maximised")
+            time.sleep(0.5)
+            self.desktop.keys("ctrl+w")
+            window.process.wait(TIMEOUT)
+            saved = state_file.read_text()
+            self.check(f"[{tag}] a maximised window keeps its normal size",
+                       "maximized = true" in saved
+                       and re.search(r"(?m)^width = (\d+)$", saved) is not None
+                       and int(re.search(r"(?m)^width = (\d+)$", saved)[1]) < 1280,
+                       repr(saved))
+            window = self.start_window()
+            window.wait_phase("Running")
+            self.focus_check(window)
+            wait_for(lambda: (self.desktop.window_state() or {}).get("maximized"),
+                     "the window to open maximised", timeout=10)
+            self.check(f"[{tag}] the window reopens maximised", True,
+                       f"compositor: {self.desktop.window_state()}")
+            self.desktop.park_pointer()
+            self.settle()
+            self.shot(f"{tag}-reopened-maximised")
+            self.desktop.keys("ctrl+q")
+            window.process.wait(TIMEOUT)
+
+            # Larger than the screen: shrunk to fit.
+            state_file.write_text("width = 5000\nheight = 4000\n")
+            window = self.start_window()
+            window.wait_phase("Running")
+            self.focus_check(window)
+            fitted = self.desktop.window_state()
+            line = next((line for line in window.lines()
+                         if "the window opens with its remembered size" in line), "")
+            self.check(f"[{tag}] a remembered size larger than the screen is shrunk to fit",
+                       fitted is not None and fitted["width"] <= 1280
+                       and fitted["height"] <= 800,
+                       f"compositor: {fitted}; window log: {line[-100:]}")
+            self.desktop.keys("ctrl+q")
+            window.process.wait(TIMEOUT)
+            # Fitted by the window and by the compositor (GNOME's Mutter also maximises a window
+            # that large as it maps it), never resized by the user: what was remembered stays
+            # (the size chosen on a larger monitor is not lost, and it is not made maximised).
+            saved = state_file.read_text() if state_file.exists() else ""
+            self.check(f"[{tag}] a window fitted to the screen and closed keeps the remembered size",
+                       "width = 5000" in saved and "height = 4000" in saved
+                       and "maximized = false" in saved, repr(saved))
+        finally:
+            # The other scenarios open the window at its default size.
+            state_file.unlink(missing_ok=True)
+
+    def compositor_restart(self, tag: str) -> None:
+        """DESIGN §4.1: the window binds xdg-activation for each activation and keeps no Wayland
+        object between activations, so after the compositor crashes and its wrapper starts it
+        again (Qt reconnects with `QT_WAYLAND_RECONNECT=1`) a start from the launcher still
+        activates the open window with its token. KDE only: Plasma's wrapper restarts KWin."""
+        window = self.start_window({"QT_WAYLAND_RECONNECT": "1"})
+        window.wait_phase("Running")
+        self.focus_check(window)
+        marker = "shown for another start: activated with its launch token"
+
+        def shown_count() -> int:
+            return sum(marker in line for line in window.lines())
+
+        before = shown_count()
+        size_before = self.desktop.window_state()
+        self.desktop.restart_compositor()
+        try:
+            wait_for(lambda: self.desktop.window_state() is not None,
+                     "the window to reconnect to the new KWin", timeout=30)
+        except CheckFailed:
+            pass
+        after = self.desktop.window_state()
+        self.check(f"[{tag}] the window survives a compositor restart and reconnects",
+                   window.process.poll() is None and after is not None,
+                   f"compositor: {after}, exit status {window.process.poll()}")
+        # While Qt has no compositor it stands in a placeholder screen with no area; the window
+        # is not fitted to it.
+        self.check(f"[{tag}] the window keeps its size through the restart",
+                   after is not None and size_before is not None
+                   and (after["width"], after["height"])
+                   == (size_before["width"], size_before["height"]),
+                   f"before: {size_before}, after: {after}")
+        self.desktop.minimize()
+        wait_for(lambda: (self.desktop.window_state() or {}).get("minimized"),
+                 "the window to be minimised")
+        self.desktop.launch()
+        try:
+            wait_for(lambda: shown_count() > before, "the window to activate itself with the "
+                     "token after the restart", timeout=10)
+        except CheckFailed:
+            pass
+        self.check(f"[{tag}] after the restart a launcher's start still activates the window "
+                   "with its token", shown_count() > before, f"window log: {marker!r}")
+        try:
+            wait_for(lambda: (self.desktop.window_state() or {}).get("focused"),
+                     "the window to come back", timeout=10)
+        except CheckFailed:
+            pass
+        state = self.desktop.window_state() or {}
+        self.check(f"[{tag}] after the restart the window is raised and focused",
+                   not state.get("minimized", True) and state.get("focused", False),
+                   f"compositor: {state}")
+        self.close_window(window)
+
     def text_scale(self, scheme: str, scale: float, desktop_name: str) -> None:
         """The window reads the desktop's text scale at start and follows a change."""
         self.desktop.set_appearance(scheme, scale)
@@ -1088,6 +1501,13 @@ class Run:
         for process in self.hand_started:
             if process.poll() is None:
                 process.terminate()
+        # Windows the desktop's launcher started (single instance), which this run holds no
+        # handle to.
+        for pid in self.window_pids():
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
         try:
             self.stop_daemon()
         except Exception:  # noqa: BLE001 - best effort at the end
@@ -1144,6 +1564,13 @@ def main() -> int:
                 print(f"scenarios in {scheme} stopped: {failure}", flush=True)
                 status = 1
                 run.cleanup()
+            for scenario in (run.single_instance, run.remembered_size):
+                try:
+                    scenario(scheme)
+                except CheckFailed as failure:
+                    print(f"{scenario.__name__} in {scheme} stopped: {failure}", flush=True)
+                    status = 1
+                    run.cleanup()
         for scheme in schemes:
             try:
                 run.text_scale(scheme, 1.5, args.desktop)
@@ -1152,6 +1579,15 @@ def main() -> int:
                     run.results.append({"check": f"[{scheme}] text scale", "passed": False,
                                         "detail": str(failure)})
                 print(f"text scale in {scheme} stopped: {failure}", flush=True)
+                status = 1
+                run.cleanup()
+        if args.desktop == "kde":
+            try:
+                run.compositor_restart(schemes[-1])
+            except CheckFailed as failure:
+                if not run.results or run.results[-1]["passed"] is not False:
+                    run.results.append({"check": "compositor restart", "passed": False,
+                                        "detail": str(failure)})
                 status = 1
                 run.cleanup()
         if args.desktop == "gnome":

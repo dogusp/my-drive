@@ -2,8 +2,10 @@
 # app_id (QGuiApplication::setDesktopFileName), so compositors match the window to this entry and
 # show its name and icon.
 #
-# No DBusActivatable: in M0 the window is not a D-Bus activatable application (it does not export
-# org.freedesktop.Application), so desktops start it through Exec. SingleMainWindow: the app has
+# No DBusActivatable: the open window serves org.freedesktop.Application on its app id (single
+# instance, DESIGN §4.1), but the bus never starts it, so no session service file is installed and
+# every desktop starts it the same way, through Exec; a second start hands its activation token
+# to the open window and exits. SingleMainWindow: the app has
 # one window (ARCHITECTURE §4), so desktops offer no "New window" action. Exec takes no %U or %F:
 # the window opens no files or links.
 [Desktop Entry]

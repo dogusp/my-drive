@@ -32,12 +32,16 @@ my-drive-ipc.workspace = true
 my-drive-log.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
+toml_edit.workspace = true
 tracing.workspace = true
 zbus.workspace = true
 
 [build-dependencies]
+cc.workspace = true
 cxx-qt-build.workspace = true
+# The recorded hash of each vendored Wayland protocol is checked before it is used.
+sha2 = { version = "0.11.3", default-features = false }
 
 [dev-dependencies]
 # The daemon's library, for its version; the tests run its binary (built by the tests).

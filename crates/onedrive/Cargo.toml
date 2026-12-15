@@ -1,6 +1,6 @@
 [package]
 name = "my-drive-onedrive"
-description = "OneDrive through Microsoft Graph: Microsoft sign-in (PKCE with a loopback redirect, device code), tokens, account identity and quota"
+description = "OneDrive through Microsoft Graph: Microsoft sign-in (PKCE with a loopback redirect, device code), tokens, account identity and quota, the drive's items (children and delta), QuickXorHash"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,7 +15,9 @@ publish.workspace = true
 # debug assertions (any release build) refuses to compile with it, and even with it only
 # `http://127.0.0.1`, `http://[::1]` and `http://localhost` addresses are accepted (src/endpoints.rs).
 test-endpoints = []
-# The parsers of untrusted input, for the fuzz targets (`fuzz/`) and the property tests.
+# The parsers of untrusted input, and the slow QuickXorHash implementations the fast one is
+# checked against, for the fuzz targets (`fuzz/`) and the property tests. No shipped program
+# enables it.
 fuzzing = []
 
 [dependencies]

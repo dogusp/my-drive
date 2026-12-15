@@ -1,5 +1,6 @@
 //! `DaemonStatus`, the `QObject` that shows QML what [`crate::connection::Link`] knows about the
-//! daemon: which page to show, the versions, and why the daemon is not running.
+//! daemon: which page to show, the versions, why the daemon is not running, and, on the "Not our
+//! service" page, which of its two bodies the reason calls for (DESIGN §4.5).
 //!
 //! Every text crosses into QML here. The version is escaped once more (DESIGN §14; escaping is
 //! idempotent, so a version the link already checked is unchanged). A [`Problem`]'s sentence is
@@ -52,6 +53,7 @@ pub(crate) mod qobject {
         #[qproperty(QString, app_version, cxx_name = "appVersion", READ, CONSTANT)]
         #[qproperty(QString, daemon_version, cxx_name = "daemonVersion", READ, NOTIFY)]
         #[qproperty(QString, problem, READ, NOTIFY)]
+        #[qproperty(QString, body, READ, NOTIFY)]
         #[qproperty(bool, busy, READ, NOTIFY)]
         type DaemonStatus = super::DaemonStatusRust;
 
@@ -75,6 +77,9 @@ pub struct DaemonStatusRust {
     app_version: QString,
     daemon_version: QString,
     problem: QString,
+    /// The page's body when the reason decides it: "Not our service" (A or B); empty on the
+    /// other pages, whose bodies are fixed.
+    body: QString,
     busy: bool,
     link: Option<Link>,
 }
@@ -86,6 +91,7 @@ impl Default for DaemonStatusRust {
             app_version: QString::from(crate::VERSION),
             daemon_version: QString::default(),
             problem: QString::default(),
+            body: QString::default(),
             busy: false,
             link: None,
         }
@@ -166,6 +172,11 @@ impl qobject::DaemonStatus {
             self.as_mut().rust_mut().problem = problem;
             self.as_mut().problem_changed();
         }
+        let body = QString::from(body_text(status));
+        if self.body != body {
+            self.as_mut().rust_mut().body = body;
+            self.as_mut().body_changed();
+        }
         let busy = status.phase == Phase::Starting || status.retrying;
         if self.busy != busy {
             self.as_mut().rust_mut().busy = busy;
@@ -196,6 +207,15 @@ fn version_text(status: &Status) -> String {
     escape_for_display(status.daemon_version.as_deref().unwrap_or_default())
 }
 
+/// The body of the page that `status` shows, when its reason decides it: the "Not our service"
+/// page's A or B (DESIGN §4.5); empty otherwise.
+fn body_text(status: &Status) -> &'static str {
+    match &status.problem {
+        Some(Problem::NotOurs(distrust)) => distrust.body().text(),
+        _ => "",
+    }
+}
+
 /// The problem's sentence as QML shows it: as [`Problem`]'s `Display` made it, with its
 /// isolates, never escaped as a whole.
 fn problem_text(status: &Status) -> String {
@@ -218,32 +238,38 @@ mod tests {
     /// changed.
     #[test]
     fn a_retry_whose_thread_cannot_start_pulses_busy_once_each_way() {
-        crate::runtime::tests::UNAVAILABLE.set(true);
-        let _app = cxx_qt_lib::QCoreApplication::new();
-        let mut status = crate::bridge::test_objects::ffi::new_daemon_status();
-        let mut object = status.pin_mut();
-        assert!(*object.phase() == qobject::Phase::NoBus);
-        assert!(!*object.busy());
-        let problem = object.problem().to_string();
-        assert!(problem.contains("refused by the test"), "{problem}");
-
-        let changes = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&changes);
-        let _connection = object.as_mut().on_busy_changed(move |object| {
-            seen.lock().unwrap().push(*object.busy());
-        });
-        for attempt in 1..=2 {
-            object.as_mut().start_again();
-            // Pressed again while busy: nothing more.
-            object.as_mut().start_again();
-            assert!(*object.busy());
-            assert_eq!(changes.lock().unwrap().len(), attempt * 2 - 1);
-            crate::bridge::test_objects::ffi::process_events();
-            assert!(!*object.busy());
+        crate::bridge::test_objects::on_qt_thread(|| {
+            crate::runtime::tests::UNAVAILABLE.set(true);
+            let mut status = crate::bridge::test_objects::ffi::new_daemon_status();
+            let mut object = status.pin_mut();
             assert!(*object.phase() == qobject::Phase::NoBus);
-            assert_eq!(object.problem().to_string(), problem);
-        }
-        assert_eq!(*changes.lock().unwrap(), [true, false, true, false]);
+            assert!(!*object.busy());
+            let problem = object.problem().to_string();
+            assert!(problem.contains("refused by the test"), "{problem}");
+
+            let changes = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&changes);
+            let _connection = object.as_mut().on_busy_changed(move |object| {
+                seen.lock().unwrap().push(*object.busy());
+            });
+            for attempt in 1..=2 {
+                object.as_mut().start_again();
+                // Pressed again while busy: nothing more.
+                object.as_mut().start_again();
+                assert!(*object.busy());
+                assert_eq!(changes.lock().unwrap().len(), attempt * 2 - 1);
+                assert!(crate::bridge::test_objects::process_events_until(|| {
+                    changes.lock().unwrap().len() == attempt * 2
+                }));
+                assert!(!*object.busy());
+                assert!(*object.phase() == qobject::Phase::NoBus);
+                assert_eq!(object.problem().to_string(), problem);
+            }
+            // Nothing else was queued.
+            crate::bridge::test_objects::ffi::process_events();
+            assert_eq!(*changes.lock().unwrap(), [true, false, true, false]);
+            crate::runtime::tests::UNAVAILABLE.set(false);
+        });
     }
 
     fn status(problem: Problem, daemon_version: Option<&str>) -> Status {
@@ -265,6 +291,74 @@ mod tests {
             text,
             "It's running but didn't answer: \u{2068}evil\\u{2069}\\u{202E}txt.exe\u{2069}"
         );
+    }
+
+    /// The body follows the reason: A where the check proved the owner isn't ours, B where it
+    /// could not check; none on the other pages.
+    #[test]
+    fn the_body_follows_the_reason() {
+        use crate::connection::{Body, Distrust};
+        let not_ours = |distrust| Status {
+            phase: Phase::NotOurService,
+            daemon_version: None,
+            problem: Some(Problem::NotOurs(distrust)),
+            retrying: false,
+        };
+        assert_eq!(
+            body_text(&not_ours(Distrust::NotOurUnit)),
+            Body::Isnt.text()
+        );
+        assert_eq!(
+            body_text(&not_ours(Distrust::untrusted_file("/x"))),
+            Body::Isnt.text()
+        );
+        assert_eq!(
+            body_text(&not_ours(Distrust::not_active("deactivating"))),
+            Body::CouldNotMakeSure.text()
+        );
+        assert_eq!(
+            body_text(&not_ours(Distrust::NoSystemd)),
+            Body::CouldNotMakeSure.text()
+        );
+        assert_eq!(body_text(&status(Problem::NoAnswer, None)), "");
+    }
+
+    /// The bridge object itself: a reason that changes body changes `body`, and `bodyChanged`
+    /// fires once per change, before the phase changes.
+    #[test]
+    fn the_object_shows_the_body_of_the_reason() {
+        crate::bridge::test_objects::on_qt_thread(|| {
+            use crate::connection::{Body, Distrust};
+            // No link: it would talk to the session bus of whoever runs the tests.
+            crate::runtime::tests::UNAVAILABLE.set(true);
+            let mut made = crate::bridge::test_objects::ffi::new_daemon_status();
+            let mut object = made.pin_mut();
+            let changes = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&changes);
+            let _connection = object.as_mut().on_body_changed(move |object| {
+                seen.lock().unwrap().push(object.body().to_string());
+            });
+            for (distrust, body) in [
+                (Distrust::NotMainProcess, Body::Isnt),
+                (Distrust::TimedOut, Body::CouldNotMakeSure),
+                (Distrust::OtherBus, Body::CouldNotMakeSure),
+            ] {
+                object.as_mut().apply(&Status {
+                    phase: Phase::NotOurService,
+                    daemon_version: None,
+                    problem: Some(Problem::NotOurs(distrust)),
+                    retrying: false,
+                });
+                assert_eq!(object.body().to_string(), body.text());
+            }
+            object.as_mut().apply(&status(Problem::NoAnswer, None));
+            assert_eq!(object.body().to_string(), "");
+            assert_eq!(
+                *changes.lock().unwrap(),
+                [Body::Isnt.text(), Body::CouldNotMakeSure.text(), ""]
+            );
+            crate::runtime::tests::UNAVAILABLE.set(false);
+        });
     }
 
     #[test]

@@ -13,24 +13,35 @@
 //! - [`text`]: text from outside shown safely (cut to a bounded length, control characters and
 //!   bidirectional overrides escaped, DESIGN §14).
 //! - [`runtime`]: the one Tokio runtime the window's D-Bus work runs on.
+//! - [`launch`]: the activation token and startup id a start was launched with.
+//! - [`single_instance`]: one window per session; a second start hands over to it.
+//! - [`signals`]: `SIGTERM` and `SIGINT` close the window the normal way.
+//! - [`window_state`]: the size and state the window remembers between runs.
+//! - [`private_folder`]: the window's own folders under the XDG base folders.
 //!
 //! The window logs through `my_drive_log`, as the daemon does: one escaped, bounded line per
 //! event (ARCHITECTURE §12).
 //!
 //! The cxx-qt bridge, the only code that touches Qt, lives in a private module and turns these
-//! into `QObject`s for QML: `DaemonStatus`, `Appearance` and `IconSet`. [`network_guard`]
-//! makes the QML engine refuse every network request (ARCHITECTURE §10).
+//! into `QObject`s for QML: `DaemonStatus`, `Appearance`, `IconSet` and `WindowMemory`.
+//! [`network_guard`] makes the QML engine refuse every network request (ARCHITECTURE §10);
+//! [`window_system`] carries out what single instance asks of the window system.
 
 pub mod appearance;
 pub mod cache;
 pub mod connection;
 pub mod icons;
+pub mod launch;
+pub mod private_folder;
 pub mod runtime;
+pub mod signals;
+pub mod single_instance;
 pub mod text;
+pub mod window_state;
 
 mod bridge;
 
-pub use bridge::{disk_caches, network_guard, qt_messages};
+pub use bridge::{disk_caches, network_guard, qt_messages, window_system};
 
 /// The window's version, as in its `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

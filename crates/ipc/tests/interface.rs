@@ -42,7 +42,7 @@ async fn peer_to_peer() -> (zbus::Connection, zbus::Connection) {
 #[tokio::test]
 async fn the_proxy_reads_the_version_the_object_serves() {
     let (server, client) = peer_to_peer().await;
-    let _registration = serve(&server, DaemonInterface::new("7.8.9-test"))
+    let _registration = serve(&server, DaemonInterface::for_tests("7.8.9-test"))
         .await
         .unwrap();
 
@@ -57,7 +57,9 @@ async fn the_proxy_reads_the_version_the_object_serves() {
 #[tokio::test]
 async fn the_object_is_introspectable_under_the_published_names() {
     let (server, client) = peer_to_peer().await;
-    let _registration = serve(&server, DaemonInterface::new("1.0.0")).await.unwrap();
+    let _registration = serve(&server, DaemonInterface::for_tests("1.0.0"))
+        .await
+        .unwrap();
 
     let introspectable = IntrospectableProxy::builder(&client)
         .destination(BUS_NAME)
@@ -76,9 +78,11 @@ async fn the_object_is_introspectable_under_the_published_names() {
 #[tokio::test]
 async fn serving_twice_on_one_connection_is_refused() {
     let (server, _client) = peer_to_peer().await;
-    let _registration = serve(&server, DaemonInterface::new("1.0.0")).await.unwrap();
+    let _registration = serve(&server, DaemonInterface::for_tests("1.0.0"))
+        .await
+        .unwrap();
 
-    let second = serve(&server, DaemonInterface::new("2.0.0")).await;
+    let second = serve(&server, DaemonInterface::for_tests("2.0.0")).await;
     assert!(matches!(second, Err(Error::Register(_))), "{second:?}");
 }
 
@@ -86,7 +90,9 @@ async fn serving_twice_on_one_connection_is_refused() {
 async fn the_daemon_owns_its_name_on_the_bus() {
     let bus = TestBus::builder().start_or_fail();
     let daemon = bus.connect().await.unwrap();
-    let _registration = serve(&daemon, DaemonInterface::new("1.2.3")).await.unwrap();
+    let _registration = serve(&daemon, DaemonInterface::for_tests("1.2.3"))
+        .await
+        .unwrap();
 
     let client = bus.connect().await.unwrap();
     let owner = wait_for_owner(&client, BUS_NAME, TIMEOUT).await.unwrap();
@@ -103,10 +109,12 @@ async fn the_daemon_owns_its_name_on_the_bus() {
 async fn a_second_daemon_is_refused_and_the_first_keeps_the_name() {
     let bus = TestBus::builder().start_or_fail();
     let first = bus.connect().await.unwrap();
-    let _registration = serve(&first, DaemonInterface::new("first")).await.unwrap();
+    let _registration = serve(&first, DaemonInterface::for_tests("first"))
+        .await
+        .unwrap();
 
     let second = bus.connect().await.unwrap();
-    let refused = serve(&second, DaemonInterface::new("second")).await;
+    let refused = serve(&second, DaemonInterface::for_tests("second")).await;
     assert!(matches!(refused, Err(Error::AlreadyRunning)), "{refused:?}");
 
     // The refused daemon no longer serves its object either.
@@ -133,7 +141,9 @@ async fn a_second_daemon_is_refused_and_the_first_keeps_the_name() {
 async fn the_name_cannot_be_taken_over() {
     let bus = TestBus::builder().start_or_fail();
     let daemon = bus.connect().await.unwrap();
-    let _registration = serve(&daemon, DaemonInterface::new("1.0.0")).await.unwrap();
+    let _registration = serve(&daemon, DaemonInterface::for_tests("1.0.0"))
+        .await
+        .unwrap();
 
     // `request_name` asks with REPLACE_EXISTING: the bus must refuse because the daemon did not
     // allow replacement.
@@ -149,7 +159,9 @@ async fn the_name_cannot_be_taken_over() {
 async fn releasing_frees_the_name_for_a_new_daemon() {
     let bus = TestBus::builder().start_or_fail();
     let old = bus.connect().await.unwrap();
-    let registration = serve(&old, DaemonInterface::new("old")).await.unwrap();
+    let registration = serve(&old, DaemonInterface::for_tests("old"))
+        .await
+        .unwrap();
 
     registration.release().await.unwrap();
     let client = bus.connect().await.unwrap();
@@ -159,7 +171,9 @@ async fn releasing_frees_the_name_for_a_new_daemon() {
 
     // The old connection is still open, and the new daemon takes over at once.
     let new = bus.connect().await.unwrap();
-    let _registration = serve(&new, DaemonInterface::new("new")).await.unwrap();
+    let _registration = serve(&new, DaemonInterface::for_tests("new"))
+        .await
+        .unwrap();
     #[expect(
         clippy::disallowed_methods,
         reason = "tests the daemon's own interface, on a private bus"
@@ -231,7 +245,7 @@ async fn connect_reaches_the_daemon_on_the_session_bus() {
     let bus = TestBus::builder().start_or_fail();
     let systemd = Systemd::serve(&bus).await;
     let daemon = bus.connect().await.unwrap();
-    let _registration = serve(&daemon, DaemonInterface::new("via-connect"))
+    let _registration = serve(&daemon, DaemonInterface::for_tests("via-connect"))
         .await
         .unwrap();
     let mut command = bus.command(std::env::current_exe().unwrap());
@@ -280,7 +294,9 @@ async fn connect_without_a_session_bus_is_a_session_bus_error() {
 async fn releasing_a_name_the_connection_no_longer_owns_is_an_error() {
     let bus = TestBus::builder().start_or_fail();
     let daemon = bus.connect().await.unwrap();
-    let registration = serve(&daemon, DaemonInterface::new("1.0.0")).await.unwrap();
+    let registration = serve(&daemon, DaemonInterface::for_tests("1.0.0"))
+        .await
+        .unwrap();
     assert!(daemon.release_name(BUS_NAME).await.unwrap());
 
     let result = registration.release().await;
@@ -379,7 +395,7 @@ async fn starting_a_running_daemon_says_so_and_reading_needs_the_check() {
     let bus = TestBus::builder().start_or_fail();
     let systemd = Systemd::serve(&bus).await;
     let daemon = bus.connect().await.unwrap();
-    let _registration = serve(&daemon, DaemonInterface::new("already-running"))
+    let _registration = serve(&daemon, DaemonInterface::for_tests("already-running"))
         .await
         .unwrap();
 
@@ -434,14 +450,18 @@ async fn the_owner_watch_reports_the_current_owner_and_every_change() {
     assert_eq!(next(&mut owners).await, None);
 
     let first = bus.connect().await.unwrap();
-    let registration = serve(&first, DaemonInterface::new("1")).await.unwrap();
+    let registration = serve(&first, DaemonInterface::for_tests("1"))
+        .await
+        .unwrap();
     assert_eq!(next(&mut owners).await.as_ref(), first.unique_name());
 
     registration.release().await.unwrap();
     assert_eq!(next(&mut owners).await, None);
 
     let second = bus.connect().await.unwrap();
-    let registration = serve(&second, DaemonInterface::new("2")).await.unwrap();
+    let registration = serve(&second, DaemonInterface::for_tests("2"))
+        .await
+        .unwrap();
     assert_eq!(next(&mut owners).await.as_ref(), second.unique_name());
 
     // A daemon that dies without releasing: the bus frees the name when its connection closes.
@@ -454,7 +474,9 @@ async fn the_owner_watch_reports_the_current_owner_and_every_change() {
 async fn the_owner_watch_starts_with_a_daemon_that_already_runs_and_ends_with_the_bus() {
     let bus = TestBus::builder().start_or_fail();
     let daemon = bus.connect().await.unwrap();
-    let _registration = serve(&daemon, DaemonInterface::new("1")).await.unwrap();
+    let _registration = serve(&daemon, DaemonInterface::for_tests("1"))
+        .await
+        .unwrap();
 
     let watcher = bus.connect().await.unwrap();
     let mut owners = watch_owner(&watcher).await.unwrap();

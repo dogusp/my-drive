@@ -26,7 +26,8 @@
 //! `item={refresh-token|identity}`, read and written with `secret-tool` (libsecret).
 //! `live_browser_sign_in` stores both; the other tests use them and store every rotated token.
 //! Nothing is written to files, and no test changes anything in the account: they read the
-//! profile, the drive and the quota.
+//! profile, the drive, its items (the whole delta and the root's children) and the quota. They
+//! print counts only, never a file name.
 
 #![allow(
     clippy::unwrap_used,
@@ -41,9 +42,12 @@ use std::io::Write as _;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 
+use std::collections::BTreeMap;
+
 use my_drive_onedrive::{
-    AccountIdentity, AccountKind, BrowserSignInOptions, ClientId, Error, Graph, OAuthClient,
-    RefreshToken, Session, VERIFICATION_ADDRESSES,
+    AccountIdentity, AccountKind, BrowserSignInOptions, ChildrenFrom, ClientId, DeltaAnswer,
+    DeltaFrom, DeltaPageLink, DriveId, Error, FileHash, Graph, GraphLink, ItemChange, ItemId,
+    ItemKind, OAuthClient, RefreshToken, Session, VERIFICATION_ADDRESSES,
 };
 
 const SECRET_APPLICATION: &str = "my-drive-live-tests";
@@ -285,5 +289,215 @@ async fn live_device_code_points_at_microsoft() -> Live {
     assert_ne!(attempt.user_code(), "");
     attempt.cancel_handle().cancel();
     assert!(matches!(attempt.finish().await, Err(Error::Aborted)));
+    Ok(())
+}
+
+/// The drive's whole delta from the start: each id's last state, the final delta link and how
+/// many pages it took. A resync during it starts over, once.
+async fn enumerate(
+    graph: &Graph,
+    drive: &DriveId,
+) -> Result<(BTreeMap<ItemId, ItemChange>, GraphLink, usize), String> {
+    let mut items = BTreeMap::new();
+    let mut link: Option<GraphLink> = None;
+    let mut restarted = false;
+    for pages in 1..=100_000 {
+        let from = link.as_ref().map_or(DeltaFrom::Start, DeltaFrom::Link);
+        match graph
+            .delta_page(drive, from)
+            .await
+            .map_err(|error| format!("delta page {pages}: {error:?}"))?
+        {
+            DeltaAnswer::Page(page) => {
+                for item in page.items {
+                    items.insert(item.id().clone(), item);
+                }
+                match page.link {
+                    DeltaPageLink::Next(next) => link = Some(next),
+                    DeltaPageLink::Final(delta) => return Ok((items, delta, pages)),
+                }
+            }
+            DeltaAnswer::Resync(kind) if !restarted => {
+                eprintln!("a resync ({kind:?}) during a full enumeration; starting over once");
+                restarted = true;
+                items.clear();
+                link = None;
+            }
+            DeltaAnswer::Resync(kind) => return Err(format!("a second resync: {kind:?}")),
+        }
+    }
+    Err("the delta never ended after 100000 pages".to_owned())
+}
+
+/// The id of the only root of a full enumeration.
+fn only_root(items: &BTreeMap<ItemId, ItemChange>) -> Result<ItemId, String> {
+    let roots: Vec<&ItemId> = items
+        .values()
+        .filter_map(|item| match item {
+            ItemChange::Present(item) if item.kind == ItemKind::Root => Some(&item.id),
+            _ => None,
+        })
+        .collect();
+    match roots.as_slice() {
+        [root] => Ok((*root).clone()),
+        other => Err(format!("a full enumeration listed {} roots", other.len())),
+    }
+}
+
+#[tokio::test]
+#[ignore = "live: needs MY_DRIVE_LIVE=1 and a stored test account sign-in"]
+async fn live_delta_enumerates_the_whole_drive() -> Live {
+    let Some(kind) = live_account()? else {
+        return Ok(());
+    };
+    let (session, identity, _) = stored_session(kind)?;
+    let graph = Graph::new(session);
+    let drive = DriveId::new(identity.drive_id()).map_err(|error| error.to_string())?;
+    let (items, delta, pages) = enumerate(&graph, &drive).await?;
+    let root = only_root(&items)?;
+
+    let (mut folders, mut files, mut deleted, mut packages, mut shortcuts, mut unknown) =
+        (0, 0, 0, 0, 0, 0);
+    let (mut hashed, mut unhashed) = (0, 0);
+    for item in items.values() {
+        let ItemChange::Present(item) = item else {
+            deleted += 1;
+            continue;
+        };
+        match &item.kind {
+            ItemKind::Root => continue,
+            ItemKind::Folder { .. } => folders += 1,
+            ItemKind::File { hash, .. } => {
+                files += 1;
+                match hash {
+                    FileHash::Known(_) => hashed += 1,
+                    FileHash::Missing => unhashed += 1,
+                    // Graph's hash text is documented; one we cannot read is a finding.
+                    _ => return Err(format!("a malformed quickXorHash on item {}", item.id)),
+                }
+            }
+            ItemKind::Package { .. } => packages += 1,
+            ItemKind::Shortcut(_) => shortcuts += 1,
+            _ => unknown += 1,
+        }
+        // Delta lists the whole hierarchy: every parent is in it, and is something that holds
+        // items.
+        let parent = item
+            .parent
+            .as_ref()
+            .ok_or("a non-root item without a parent")?;
+        match items.get(&parent.id) {
+            Some(ItemChange::Present(holder))
+                if matches!(
+                    holder.kind,
+                    ItemKind::Root | ItemKind::Folder { .. } | ItemKind::Package { .. }
+                ) => {}
+            other => {
+                return Err(format!(
+                    "item {}'s parent {} is not a folder in the enumeration: {other:?}",
+                    item.id, parent.id
+                ));
+            }
+        }
+        if parent.path.is_some() {
+            return Err(
+                "delta carried a parent path, which Graph documents it never does".to_owned(),
+            );
+        }
+    }
+    eprintln!(
+        "{pages} pages; root {root}; {folders} folders, {files} files ({hashed} with a quickXorHash, \
+         {unhashed} without), {packages} packages, {shortcuts} shortcuts, {unknown} of no known \
+         kind, {deleted} deleted"
+    );
+    if unknown != 0 {
+        return Err(format!("{unknown} items had none of the facets"));
+    }
+
+    // The delta link asks for the changes since: the account is not touched, so a short
+    // sequence (often empty) that ends with a new delta link.
+    let mut link = delta;
+    for page in 1..=1000 {
+        match graph
+            .delta_page(&drive, DeltaFrom::Link(&link))
+            .await
+            .map_err(|error| format!("changes page {page}: {error:?}"))?
+        {
+            DeltaAnswer::Page(changes) => match changes.link {
+                DeltaPageLink::Next(next) => link = next,
+                DeltaPageLink::Final(_) => {
+                    eprintln!("the changes since took {page} pages");
+                    return Ok(());
+                }
+            },
+            DeltaAnswer::Resync(kind) => {
+                return Err(format!("a fresh delta link asked for a resync: {kind:?}"));
+            }
+        }
+    }
+    Err("the changes never ended".to_owned())
+}
+
+#[tokio::test]
+#[ignore = "live: needs MY_DRIVE_LIVE=1 and a stored test account sign-in"]
+async fn live_root_children_agree_with_delta() -> Live {
+    let Some(kind) = live_account()? else {
+        return Ok(());
+    };
+    let (session, identity, _) = stored_session(kind)?;
+    let graph = Graph::new(session);
+    let drive = DriveId::new(identity.drive_id()).map_err(|error| error.to_string())?;
+    let (items, _, _) = enumerate(&graph, &drive).await?;
+    let root = only_root(&items)?;
+
+    let mut children = Vec::new();
+    let mut next: Option<GraphLink> = None;
+    for page in 1..=10_000 {
+        let from = next.as_ref().map_or(ChildrenFrom::Root, ChildrenFrom::Link);
+        let listed = graph
+            .children_page(&drive, from)
+            .await
+            .map_err(|error| format!("children page {page}: {error:?}"))?;
+        children.extend(listed.items);
+        next = listed.next;
+        if next.is_none() {
+            break;
+        }
+    }
+    // The same ids, byte for byte, as delta's: items are matched by id across both.
+    for child in &children {
+        let parent = child.parent.as_ref().ok_or("a child without a parent")?;
+        if parent.id != root {
+            return Err(format!(
+                "child {} names parent {}, not the root {root}",
+                child.id, parent.id
+            ));
+        }
+        match items.get(&child.id) {
+            Some(ItemChange::Present(item))
+                if item.name == child.name && item.kind == child.kind => {}
+            other => {
+                return Err(format!(
+                    "child {} is not the same in delta: {:?}",
+                    child.id,
+                    other.map(ItemChange::id)
+                ));
+            }
+        }
+    }
+    let in_delta = items
+        .values()
+        .filter(|item| {
+            matches!(item, ItemChange::Present(item)
+                if item.parent.as_ref().is_some_and(|parent| parent.id == root))
+        })
+        .count();
+    if in_delta != children.len() {
+        return Err(format!(
+            "the root has {} children listed and {in_delta} in delta",
+            children.len()
+        ));
+    }
+    eprintln!("the root's {} children agree with delta", children.len());
     Ok(())
 }

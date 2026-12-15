@@ -1,0 +1,16 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#drives('a1b2c3d4e5f6a7b')/items('A1B2C3D4E5F6A7B%21102')/children(id,name,size,eTag,cTag,lastModifiedDateTime,fileSystemInfo,parentReference,file,folder,package,remoteItem,root,deleted)",
+  "value": [
+    {
+      "id": "A1B2C3D4E5F6A7B!106",
+      "name": "Résumé – 2026 ☃.docx",
+      "eTag": "aQTFCMkMzRDRFNUY2QTdCITEwNi4x",
+      "cTag": "aYzpBMUIyQzNENEU1RjZBN0IhMTA2LjI1OA",
+      "lastModifiedDateTime": "2026-11-30T09:15:00.47Z",
+      "size": 2097152,
+      "fileSystemInfo": { "createdDateTime": "2026-11-29T18:00:00Z", "lastModifiedDateTime": "2026-11-30T09:14:58Z" },
+      "file": { "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "hashes": { "quickXorHash": "bNjZwxgYLqAYVzMffO57yLB0A4Q=" } },
+      "parentReference": { "driveId": "a1b2c3d4e5f6a7b", "driveType": "personal", "id": "A1B2C3D4E5F6A7B!102", "name": "Documents", "path": "/drive/root:/Documents" }
+    }
+  ]
+}

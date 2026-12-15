@@ -1,0 +1,481 @@
+//! The daemon's check of its callers on a real bus (ARCHITECTURE §4, "Who may call"): its own
+//! program may make every call, another program of the user only the "any" calls, a program in
+//! a container none; and progress signals reach only the connection they are for.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration tests: a panic is how a test fails"
+)]
+
+use std::{sync::Arc, time::Duration};
+
+use std::io::Write as _;
+
+use futures_util::StreamExt;
+use my_drive_ipc::{
+    BUS_NAME, DaemonInterface, DaemonProxy, Event, NOT_ALLOWED, emit, serve,
+    testing::{FakeAccount, FakeBackend, FakeState},
+    types::{
+        AccountDetails, AccountKind, AccountState, AccountStatus, AccountStorage, AccountSummary,
+        SignInStep, SignOutResult, SignOutStep, StorageLevel,
+    },
+};
+use my_drive_test_bus::TestBus;
+
+const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+fn account() -> FakeAccount {
+    FakeAccount {
+        summary: AccountSummary {
+            id: ACCOUNT.to_owned(),
+            name: "Personal".to_owned(),
+            provider: "onedrive".to_owned(),
+            kind: AccountKind::Personal,
+            email: "ada@example.com".to_owned(),
+            state: AccountState::SetupNotFinished,
+            setup_finished: false,
+        },
+        status: AccountStatus {
+            state: AccountState::SetupNotFinished,
+            reason: None,
+            email: "ada@example.com".to_owned(),
+        },
+        storage: AccountStorage {
+            used: Some(1),
+            total: Some(10),
+            level: StorageLevel::Normal,
+            updated_at: Some(1_700_000_000),
+            checking: false,
+            last_error: None,
+        },
+        details: AccountDetails {
+            client_id: "ad35f57e-0000-0000-0000-000000000000".to_owned(),
+            builtin_client_id: true,
+        },
+    }
+}
+
+/// A daemon serving a fake core on a private bus.
+async fn daemon() -> (TestBus, zbus::Connection, Arc<FakeBackend>) {
+    let bus = TestBus::builder().start_or_fail();
+    let connection = bus.connect().await.unwrap();
+    let fake = Arc::new(FakeBackend::new(FakeState {
+        accounts: vec![account()],
+        ..FakeState::default()
+    }));
+    let registration = serve(&connection, DaemonInterface::with_fake("1", fake.clone()))
+        .await
+        .unwrap();
+    std::mem::forget(registration);
+    (bus, connection, fake)
+}
+
+/// Set when this test binary runs as a caller for the tests below: what the child does.
+const CHILD: &str = "MY_DRIVE_IPC_CALLER_CHILD";
+
+/// Every method, whether it is own-only, and a call with arguments of the right types.
+async fn call_every_method(proxy: &DaemonProxy<'_>) -> Vec<(&'static str, bool, String)> {
+    fn outcome<T>(result: zbus::Result<T>) -> String {
+        match result {
+            Ok(_) => "ok".to_owned(),
+            Err(zbus::Error::MethodError(name, message, _)) => {
+                format!("{name}: {}", message.unwrap_or_default())
+            }
+            Err(other) => format!("{other}"),
+        }
+    }
+    vec![
+        ("ListAccounts", false, outcome(proxy.list_accounts().await)),
+        (
+            "AccountStatus",
+            false,
+            outcome(proxy.account_status(ACCOUNT).await),
+        ),
+        (
+            "AccountStorage",
+            false,
+            outcome(proxy.account_storage(ACCOUNT).await),
+        ),
+        (
+            "AccountDetails",
+            false,
+            outcome(proxy.account_details(ACCOUNT).await),
+        ),
+        ("CheckNow", false, outcome(proxy.check_now(ACCOUNT).await)),
+        (
+            "CheckSecretStore",
+            false,
+            outcome(proxy.check_secret_store().await),
+        ),
+        (
+            "UnlockKeyring",
+            false,
+            outcome(proxy.unlock_keyring().await),
+        ),
+        (
+            "BeginSignIn",
+            true,
+            outcome(proxy.begin_sign_in("onedrive", "").await),
+        ),
+        (
+            "CancelSignIn",
+            true,
+            outcome(proxy.cancel_sign_in(ACCOUNT).await),
+        ),
+        (
+            "SignInAddress",
+            true,
+            outcome(proxy.sign_in_address(ACCOUNT).await),
+        ),
+        (
+            "ReauthenticateAccount",
+            true,
+            outcome(proxy.reauthenticate_account(ACCOUNT).await),
+        ),
+        (
+            "SetClientId",
+            true,
+            outcome(proxy.set_client_id(ACCOUNT, "").await),
+        ),
+        (
+            "RenameAccount",
+            true,
+            outcome(proxy.rename_account(ACCOUNT, "Home").await),
+        ),
+        (
+            "SignOut",
+            true,
+            outcome(proxy.sign_out(ACCOUNT, "refuse").await),
+        ),
+        (
+            "CancelSignOut",
+            true,
+            outcome(proxy.cancel_sign_out(ACCOUNT).await),
+        ),
+        (
+            "ReportView",
+            true,
+            outcome(proxy.report_view(ACCOUNT, "account", true).await),
+        ),
+    ]
+}
+
+/// What the child does when this binary runs as one: calls every method on the bus in its
+/// environment (after making itself non-dumpable for `undumpable`) and prints one line per call.
+async fn run_child(mode: &str) {
+    if mode == "undumpable" {
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+            .unwrap();
+    }
+    let connection = zbus::Connection::session().await.unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tests the daemon's own interface, on a private bus"
+    )]
+    let proxy = DaemonProxy::new(&connection, BUS_NAME).await.unwrap();
+    for (method, _, outcome) in call_every_method(&proxy).await {
+        writeln!(std::io::stdout().lock(), "CALL {method} = {outcome}").unwrap();
+    }
+}
+
+/// Runs this test binary, from another path (a link to it, which the daemon does not take for
+/// its own), as a caller on `bus`; returns each method's outcome.
+async fn call_from_another_program(bus: &TestBus, test: &str, mode: &str) -> Vec<(String, String)> {
+    let folder = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let other = folder.path().join("another-program");
+    let this = std::env::current_exe().unwrap();
+    if std::fs::hard_link(&this, &other).is_err() {
+        std::fs::copy(&this, &other).unwrap();
+    }
+    let mut command = bus.command(&other);
+    command
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(CHILD, mode);
+    let output = tokio::time::timeout(TIMEOUT, tokio::process::Command::from(command).output())
+        .await
+        .unwrap()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "the child failed:\n{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let outcomes: Vec<(String, String)> = stdout
+        .lines()
+        // The harness prints the test's name on the line the first call is printed on.
+        .filter_map(|line| line.split_once("CALL ").map(|(_, call)| call))
+        .filter_map(|line| line.split_once(" = "))
+        .map(|(method, outcome)| (method.to_owned(), outcome.to_owned()))
+        .collect();
+    assert_eq!(outcomes.len(), 16, "{stdout}");
+    outcomes
+}
+
+/// A core that could not start fails the list as it fails every call: an empty list would say
+/// "no accounts".
+#[tokio::test]
+async fn the_list_of_a_core_that_did_not_start_fails() {
+    let (bus, _daemon, fake) = daemon().await;
+    fake.state().not_started = true;
+    let client = bus.connect().await.unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tests the daemon's own interface, on a private bus"
+    )]
+    let proxy = DaemonProxy::new(&client, BUS_NAME).await.unwrap();
+    match proxy.list_accounts().await {
+        Err(zbus::Error::MethodError(name, _, _)) => {
+            assert_eq!(name.as_str(), "io.github.dogusp.MyDrive.Error.Failed");
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn our_own_program_may_make_every_call() {
+    let (bus, _daemon, fake) = daemon().await;
+    let client = bus.connect().await.unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tests the daemon's own interface, on a private bus"
+    )]
+    let proxy = DaemonProxy::new(&client, BUS_NAME).await.unwrap();
+    assert_eq!(proxy.list_accounts().await.unwrap(), [account().summary]);
+    assert_eq!(
+        proxy.account_status(ACCOUNT).await.unwrap(),
+        account().status
+    );
+    assert_eq!(
+        proxy.account_storage(ACCOUNT).await.unwrap(),
+        account().storage
+    );
+    assert_eq!(
+        proxy.account_details(ACCOUNT).await.unwrap(),
+        account().details
+    );
+    proxy.check_now(ACCOUNT).await.unwrap();
+    proxy.check_secret_store().await.unwrap();
+    proxy.unlock_keyring().await.unwrap();
+    let id = proxy.begin_sign_in("onedrive", "").await.unwrap();
+    proxy.cancel_sign_in(&id).await.unwrap();
+    proxy.sign_in_address(&id).await.unwrap();
+    proxy.reauthenticate_account(ACCOUNT).await.unwrap();
+    proxy.set_client_id(ACCOUNT, "").await.unwrap();
+    proxy.rename_account(ACCOUNT, "  Home ").await.unwrap();
+    proxy.sign_out(ACCOUNT, "defer").await.unwrap();
+    proxy.cancel_sign_out(&id).await.unwrap();
+    proxy.report_view("", "welcome", false).await.unwrap();
+    assert_eq!(
+        proxy.providers().await.unwrap(),
+        [("onedrive".to_owned(), "OneDrive".to_owned())]
+    );
+
+    let state = fake.state();
+    assert_eq!(state.calls.len(), 16, "{:?}", state.calls);
+    // The name was trimmed before the core saw it, and every own call names its caller.
+    assert!(
+        state
+            .calls
+            .contains(&format!("RenameAccount({ACCOUNT}, Home)"))
+    );
+    assert!(state.calls.contains(&format!("SignOut({ACCOUNT}, Defer)")));
+    let me = client.unique_name().unwrap().to_string();
+    assert!(state.callers.iter().flatten().all(|caller| *caller == me));
+}
+
+#[tokio::test]
+async fn another_program_of_the_user_may_only_read_and_ask_for_checks() {
+    const NAME: &str = "another_program_of_the_user_may_only_read_and_ask_for_checks";
+    if let Ok(mode) = std::env::var(CHILD) {
+        return run_child(&mode).await;
+    }
+    let (bus, _daemon, fake) = daemon().await;
+    let outcomes = call_from_another_program(&bus, NAME, "plain").await;
+    let own_only: Vec<&str> = OWN_ONLY.to_vec();
+    for (method, outcome) in &outcomes {
+        if own_only.contains(&method.as_str()) {
+            assert!(
+                outcome.starts_with(NOT_ALLOWED)
+                    && outcome.contains("only from the my-drive window"),
+                "{method}: {outcome}"
+            );
+        } else {
+            assert_eq!(outcome, "ok", "{method}");
+        }
+    }
+    // Only the "any" calls reached the core.
+    assert_eq!(fake.state().calls.len(), 7, "{:?}", fake.state().calls);
+}
+
+#[tokio::test]
+async fn a_caller_whose_process_cannot_be_read_may_not_call_at_all() {
+    const NAME: &str = "a_caller_whose_process_cannot_be_read_may_not_call_at_all";
+    if let Ok(mode) = std::env::var(CHILD) {
+        return run_child(&mode).await;
+    }
+    // A process that made itself non-dumpable hides its namespaces and executable from other
+    // processes of its user: the check fails closed, for the "any" calls too.
+    let (bus, _daemon, fake) = daemon().await;
+    for (method, outcome) in call_from_another_program(&bus, NAME, "undumpable").await {
+        assert!(
+            outcome.starts_with(NOT_ALLOWED) && outcome.contains("could not be read"),
+            "{method}: {outcome}"
+        );
+    }
+    assert_eq!(fake.state().calls, Vec::<String>::new());
+}
+
+/// The methods only our own window and CLI may call.
+const OWN_ONLY: [&str; 9] = [
+    "BeginSignIn",
+    "CancelSignIn",
+    "SignInAddress",
+    "ReauthenticateAccount",
+    "SetClientId",
+    "RenameAccount",
+    "SignOut",
+    "CancelSignOut",
+    "ReportView",
+];
+
+#[tokio::test]
+async fn arguments_are_checked_before_the_core_sees_them() {
+    let (bus, _daemon, fake) = daemon().await;
+    let client = bus.connect().await.unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tests the daemon's own interface, on a private bus"
+    )]
+    let proxy = DaemonProxy::new(&client, BUS_NAME).await.unwrap();
+    let name = |result: zbus::Result<()>| match result {
+        Err(zbus::Error::MethodError(name, _, _)) => name.to_string(),
+        other => panic!("{other:?}"),
+    };
+    let unknown_account = "io.github.dogusp.MyDrive.Error.UnknownAccount";
+    let invalid = "io.github.dogusp.MyDrive.Error.InvalidArgument";
+    assert_eq!(name(proxy.check_now("../etc").await), unknown_account);
+    assert_eq!(
+        name(proxy.check_now(&ACCOUNT.to_uppercase()).await),
+        unknown_account
+    );
+    assert_eq!(
+        name(proxy.sign_out(ACCOUNT, "maybe").await.map(drop)),
+        invalid
+    );
+    assert_eq!(
+        name(proxy.report_view(ACCOUNT, "Files", true).await),
+        invalid
+    );
+    assert_eq!(
+        name(
+            proxy
+                .begin_sign_in("onedrive", &"a".repeat(65))
+                .await
+                .map(drop)
+        ),
+        invalid
+    );
+    assert_eq!(
+        name(proxy.cancel_sign_in("x").await),
+        "io.github.dogusp.MyDrive.Error.UnknownSignIn"
+    );
+    assert_eq!(
+        name(proxy.cancel_sign_out("x").await),
+        "io.github.dogusp.MyDrive.Error.UnknownSignOut"
+    );
+    let refused = proxy
+        .rename_account(ACCOUNT, &"x".repeat(100_000))
+        .await
+        .unwrap();
+    assert_eq!(refused, my_drive_ipc::types::RenameResult::TooLong);
+    let refused = proxy.rename_account(ACCOUNT, "a\u{202e}b").await.unwrap();
+    assert_eq!(
+        refused,
+        my_drive_ipc::types::RenameResult::ForbiddenCharacter
+    );
+    assert!(fake.state().calls.is_empty(), "{:?}", fake.state().calls);
+}
+
+#[tokio::test]
+async fn progress_reaches_only_the_connection_it_is_for() {
+    let (bus, daemon, _fake) = daemon().await;
+    let mine = bus.connect().await.unwrap();
+    let other = bus.connect().await.unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tests the daemon's own interface, on a private bus"
+    )]
+    let my_proxy = DaemonProxy::new(&mine, BUS_NAME).await.unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tests the daemon's own interface, on a private bus"
+    )]
+    let other_proxy = DaemonProxy::new(&other, BUS_NAME).await.unwrap();
+    let mut my_steps = my_proxy.receive_sign_in_progress().await.unwrap();
+    let mut other_steps = other_proxy.receive_sign_in_progress().await.unwrap();
+    let mut my_sign_outs = my_proxy.receive_sign_out_progress().await.unwrap();
+    let mut other_changes = other_proxy.receive_account_changed().await.unwrap();
+
+    let to: zbus::names::OwnedUniqueName = mine.unique_name().unwrap().to_owned();
+    let step = SignInStep::BrowserOpened {
+        host: "login.microsoftonline.com".to_owned(),
+    };
+    emit(
+        &daemon,
+        Event::SignInProgress {
+            to: to.clone(),
+            id: ACCOUNT.to_owned(),
+            step: step.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let finished = SignOutStep::Finished {
+        result: SignOutResult::Ok,
+        reason: None,
+        details: None,
+    };
+    emit(
+        &daemon,
+        Event::SignOutProgress {
+            to,
+            id: ACCOUNT.to_owned(),
+            step: finished.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    emit(&daemon, Event::AccountChanged(ACCOUNT.to_owned()))
+        .await
+        .unwrap();
+
+    let signal = tokio::time::timeout(TIMEOUT, my_steps.next())
+        .await
+        .unwrap()
+        .unwrap();
+    let args = signal.args().unwrap();
+    assert_eq!(args.id, ACCOUNT);
+    assert_eq!(SignInStep::from_wire(&args.step, args.data), step);
+    let signal = tokio::time::timeout(TIMEOUT, my_sign_outs.next())
+        .await
+        .unwrap()
+        .unwrap();
+    let args = signal.args().unwrap();
+    assert_eq!(SignOutStep::from_wire(&args.step, args.data), finished);
+    // The broadcast reaches the other connection, sent after the unicast: had the unicast been
+    // delivered there, it would have come first.
+    let changed = tokio::time::timeout(TIMEOUT, other_changes.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(changed.args().unwrap().account, ACCOUNT);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), other_steps.next())
+            .await
+            .is_err(),
+        "the other connection saw the sign-in's progress"
+    );
+}

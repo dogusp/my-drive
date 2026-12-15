@@ -8,22 +8,34 @@ use crate::crypto::CryptoError;
 ///
 /// # What the daemon makes of each (ARCHITECTURE §8)
 ///
-/// Signing in stores the token ([`crate::SecretStore::store`]); the window's states are those of
-/// `docs/DESIGN.md` §7.3, and its errors `SignInError` (§9.7). Signing out deletes it
-/// ([`crate::SecretStore::delete`]); `SignOut(account, refuse)` answers `Ok`,
-/// `KeyringStillLocked` or `NoSecretStore` (§9.7), and `SignOut(account, defer)` queues the
-/// deletion for every error and answers `Ok` (§9.4).
+/// Signing in makes the store ready before any browser opens and stores the token
+/// ([`crate::SecretStore::store`]); its failures are the `SignInError` codes of
+/// `docs/DESIGN.md` §7.3. Signing out deletes it ([`crate::SecretStore::delete`]);
+/// `SignOut(account, refuse)` ends with a `SignOutResult` (§9.4, §9.7), and
+/// `SignOut(account, defer)` removes the account at once and queues the deletion for whenever
+/// the store answers, whatever the error.
 ///
-/// | Error | Signing in | `SignOut(refuse)` |
+/// | Error | Signing in (code) | `SignOut(refuse)` (result) |
 /// | --- | --- | --- |
-/// | `Ok` | continues to the folder step | `Ok` |
-/// | [`Error::Locked`] | "Unlock your keyring" ([`crate::SecretStore::unlock`], then store again) | `KeyringStillLocked` |
-/// | [`Error::NoKeyring`] | [`crate::Availability::NoKeyring`]: `unlock` creates one, then store again; [`crate::Availability::NoDefaultKeyring`]: "no default keyring" (a state DESIGN does not have yet) | `KeyringStillLocked` |
-/// | [`Error::Dismissed`] | "The keyring is still locked" | `KeyringStillLocked` |
-/// | [`Error::Cancelled`] | the attempt ends where the user cancelled it; the token is deleted again in case the open dialog stores it later | `KeyringStillLocked` (`delete` has already checked that the item is still there) |
-/// | [`Error::NoService`], [`Error::ServiceVanished`], [`Error::TimedOut`], [`Error::BusClosed`] | `NoSecretStore` | `NoSecretStore` |
-/// | [`Error::EncryptionUnsupported`] | "store can't encrypt" (a state DESIGN does not have yet); `NoSecretStore` until it does | (`delete` opens no session) |
-/// | [`Error::Refused`], [`Error::Protocol`], [`Error::Crypto`], [`Error::Bus`] | `NoSecretStore`, the cause logged | `NoSecretStore`, the cause logged |
+/// | `Ok` | continues to the next step | `ok` |
+/// | [`Error::Locked`] | the `waiting_for_keyring` step: [`crate::SecretStore::unlock`], then again; still locked: `keyring_still_locked` | the `waiting_for_keyring` step: `unlock`, then delete again; still locked: `keyring_still_locked` |
+/// | [`Error::NoKeyring`] | [`crate::Availability::NoKeyring`]: the `creating_keyring` step, `unlock` creates one, then again; [`crate::Availability::NoDefaultKeyring`]: `no_default_keyring` | [`crate::Availability::NoKeyring`]: the `waiting_for_keyring` step, `unlock` asks the store to open one, then delete again; dismissed: `keyring_still_locked`; [`crate::Availability::NoDefaultKeyring`]: `no_default_keyring` |
+/// | [`Error::Dismissed`] | `keyring_still_locked`; `no_keyring_open` when the store was asked to create its keyring | `keyring_still_locked` |
+/// | [`Error::PromptNeeded`] | (never: signing in may prompt) | (never: signing out may prompt) |
+/// | [`Error::Cancelled`] | `aborted`; a sign-in that was being stored is queued for deletion, in case the open dialog stores it later | `cancelled`: the account stays as it was |
+/// | [`Error::NoService`] | `no_secret_store`, reason `not_running` | `no_secret_store`, reason `not_running` |
+/// | [`Error::EncryptionUnsupported`] | `no_secret_store`, reason `no_encryption` | (`delete` opens no session) |
+/// | [`Error::ServiceVanished`], [`Error::TimedOut`], [`Error::BusClosed`], [`Error::Refused`], [`Error::Protocol`], [`Error::Crypto`], [`Error::Bus`] | `no_secret_store`, reason `not_answering`, the cause in the details | `no_secret_store`, reason `not_answering` |
+///
+/// An account's own task makes the same errors its state when it loads the token (DESIGN §5.2):
+/// [`Error::Locked`] and [`Error::NoKeyring`] with no keyring at all are `keyring_locked`, a store
+/// without a default keyring `no_default_keyring`, and the rest `secret_store_missing` with the
+/// reasons above; it then waits for an unlock, a keyring or a Secret Service to appear
+/// ([`crate::SecretStore::wait_for_change`]), and never prompts on its own. Work the user did not
+/// start (storing a rotated token, deleting a queued one) uses
+/// [`crate::SecretStore::store_without_prompt`] and [`crate::SecretStore::delete_without_prompt`]:
+/// [`Error::PromptNeeded`] shows the account as `keyring_locked` and waits for the user's own
+/// next dealing with the store.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -39,13 +51,23 @@ pub enum Error {
     #[error("the keyring is locked")]
     Locked,
 
-    /// The service runs but has no default collection to store the item in. Nothing was
-    /// stored. [`crate::SecretStore::availability`] tells whether
+    /// The service runs but has no default collection: nothing can be stored, and a read or a
+    /// deletion that found nothing cannot tell "no item" from "an item in a keyring that is not
+    /// open" (KeePassXC with its database closed, GNOME Keyring without its keyring file), so it
+    /// says this instead of "none" or "deleted". [`crate::SecretStore::availability`] tells whether
     /// [`crate::SecretStore::unlock`] can create one ([`crate::Availability::NoKeyring`]) or
     /// the user has to choose a default in their password manager
     /// ([`crate::Availability::NoDefaultKeyring`], where `unlock` returns this error too).
     #[error("the password store has no default keyring")]
     NoKeyring,
+
+    /// The service asked to show a prompt (to allow storing or deleting an item), and the call
+    /// was one that never shows one ([`crate::SecretStore::store_without_prompt`],
+    /// [`crate::SecretStore::delete_without_prompt`]): nothing was shown and nothing changed.
+    /// The caller waits for the user to act (an unlock they asked for) and then uses the call
+    /// that may prompt.
+    #[error("the password store asked to show a prompt, which this call does not do")]
+    PromptNeeded,
 
     /// The user dismissed the Secret Service's prompt (to unlock or create the keyring, or to
     /// allow the change): the service said so (`Completed` with `dismissed` true). What the

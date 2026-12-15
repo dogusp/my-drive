@@ -179,6 +179,8 @@ impl Builder {
             .map_err(Error::Files)?;
         let services = dir.path().join("services");
         fs::create_dir(&services).map_err(Error::Files)?;
+        let state_home = dir.path().join("state");
+        fs::create_dir(&state_home).map_err(Error::Files)?;
         for service in &self.services {
             write_service_file(&services, service)?;
         }
@@ -203,6 +205,9 @@ impl Builder {
             // Services the bus starts inherit this: a program falling back to
             // `$XDG_RUNTIME_DIR/bus` finds this bus there, never the real session bus.
             .env("XDG_RUNTIME_DIR", dir.path())
+            // And this: what they keep between runs (the daemon's account file, the window's
+            // size) goes to the bus's folder, never the user's own state folder.
+            .env("XDG_STATE_HOME", &state_home)
             .spawn()
             .map_err(|error| match error.kind() {
                 io::ErrorKind::NotFound => Error::NoBusDaemon,
@@ -289,15 +294,23 @@ impl TestBus {
         self.dir.path()
     }
 
+    /// The private folder given to programs as `XDG_STATE_HOME`: the programs this bus starts,
+    /// and those of [`TestBus::command`], keep their state there, never in the user's.
+    #[must_use]
+    pub fn state_home(&self) -> PathBuf {
+        self.dir.path().join("state")
+    }
+
     /// A command for `program` whose session bus is this bus: `DBUS_SESSION_BUS_ADDRESS` set to
-    /// it, `XDG_RUNTIME_DIR` set to [`TestBus::runtime_dir`], and the starter variables of an
-    /// outer bus removed.
+    /// it, `XDG_RUNTIME_DIR` set to [`TestBus::runtime_dir`], `XDG_STATE_HOME` to
+    /// [`TestBus::state_home`], and the starter variables of an outer bus removed.
     #[must_use]
     pub fn command(&self, program: impl AsRef<OsStr>) -> Command {
         let mut command = Command::new(program);
         command
             .env("DBUS_SESSION_BUS_ADDRESS", &self.address)
             .env("XDG_RUNTIME_DIR", self.dir.path())
+            .env("XDG_STATE_HOME", self.state_home())
             .env_remove("DBUS_STARTER_ADDRESS")
             .env_remove("DBUS_STARTER_BUS_TYPE");
         command
@@ -632,6 +645,55 @@ mod tests {
         wait_until_unowned(&second, "org.example.TestBus", Duration::from_secs(5))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn programs_of_the_bus_keep_their_state_in_its_folder() {
+        // An activated service writes its state folder and exits without claiming its name.
+        // The activating call is not awaited (the bus answers it only after its activation
+        // timeout): only the started program matters.
+        let bus = TestBus::builder()
+            .activatable_with(
+                "org.example.StateHome",
+                "/bin/sh",
+                &[
+                    "-c",
+                    "printf %s \"$XDG_STATE_HOME\" > \"$XDG_RUNTIME_DIR/written\" && mv \"$XDG_RUNTIME_DIR/written\" \"$XDG_RUNTIME_DIR/activated\"",
+                ],
+            )
+            .start_or_fail();
+        assert!(bus.state_home().is_dir());
+        assert!(bus.state_home().starts_with(bus.runtime_dir()));
+        let connection = bus.connect().await.unwrap();
+        let activation = tokio::spawn(async move {
+            let _ = zbus::fdo::DBusProxy::new(&connection)
+                .await
+                .unwrap()
+                .start_service_by_name(WellKnownName::try_from("org.example.StateHome").unwrap(), 0)
+                .await;
+        });
+        let written = bus.runtime_dir().join("activated");
+        for _ in 0..250 {
+            if written.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        activation.abort();
+        assert_eq!(
+            fs::read_to_string(&written).unwrap(),
+            bus.state_home().to_str().unwrap()
+        );
+
+        let output = bus
+            .command("/bin/sh")
+            .args(["-c", "printf %s \"$XDG_STATE_HOME\""])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            bus.state_home().to_str().unwrap()
+        );
     }
 
     #[tokio::test]

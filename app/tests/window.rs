@@ -33,6 +33,8 @@ fn the_window_sets_its_app_id_and_keeps_its_cache_private() {
     let mut window = Command::new(env!("CARGO_BIN_EXE_my-drive"))
         .env("QT_QPA_PLATFORM", "offscreen")
         .env("XDG_CACHE_HOME", &cache)
+        // Never the user's own remembered size.
+        .env("XDG_STATE_HOME", home.path().join("state"))
         .env(
             "DBUS_SESSION_BUS_ADDRESS",
             format!("unix:path={}", home.path().join("no-bus").display()),

@@ -33,10 +33,11 @@ ExecStart=/usr/bin/my-drived
 # (RestartSteps= and RestartMaxDelaySec= need systemd 254; older versions warn and use a fixed
 # 5 seconds.)
 Restart=on-failure
-# Except for the two exits a restart cannot fix: 3 means another my-drived already owns the bus
-# name (one daemon per user, ARCHITECTURE §4), 2 a usage error in the command line. Both leave the
-# unit failed at once, with the daemon's message in the journal.
-RestartPreventExitStatus=2 3
+# Except for the exits a restart cannot fix: 3 means another my-drived already owns the bus name
+# (one daemon per user, ARCHITECTURE §4), 2 a usage error in the command line, 4 an account file
+# written by a newer my-drive, which this one never overwrites. They leave the unit failed at
+# once, with the daemon's message in the journal.
+RestartPreventExitStatus=2 3 4
 RestartSec=5s
 RestartSteps=4
 RestartMaxDelaySec=2min

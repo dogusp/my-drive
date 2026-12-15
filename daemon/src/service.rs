@@ -1,20 +1,41 @@
-//! Serving the daemon's interface on the session bus until it is told to stop.
+//! Serving the daemon's interface on the session bus until it is told to stop: the core
+//! (`my-drive-core`) behind the interface, its events sent out as signals, and the callers that
+//! leave the bus told to it.
+//!
+//! Nothing of the user's is read before the daemon owns its name: a second daemon that finds the
+//! name taken exits without having opened the account file or asked the password store.
 
 use std::{
     future::Future,
     os::fd::{AsFd as _, AsRawFd as _, BorrowedFd},
+    path::PathBuf,
     pin::pin,
+    sync::Arc,
     time::Duration,
 };
 
-use my_drive_ipc::{BUS_NAME, DaemonInterface, Error as IpcError, serve};
+use futures_util::StreamExt as _;
+use my_drive_core::{
+    Core, DesktopBrowser, Environment, FileError, Microsoft, MicrosoftOnline, StartError, Timing,
+};
+use my_drive_desktop::Browser;
+use my_drive_ipc::{
+    About, BUS_NAME, CallerPolicy, DaemonInterface, Error as IpcError, Event, Registration, emit,
+    serve,
+};
 use my_drive_log::chain;
-use tokio::signal::unix::{SignalKind, signal};
+use my_drive_onedrive::REDIRECT_URI;
+use my_drive_secrets::SecretStore;
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    sync::mpsc,
+    task::JoinHandle,
+};
 use tracing::{debug, info, warn};
 use zbus::{
     Connection,
-    fdo::DBusProxy,
-    names::{BusName, WellKnownName},
+    fdo::{DBusProxy, NameOwnerChangedStream},
+    names::{BusName, OwnedUniqueName, WellKnownName},
 };
 
 use crate::{VERSION, exit::Status};
@@ -47,6 +68,51 @@ impl Default for Limits {
     }
 }
 
+/// What the daemon runs with, besides its bus.
+pub struct Setup {
+    /// Time limits on its work on the bus.
+    pub limits: Limits,
+    /// Where it keeps its account file (`$XDG_STATE_HOME/my-drive`).
+    pub state_folder: PathBuf,
+    /// Which callers count as its own window and command-line tool (ARCHITECTURE §4).
+    pub callers: CallerPolicy,
+    /// Microsoft's endpoints.
+    pub microsoft: Arc<dyn Microsoft>,
+    /// How often accounts are checked, and the waits after failures.
+    pub timing: Timing,
+}
+
+impl std::fmt::Debug for Setup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Setup")
+            .field("limits", &self.limits)
+            .field("state_folder", &self.state_folder)
+            .field("callers", &self.callers)
+            .field("timing", &self.timing)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Setup {
+    /// The installed daemon's setup: the state folder from the environment, the window and the
+    /// command-line tool beside the daemon's own executable, Microsoft's real endpoints, and
+    /// the default limits and timing.
+    ///
+    /// # Errors
+    ///
+    /// [`RunError::NoStateFolder`] when neither `XDG_STATE_HOME` nor `HOME` is an absolute
+    /// path; [`RunError::OwnPrograms`] when the daemon's own executable cannot be found.
+    pub fn installed() -> Result<Self, RunError> {
+        Ok(Self {
+            limits: Limits::default(),
+            state_folder: my_drive_core::state_folder().ok_or(RunError::NoStateFolder)?,
+            callers: CallerPolicy::installed().map_err(RunError::OwnPrograms)?,
+            microsoft: Arc::new(MicrosoftOnline),
+            timing: Timing::default(),
+        })
+    }
+}
+
 /// Why the daemon stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
@@ -74,6 +140,17 @@ pub enum RunError {
          name got no answer"
     )]
     StartUpTimeout(Duration),
+    /// Neither `XDG_STATE_HOME` nor `HOME` is an absolute path.
+    #[error("there is no state folder: neither XDG_STATE_HOME nor HOME is an absolute path")]
+    NoStateFolder,
+    /// The daemon's own executable, beside which the window and the command-line tool are,
+    /// cannot be found.
+    #[error("cannot find the daemon's own executable")]
+    OwnPrograms(#[source] std::io::Error),
+    /// The core could not start: the account file is of a newer my-drive, or the state folder
+    /// cannot be used.
+    #[error("cannot start")]
+    Core(#[from] StartError),
 }
 
 impl RunError {
@@ -82,20 +159,27 @@ impl RunError {
     pub fn exit_status(&self) -> Status {
         match self {
             Self::Ipc(IpcError::AlreadyRunning) => Status::AlreadyRunning,
-            Self::Signals(_) | Self::Ipc(_) | Self::StartUpTimeout(_) => Status::Failure,
+            Self::Core(StartError::File(FileError::Newer { .. })) => Status::NewerState,
+            Self::Signals(_)
+            | Self::Ipc(_)
+            | Self::StartUpTimeout(_)
+            | Self::NoStateFolder
+            | Self::OwnPrograms(_)
+            | Self::Core(_) => Status::Failure,
         }
     }
 }
 
 /// Runs the daemon on the session bus until `SIGTERM`, `SIGINT` or the end of the session,
-/// with the default [`Limits`].
+/// with the installed [`Setup`].
 ///
 /// The signal handlers are installed before anything else, and a signal stops the daemon at
 /// any point, starting up included.
 ///
 /// # Errors
 ///
-/// [`RunError::Signals`] when the handlers cannot be installed, and the errors of [`run_on`].
+/// [`RunError::Signals`] when the handlers cannot be installed, the errors of
+/// [`Setup::installed`] and those of [`run_on`].
 pub async fn run() -> Result<Stop, RunError> {
     let mut terminate = signal(SignalKind::terminate()).map_err(RunError::Signals)?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(RunError::Signals)?;
@@ -108,33 +192,35 @@ pub async fn run() -> Result<Stop, RunError> {
     run_on(
         zbus::connection::Builder::session(),
         stop,
-        Limits::default(),
+        Setup::installed()?,
     )
     .await
 }
 
 /// Runs the daemon on the bus `bus` connects to until `stop` completes or the connection
-/// closes, then gives the name up.
+/// closes, then stops the core and gives the name up.
 ///
 /// `stop` is watched from the start: if it completes while the daemon is still connecting or
 /// claiming its name, the daemon stops at once and returns its reason. Starting up is bounded
 /// by [`Limits::start_up`], and every call the daemon makes by [`Limits::method_call`].
 ///
-/// When another daemon owns the name, its unique name, process id and control group are
-/// logged before the error is returned.
+/// The core starts once the name is the daemon's, so a daemon that finds it taken has touched
+/// nothing; when another daemon owns the name, its unique name, process id and control group
+/// are logged before the error is returned.
 ///
 /// # Errors
 ///
 /// [`RunError::Ipc`] with [`IpcError::SessionBus`] when the bus cannot be reached,
 /// [`IpcError::AlreadyRunning`] when another daemon owns the name, or another error of
 /// claiming it; [`RunError::StartUpTimeout`] when starting up takes longer than
-/// [`Limits::start_up`].
+/// [`Limits::start_up`]; [`RunError::Core`] when the core cannot start.
 pub async fn run_on(
     bus: zbus::connection::Builder<'_>,
     stop: impl Future<Output = Stop>,
-    limits: Limits,
+    setup: Setup,
 ) -> Result<Stop, RunError> {
     let mut stop = pin!(stop);
+    let limits = setup.limits;
     debug!("connecting to the session bus");
     let start = async {
         let connection = bus
@@ -142,16 +228,36 @@ pub async fn run_on(
             .build()
             .await
             .map_err(IpcError::SessionBus)?;
-        match serve(&connection, DaemonInterface::new(VERSION)).await {
-            Ok(registration) => Ok((connection, registration)),
+        let (core, events) = Core::new(Environment {
+            store: SecretStore::new(connection.clone()),
+            browser: Arc::new(DesktopBrowser::new(Browser::new(connection.clone()))),
+            microsoft: setup.microsoft,
+            state_folder: setup.state_folder,
+            timing: setup.timing,
+        });
+        // Watched before the interface is served, so no caller leaves unseen.
+        let leaving = watch_departures(&connection)
+            .await
+            .map_err(IpcError::SessionBus)?;
+        let interface = DaemonInterface::new(
+            About {
+                version: VERSION.to_owned(),
+                redirect_uri: REDIRECT_URI.to_owned(),
+            },
+            Arc::new(core.clone()),
+            setup.callers,
+        );
+        let registration = match serve(&connection, interface).await {
+            Ok(registration) => registration,
             Err(IpcError::AlreadyRunning) => {
                 log_owner(&connection).await;
-                Err(RunError::Ipc(IpcError::AlreadyRunning))
+                return Err(RunError::Ipc(IpcError::AlreadyRunning));
             }
-            Err(error) => Err(RunError::Ipc(error)),
-        }
+            Err(error) => return Err(RunError::Ipc(error)),
+        };
+        Ok((connection, registration, core, events, leaving))
     };
-    let (connection, registration) = tokio::select! {
+    let (connection, registration, core, events, leaving) = tokio::select! {
         reason = &mut stop => {
             info!(?reason, "stopping while starting up");
             return Ok(reason);
@@ -165,15 +271,67 @@ pub async fn run_on(
         "serving on the session bus as {BUS_NAME}"
     );
 
-    let reason = tokio::select! {
-        reason = &mut stop => reason,
-        () = connection.closed() => Stop::BusClosed,
+    let signals = forward_events(connection.clone(), events);
+    let departures = forward_departures(core.clone(), leaving);
+
+    let running = async {
+        core.start().await.map_err(RunError::Core)?;
+        tokio::select! {
+            reason = &mut stop => Ok(reason),
+            () = connection.closed() => Ok(Stop::BusClosed),
+        }
     };
+    let reason: Result<Stop, RunError> = tokio::select! {
+        reason = running => reason,
+        () = connection.closed() => Ok(Stop::BusClosed),
+    };
+    // The core stops before the name is released, so a daemon started next never works on the
+    // same accounts at the same time.
+    core.shutdown().await;
+    departures.abort();
+    signals.abort();
+    let reason = reason?;
     if reason == Stop::BusClosed {
         info!("the session bus closed; stopping");
         return Ok(reason);
     }
     info!(?reason, "stopping");
+    release(registration).await;
+    Ok(reason)
+}
+
+/// Sends the core's events out as signals, in order.
+fn forward_events(
+    connection: Connection,
+    mut events: mpsc::UnboundedReceiver<Event>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            if let Err(error) = emit(&connection, event).await {
+                debug!(error = %chain(&error), "cannot send a signal");
+            }
+        }
+    })
+}
+
+/// Tells the core of each connection that leaves the bus: its sign-ins go with it.
+fn forward_departures(core: Core, mut leaving: NameOwnerChangedStream) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(change) = leaving.next().await {
+            let Ok(args) = change.args() else {
+                continue;
+            };
+            if let BusName::Unique(name) = args.name()
+                && args.new_owner().is_none()
+            {
+                core.connection_closed(&OwnedUniqueName::from(name.to_owned()));
+            }
+        }
+    })
+}
+
+/// Gives the daemon's name up, waiting at most [`RELEASE_TIMEOUT`].
+async fn release(registration: Registration) {
     match tokio::time::timeout(RELEASE_TIMEOUT, registration.release()).await {
         Ok(Ok(())) => info!("released {BUS_NAME}"),
         Ok(Err(IpcError::NotOwner)) => {
@@ -188,7 +346,14 @@ pub async fn run_on(
              we exit"
         ),
     }
-    Ok(reason)
+}
+
+/// The stream of names changing owner on the bus, from which callers leaving it are told.
+async fn watch_departures(connection: &Connection) -> zbus::Result<NameOwnerChangedStream> {
+    DBusProxy::new(connection)
+        .await?
+        .receive_name_owner_changed()
+        .await
 }
 
 /// Logs who owns the daemon's name: its unique name and, when the bus pins its process with a
@@ -276,6 +441,17 @@ mod tests {
             error.to_string(),
             "the my-drive daemon is already running in this session"
         );
+    }
+
+    #[test]
+    fn a_newer_account_file_has_its_own_exit_status() {
+        let error = RunError::Core(StartError::File(FileError::Newer {
+            path: std::path::PathBuf::from("/state/my-drive/accounts.json"),
+            found: 2,
+        }));
+        assert_eq!(error.exit_status(), Status::NewerState);
+        let error = RunError::Core(StartError::Started);
+        assert_eq!(error.exit_status(), Status::Failure);
     }
 
     #[test]

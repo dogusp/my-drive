@@ -20,6 +20,10 @@ use zbus::{
 use crate::{
     BUS_NAME, CheckedOwner, Error, INTERFACE, OBJECT_PATH, OwnerCheck, OwnerError,
     error::{SERVICE_ANSWERS, error_name},
+    types::{
+        AccountDetails, AccountStatus, AccountStorage, AccountSummary, Page, RenameResult,
+        SecretStoreState, SignOutData, StepData, WhenStoreUnreachable,
+    },
 };
 
 /// The standard interface every property read goes through.
@@ -39,6 +43,94 @@ pub trait Daemon {
     /// The daemon's version, as in its `Cargo.toml`. It never changes while a daemon runs.
     #[zbus(property(emits_changed_signal = "const"))]
     fn version(&self) -> zbus::Result<String>;
+
+    /// The providers accounts can be added for, `(id, name)`.
+    #[zbus(property(emits_changed_signal = "const"))]
+    fn providers(&self) -> zbus::Result<Vec<(String, String)>>;
+
+    /// The redirect address a user's own client id registers.
+    #[zbus(property(emits_changed_signal = "const"))]
+    fn redirect_uri(&self) -> zbus::Result<String>;
+
+    /// The accounts, in the order added.
+    #[zbus(no_autostart)]
+    fn list_accounts(&self) -> zbus::Result<Vec<AccountSummary>>;
+
+    /// An account's status.
+    #[zbus(no_autostart)]
+    fn account_status(&self, account: &str) -> zbus::Result<AccountStatus>;
+
+    /// An account's storage.
+    #[zbus(no_autostart)]
+    fn account_storage(&self, account: &str) -> zbus::Result<AccountStorage>;
+
+    /// An account's details.
+    #[zbus(no_autostart)]
+    fn account_details(&self, account: &str) -> zbus::Result<AccountDetails>;
+
+    /// Checks an account's sign-in and storage now.
+    #[zbus(no_autostart)]
+    fn check_now(&self, account: &str) -> zbus::Result<()>;
+
+    /// What the password store can do now.
+    #[zbus(no_autostart)]
+    fn check_secret_store(&self) -> zbus::Result<SecretStoreState>;
+
+    /// Asks the password store to unlock or create its keyring.
+    #[zbus(no_autostart)]
+    fn unlock_keyring(&self) -> zbus::Result<()>;
+
+    /// Starts adding an account; `client_id` empty for the built-in one.
+    #[zbus(no_autostart)]
+    fn begin_sign_in(&self, provider: &str, client_id: &str) -> zbus::Result<String>;
+
+    /// Stops a sign-in this connection started.
+    #[zbus(no_autostart)]
+    fn cancel_sign_in(&self, id: &str) -> zbus::Result<()>;
+
+    /// The address of a sign-in this connection started.
+    #[zbus(no_autostart)]
+    fn sign_in_address(&self, id: &str) -> zbus::Result<String>;
+
+    /// Starts signing an account in again.
+    #[zbus(no_autostart)]
+    fn reauthenticate_account(&self, account: &str) -> zbus::Result<String>;
+
+    /// Starts signing an account in with another client id (empty: the built-in one).
+    #[zbus(no_autostart)]
+    fn set_client_id(&self, account: &str, client_id: &str) -> zbus::Result<String>;
+
+    /// Renames an account.
+    #[zbus(no_autostart)]
+    fn rename_account(&self, account: &str, name: &str) -> zbus::Result<RenameResult>;
+
+    /// Starts signing an account out.
+    #[zbus(no_autostart)]
+    fn sign_out(&self, account: &str, when_store_unreachable: &str) -> zbus::Result<String>;
+
+    /// Stops a sign-out this connection started.
+    #[zbus(no_autostart)]
+    fn cancel_sign_out(&self, id: &str) -> zbus::Result<()>;
+
+    /// What the window shows.
+    #[zbus(no_autostart)]
+    fn report_view(&self, account: &str, page: &str, focused: bool) -> zbus::Result<()>;
+
+    /// The list of accounts changed.
+    #[zbus(signal)]
+    fn accounts_changed(&self) -> zbus::Result<()>;
+
+    /// An account's status, storage or details changed.
+    #[zbus(signal)]
+    fn account_changed(&self, account: String) -> zbus::Result<()>;
+
+    /// A step of a sign-in this connection started.
+    #[zbus(signal)]
+    fn sign_in_progress(&self, id: String, step: String, data: StepData) -> zbus::Result<()>;
+
+    /// A step of a sign-out this connection started.
+    #[zbus(signal)]
+    fn sign_out_progress(&self, id: String, step: String, data: SignOutData) -> zbus::Result<()>;
 }
 
 /// Whether [`connect`] may make the bus start the daemon through D-Bus activation.
@@ -160,6 +252,8 @@ pub struct DaemonClient {
     /// `org.freedesktop.DBus.Properties` on the daemon's object, without a cache, so every
     /// read is a call.
     properties: Proxy<'static>,
+    /// [`INTERFACE`] on the daemon's object, for its methods.
+    methods: Proxy<'static>,
     owner: CheckedOwner,
 }
 
@@ -183,7 +277,19 @@ impl DaemonClient {
             .build()
             .await
             .map_err(Error::Proxy)?;
-        Ok(Self { properties, owner })
+        let methods = zbus::proxy::Builder::<Proxy<'static>>::new(connection)
+            .destination(owner.unique_name().to_owned())
+            .path(OBJECT_PATH)
+            .interface(INTERFACE)
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await
+            .map_err(Error::Proxy)?;
+        Ok(Self {
+            properties,
+            methods,
+            owner,
+        })
     }
 
     /// The connection the client calls through.
@@ -219,6 +325,218 @@ impl DaemonClient {
     /// - [`Error::Call`] when the daemon answered with an error or the call failed on our side.
     pub async fn version(&self) -> Result<String, Error> {
         self.property("Version").await
+    }
+
+    /// The providers accounts can be added for, `(id, name)`.
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::version`].
+    pub async fn providers(&self) -> Result<Vec<(String, String)>, Error> {
+        self.property("Providers").await
+    }
+
+    /// The redirect address a user's own client id registers (`http://localhost`).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::version`].
+    pub async fn redirect_uri(&self) -> Result<String, Error> {
+        self.property("RedirectUri").await
+    }
+
+    /// The accounts, in the order added.
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::version`]; [`Error::NotAllowed`] when the daemon does not admit us.
+    /// [`Error::daemon_error`] reads the daemon's own error out of [`Error::Call`].
+    pub async fn list_accounts(&self) -> Result<Vec<AccountSummary>, Error> {
+        self.call("ListAccounts", &()).await
+    }
+
+    /// An account's status.
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::list_accounts`]; `UnknownAccount` for an id the daemon does not know.
+    pub async fn account_status(&self, account: &str) -> Result<AccountStatus, Error> {
+        self.call("AccountStatus", &(account,)).await
+    }
+
+    /// An account's storage.
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_status`].
+    pub async fn account_storage(&self, account: &str) -> Result<AccountStorage, Error> {
+        self.call("AccountStorage", &(account,)).await
+    }
+
+    /// An account's details.
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_status`].
+    pub async fn account_details(&self, account: &str) -> Result<AccountDetails, Error> {
+        self.call("AccountDetails", &(account,)).await
+    }
+
+    /// Checks an account's sign-in and storage now.
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_status`].
+    pub async fn check_now(&self, account: &str) -> Result<(), Error> {
+        self.call("CheckNow", &(account,)).await
+    }
+
+    /// What the password store can do now.
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::list_accounts`].
+    pub async fn check_secret_store(&self) -> Result<SecretStoreState, Error> {
+        self.call("CheckSecretStore", &()).await
+    }
+
+    /// Asks the password store to unlock its keyring, or to create one.
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::list_accounts`].
+    pub async fn unlock_keyring(&self) -> Result<(), Error> {
+        self.call("UnlockKeyring", &()).await
+    }
+
+    /// Starts adding an account with `provider` and `client_id` (`None`: the built-in one);
+    /// returns the sign-in's id. Subscribe to `SignInProgress` first.
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::list_accounts`]; `InvalidArgument` for an unknown provider or a
+    /// malformed client id, `Busy` when too many sign-ins run.
+    pub async fn begin_sign_in(
+        &self,
+        provider: &str,
+        client_id: Option<&str>,
+    ) -> Result<String, Error> {
+        self.call("BeginSignIn", &(provider, client_id.unwrap_or_default()))
+            .await
+    }
+
+    /// Stops a sign-in this connection started.
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::list_accounts`]; `UnknownSignIn` for an id that is not ours.
+    pub async fn cancel_sign_in(&self, id: &str) -> Result<(), Error> {
+        self.call("CancelSignIn", &(id,)).await
+    }
+
+    /// The address of a sign-in this connection started, for **Copy sign-in address**.
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::cancel_sign_in`].
+    pub async fn sign_in_address(&self, id: &str) -> Result<String, Error> {
+        self.call("SignInAddress", &(id,)).await
+    }
+
+    /// Starts signing `account` in again; returns the sign-in's id.
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_status`]; `Busy` while it signs in or out.
+    pub async fn reauthenticate_account(&self, account: &str) -> Result<String, Error> {
+        self.call("ReauthenticateAccount", &(account,)).await
+    }
+
+    /// Starts signing `account` in with `client_id` (`None`: the built-in one); returns the
+    /// sign-in's id.
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::reauthenticate_account`]; `InvalidArgument` for a malformed client id.
+    pub async fn set_client_id(
+        &self,
+        account: &str,
+        client_id: Option<&str>,
+    ) -> Result<String, Error> {
+        self.call("SetClientId", &(account, client_id.unwrap_or_default()))
+            .await
+    }
+
+    /// Renames `account`.
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_status`].
+    pub async fn rename_account(&self, account: &str, name: &str) -> Result<RenameResult, Error> {
+        self.call("RenameAccount", &(account, name)).await
+    }
+
+    /// Starts signing `account` out; returns the sign-out's id. Subscribe to `SignOutProgress`
+    /// first.
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::reauthenticate_account`].
+    pub async fn sign_out(
+        &self,
+        account: &str,
+        when_store_unreachable: WhenStoreUnreachable,
+    ) -> Result<String, Error> {
+        let when = match when_store_unreachable {
+            WhenStoreUnreachable::Refuse => "refuse",
+            WhenStoreUnreachable::Defer => "defer",
+        };
+        self.call("SignOut", &(account, when)).await
+    }
+
+    /// Stops a sign-out this connection started.
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::list_accounts`]; `UnknownSignOut` for an id that is not ours.
+    pub async fn cancel_sign_out(&self, id: &str) -> Result<(), Error> {
+        self.call("CancelSignOut", &(id,)).await
+    }
+
+    /// Tells the daemon what the window shows: `account` (`None` for none), `page`, focus.
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_status`].
+    pub async fn report_view(
+        &self,
+        account: Option<&str>,
+        page: Page,
+        focused: bool,
+    ) -> Result<(), Error> {
+        let page = match page {
+            Page::Welcome => "welcome",
+            Page::AddAccount => "add_account",
+            Page::Account => "account",
+            Page::Settings => "settings",
+        };
+        self.call("ReportView", &(account.unwrap_or_default(), page, focused))
+            .await
+    }
+
+    /// Calls `method` of [`INTERFACE`]; never starts anything.
+    async fn call<B, R>(&self, method: &str, body: &B) -> Result<R, Error>
+    where
+        B: serde::Serialize + zbus::zvariant::DynamicType,
+        R: for<'d> serde::Deserialize<'d> + zbus::zvariant::Type,
+    {
+        let reply: Option<R> = self
+            .methods
+            .call_with_flags(method, MethodFlags::NO_AUTO_START, body)
+            .await
+            .map_err(call_error)?;
+        // `call_with_flags` returns `None` only for `NO_REPLY_EXPECTED`, which we never set.
+        reply.ok_or(Error::Call(zbus::Error::InvalidReply))
     }
 
     /// Reads a property of [`INTERFACE`]. A call to a unique name cannot start anything; the
@@ -530,7 +848,7 @@ mod tests {
             .await
             .unwrap();
         let daemon = bus.connect().await.unwrap();
-        let _registration = crate::serve(&daemon, DaemonInterface::new("1.0.0"))
+        let _registration = crate::serve(&daemon, DaemonInterface::for_tests("1.0.0"))
             .await
             .unwrap();
         let client = bus.connect().await.unwrap();

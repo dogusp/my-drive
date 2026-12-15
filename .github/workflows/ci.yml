@@ -72,13 +72,16 @@ jobs:
         env:
           DEBIAN_FRONTEND: noninteractive
         # lld: cxx-qt's build script links Qt programs with lld (or gold or mold) because GNU
-        # ld.bfd, the distributions' default, fails to link them.
+        # ld.bfd, the distributions' default, fails to link them. qt6-base-private-dev,
+        # libwayland-dev, libwayland-bin, libxcb1-dev: the window's own window-system code
+        # (single instance, DESIGN §4.1; app/build.rs says what each is for).
         run: |
           apt-get update
           apt-get install --yes --no-install-recommends \
             ca-certificates curl git tar zstd util-linux passwd \
             g++ lld pkgconf dbus-daemon gnome-keyring \
-            qt6-base-dev qt6-declarative-dev \
+            qt6-base-dev qt6-base-private-dev qt6-declarative-dev \
+            libwayland-dev libwayland-bin libxcb1-dev \
             qml6-module-qtquick qml6-module-qtquick-controls \
             qml6-module-qtquick-templates qml6-module-qtquick-window \
             qml6-module-qtqml-workerscript
@@ -159,12 +162,13 @@ jobs:
     steps:
       - name: Install system packages
         shell: bash
-        # lld: see the debian-13 job.
+        # lld, and the window-system packages: see the debian-13 job.
         run: |
           dnf install --assumeyes --setopt=install_weak_deps=False \
             ca-certificates git-core tar zstd util-linux shadow-utils \
             gcc-c++ lld pkgconf dbus-daemon gnome-keyring \
-            qt6-qtbase-devel qt6-qtdeclarative-devel
+            qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtdeclarative-devel \
+            wayland-devel libxcb-devel
           useradd --create-home --user-group ci
 
       - name: Show the Qt version
@@ -255,7 +259,8 @@ jobs:
 
       # Test-only code must never reach a shipped program (ARCHITECTURE §4, §5): crates/onedrive's
       # `test-endpoints` (Microsoft's addresses replaced by a fake server's) and `fuzzing`,
-      # my-drive-ipc's `test-support` (constructors that trust test folders and buses) and
+      # crates/core's `fuzzing`, my-drive-ipc's `test-support` (constructors that trust test
+      # folders and buses, and a fake core) and
       # `dev-unchecked-daemon` (the development bypass of the owner check), and the test-bus crate
       # itself. `{f}` is the feature set a build without dev-dependencies resolves, the program's
       # own default features included; `cargo test --workspace` may enable them, since test builds
@@ -270,7 +275,7 @@ jobs:
               echo "::error::$package: my-drive-ipc missing from the tree, the check proves nothing"
               exit 1
             fi
-            if printf '%s\n' "$graph" | grep -E '^my-drive-test-bus |^my-drive-(onedrive|ipc) .*(test-endpoints|fuzzing|test-support|dev-unchecked-daemon)'; then
+            if printf '%s\n' "$graph" | grep -E '^my-drive-test-bus |^my-drive-(onedrive|ipc|core) .*(test-endpoints|fuzzing|test-support|dev-unchecked-daemon)'; then
               echo "::error::$package enables test-only code"
               exit 1
             fi

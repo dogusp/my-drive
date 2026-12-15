@@ -5,11 +5,16 @@
 //! - `IconSet` (`icon_set`): the bundled icons' path data, for the `Icon` control.
 //! - [`network_guard`]: the C++ guard that refuses every network request of the QML engine.
 //! - [`qt_messages`]: Qt's own messages, sent to the window's log.
+//! - `WindowMemory` (`window_memory`): the size and state the window opens with, for `Main.qml`.
+//! - [`window_system`]: the launch ids handed to the compositor or the X server, the window
+//!   raised for another start, the screens' sizes, the quit a signal asks for.
 //!
 //! These modules translate types and threads and nothing more: every decision is in the
 //! modules they wrap. They are the only place unsafe code is allowed, and only because the
-//! `#[cxx_qt::bridge]` macro declares `unsafe extern "C++"` blocks and generates the FFI glue;
-//! no unsafe code is written by hand here.
+//! `#[cxx_qt::bridge]` macro declares `unsafe extern "C++"` blocks and generates the FFI glue.
+//! One call is written by hand in an `unsafe` block, with its safety contract: removing the
+//! launch ids from the environment (`window_system::forget_launch_environment`), which is sound
+//! only while the process has one thread.
 
 #![allow(
     unsafe_code,
@@ -32,3 +37,5 @@ pub mod network_guard;
 pub mod qt_messages;
 #[cfg(test)]
 mod test_objects;
+pub(crate) mod window_memory;
+pub mod window_system;

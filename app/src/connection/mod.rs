@@ -20,7 +20,7 @@
 mod machine;
 
 pub use machine::{
-    Distrust, Effect, Input, Machine, Outstanding, Phase, Problem, ReadFailure, Status,
+    Body, Distrust, Effect, Input, Machine, Outstanding, Phase, Problem, ReadFailure, Status,
 };
 
 use std::{
@@ -490,20 +490,24 @@ fn owner_failure(error: &OwnerError) -> ReadFailure {
         | OwnerError::NoUnit
         | OwnerError::WrongUnit { .. }
         | OwnerError::Transient
-        | OwnerError::NotActive { .. }
-        | OwnerError::NotMainProcess
         | OwnerError::NoUnitFile
         | OwnerError::UnitGone => Distrust::NotOurUnit,
+        OwnerError::NotMainProcess => Distrust::NotMainProcess,
         OwnerError::UntrustedFile { path, .. } => Distrust::untrusted_file(&path.to_string_lossy()),
+        OwnerError::NotActive { state } => Distrust::not_active(state),
         OwnerError::NoSystemd => Distrust::NoSystemd,
         OwnerError::SystemdTooOld => Distrust::OldSystemd,
-        OwnerError::Bus(source) | OwnerError::SystemBus(source) | OwnerError::Systemd(source) => {
+        OwnerError::ManagerNotVouched => Distrust::ManagerNotVouched,
+        OwnerError::NoProcessFd => Distrust::NoProcessFd,
+        OwnerError::TimedOut => Distrust::TimedOut,
+        OwnerError::SystemBus(source) => Distrust::system_bus(&detail(source)),
+        OwnerError::OtherBus => Distrust::OtherBus,
+        OwnerError::Bus(source) | OwnerError::Systemd(source) => {
             Distrust::could_not_check(&detail(source))
         }
         OwnerError::Internal(text) => Distrust::could_not_check(text),
-        // `NoProcessFd`, `ManagerNotVouched`, `TimedOut`, `OtherBus`, `NotRunning` (handled
-        // before) and any reason added later: the check could not be made, said in its own
-        // words.
+        // `NotRunning` (handled before, and never shown here) and any reason added later: the
+        // check could not be made, said in its own words.
         other => Distrust::could_not_check(&other.to_string()),
     };
     ReadFailure::NotOurs(distrust)
@@ -669,52 +673,145 @@ mod tests {
         }
     }
 
-    /// Every failure of the owner check is "Not our service": the check's own, the bus's and
-    /// the system bus's are said as "my-drive couldn't check it", never as "isn't answering".
+    /// Every failure of the owner check is "Not our service", with DESIGN §4.5's detail line and
+    /// body for its reason: the check's own failures, the bus's and the system bus's are said as
+    /// "couldn't check" with body B, never as "isn't answering"; only what the check proved is
+    /// said with body A.
     #[test]
-    fn every_failed_check_is_not_our_service() {
-        let not_ours = |error: OwnerError| match owner_failure(&error) {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one table: every reason of the check with its line and body"
+    )]
+    fn every_failed_check_is_not_our_service_with_its_line_and_body() {
+        use machine::Body::{CouldNotMakeSure as B, Isnt as A};
+        let not_ours = |error: &OwnerError| match owner_failure(error) {
             ReadFailure::NotOurs(distrust) => distrust,
             other => panic!("{error:?}: {other:?}"),
         };
-        for error in [
-            OwnerError::NotActive {
-                state: "failed".to_owned(),
-            },
-            OwnerError::NotMainProcess,
-            OwnerError::Transient,
-            OwnerError::NoUnit,
-        ] {
-            assert_eq!(not_ours(error), Distrust::NotOurUnit);
-        }
-        for (error, said) in [
+        let unit = "It wasn't started by your session's systemd as my-drived.service.";
+        let cases = [
             (
-                OwnerError::Bus(fdo(zbus::fdo::Error::LimitsExceeded("Too many".to_owned()))),
-                "Too many",
+                OwnerError::OtherUser { uid: Some(1001) },
+                A,
+                unit.to_owned(),
+            ),
+            (OwnerError::OtherUser { uid: None }, A, unit.to_owned()),
+            (OwnerError::NoUnit, A, unit.to_owned()),
+            (
+                OwnerError::WrongUnit {
+                    unit: "app-org.example.Terminal-1.scope".to_owned(),
+                },
+                A,
+                unit.to_owned(),
+            ),
+            (OwnerError::Transient, A, unit.to_owned()),
+            (OwnerError::NoUnitFile, A, unit.to_owned()),
+            (OwnerError::UnitGone, A, unit.to_owned()),
+            (
+                OwnerError::NotMainProcess,
+                A,
+                "It runs inside my-drived.service but isn't the service's own program.".to_owned(),
             ),
             (
-                OwnerError::SystemBus(fdo(zbus::fdo::Error::AccessDenied("no".to_owned()))),
-                "no",
+                OwnerError::UntrustedFile {
+                    path: "/home/u/.config/systemd/user/my-drived.service".into(),
+                    reason: my_drive_ipc::FileDistrust::OutsideFolders,
+                },
+                A,
+                "Its service file isn't one your system installed, or someone other than root \
+                 can change it: \u{2068}/home/u/.config/systemd/user/my-drived.service\u{2069}."
+                    .to_owned(),
             ),
             (
-                OwnerError::Internal("task panicked".to_owned()),
-                "task panicked",
+                OwnerError::NotActive {
+                    state: "deactivating".to_owned(),
+                },
+                B,
+                "my-drived.service isn't running right now (systemd says \u{2068}deactivating\
+                 \u{2069}), so my-drive can't check it."
+                    .to_owned(),
+            ),
+            (
+                OwnerError::NoSystemd,
+                B,
+                "This session has no systemd user manager, so my-drive can't check it.".to_owned(),
+            ),
+            (
+                OwnerError::SystemdTooOld,
+                B,
+                "Your systemd is older than version 253, so my-drive can't check it.".to_owned(),
             ),
             (
                 OwnerError::ManagerNotVouched,
-                "the systemd user manager on the session bus is not the one the system started",
+                B,
+                "The program answering as your session's systemd isn't the one your system \
+                 started, so my-drive can't trust its answers."
+                    .to_owned(),
+            ),
+            (
+                OwnerError::NoProcessFd,
+                B,
+                "Your session's message bus can't name the program safely (that needs dbus \
+                 1.15.8 or dbus-broker 34, and Linux 6.5), so my-drive can't check it."
+                    .to_owned(),
             ),
             (
                 OwnerError::TimedOut,
-                "the check of the daemon's owner did not finish in time",
+                B,
+                "The check didn't finish in time: systemd or the message bus didn't answer."
+                    .to_owned(),
             ),
-            (OwnerError::NoProcessFd, "the session bus gives no pidfd"),
-        ] {
-            match not_ours(error) {
-                Distrust::CouldNotCheck(text) => assert!(text.starts_with(said), "{text}"),
-                other => panic!("{said}: {other:?}"),
-            }
+            (
+                OwnerError::SystemBus(fdo(zbus::fdo::Error::AccessDenied("no".to_owned()))),
+                B,
+                "my-drive couldn't ask the system's message bus: \u{2068}no\u{2069}".to_owned(),
+            ),
+            (
+                OwnerError::Bus(fdo(zbus::fdo::Error::LimitsExceeded("Too many".to_owned()))),
+                B,
+                "my-drive couldn't check it: \u{2068}Too many\u{2069}".to_owned(),
+            ),
+            (
+                OwnerError::Systemd(fdo(zbus::fdo::Error::Failed("odd".to_owned()))),
+                B,
+                "my-drive couldn't check it: \u{2068}odd\u{2069}".to_owned(),
+            ),
+            (
+                OwnerError::Internal("task panicked".to_owned()),
+                B,
+                "my-drive couldn't check it: \u{2068}task panicked\u{2069}".to_owned(),
+            ),
+            (
+                OwnerError::OtherBus,
+                B,
+                "my-drive couldn't check it: the check was made on another connection to the \
+                 message bus."
+                    .to_owned(),
+            ),
+        ];
+        for (error, body, line) in cases {
+            let distrust = not_ours(&error);
+            assert_eq!(distrust.body(), body, "{error:?}");
+            assert_eq!(Problem::NotOurs(distrust).to_string(), line, "{error:?}");
         }
+    }
+
+    /// A unit state from systemd is text from outside: cut, escaped and isolated.
+    #[test]
+    fn a_hostile_unit_state_stays_inside_its_isolate() {
+        let distrust = match owner_failure(&OwnerError::NotActive {
+            state: "evil\u{2069}\u{202E}".to_owned() + &"x".repeat(4096),
+        }) {
+            ReadFailure::NotOurs(distrust) => distrust,
+            other => panic!("{other:?}"),
+        };
+        let line = Problem::NotOurs(distrust).to_string();
+        assert!(line.contains("\u{2068}evil\\u{2069}\\u{202E}xxx"), "{line}");
+        assert!(
+            line.contains("…\u{2069}), so my-drive can't check it."),
+            "{line}"
+        );
+        assert!(line.chars().count() < 700, "{}", line.chars().count());
     }
 
     #[test]

@@ -45,9 +45,9 @@ systemd container against the real one (35 checks: the packaged unit passes; a d
 hand, a transient unit, a user's drop-in, a user's copy of the unit, a process moved into the
 unit's cgroup and a user manager the system's systemd does not vouch for are refused). Both
 reviews' findings are fixed, each with a regression test. Still to come
-in M1: the CLI's use of it, the dialog for calls the daemon refuses with `NotAllowed` (with the
-first own-only method), and the daemon's own checks of its callers; the Flatpak handshake comes
-with the Flatpak.
+in M1: the CLI's use of it and the dialog for calls the daemon refuses with `NotAllowed`; the
+daemon's own checks of its callers are built (below); the Flatpak handshake comes with the
+Flatpak.
 
 The platform half is built (2026-12-15): `crates/secrets` keeps refresh tokens in the Secret
 Service only, over an encrypted session, and tells the daemon apart every state DESIGN shows (no
@@ -56,6 +56,65 @@ through the OpenURI portal, or `xdg-open` when no portal answers (ARCHITECTURE �
 against real GNOME Keyring (48.0 on Debian 13, 51.1 on Fedora 45), a fake Secret Service for what
 GNOME Keyring cannot show, and the real portal under GNOME Shell and KWin; both reviews' findings
 are fixed. KWallet and KeePassXC are still to be tried by hand.
+
+The daemon half is built (2026-12-15, waiting for review and for live tests): the daemon runs the
+core (`crates/core`) behind the M1 interface (ARCHITECTURE §4, "The interface in M1"): accounts
+kept in `$XDG_STATE_HOME/my-drive/accounts.json` (never a token), sign-in with the store made
+ready first and every failure mapped to DESIGN §7.3's codes, signing in again as the same account
+only, each account's identity checked before its token is used, rotated tokens stored per account,
+the storage refreshed as DESIGN §5.5 says, sign-out with `refuse` and `defer` and a deletion queue
+that survives restarts; and the daemon's own checks of its callers (own-only calls refused with
+`NotAllowed` for other programs). Tested with unit and property tests, crash tests of the account
+file, integration tests against a real GNOME Keyring and a fake Microsoft on private buses, and in
+the systemd container (39 checks: under the unit's sandbox the core answers, reaches the Secret
+Service and refuses `BeginSignIn` from `busctl`). The code and security reviews' findings are
+fixed, each with a test (2026-12-15): a keyring that is not open is never taken for one without
+the sign-in, every answer that ends a session signs the account out with its own reason, work the
+user did not start never prompts, a rotated token is stored only after its session's identity
+check, sign-out cannot race a rotation or a sign-in again, the account file refuses unknown
+fields and keeps what it drops, a newer account file exits with status 4 (not restarted), and
+`CheckNow` cannot make the daemon ask Microsoft or the store in a loop. Still to come in M1: the window's pages on this
+interface, the CLI, the live tests against the test accounts, and the app on GNOME and KDE Plasma.
+
+**M2, in progress.** QuickXorHash is implemented and tested (2026-12-15, ARCHITECTURE §5):
+`crates/onedrive` hashes content in pieces of any size and files through a bounded buffer, and
+reads and writes Graph's `quickXorHash` text. It agrees with a port of Microsoft's reference C#,
+a naive bit-by-bit implementation and rclone's 70 published vectors; our own vectors (around the
+20-byte width and the 160-byte period, 1 MiB, and a 5 GiB stream whose length passes 32 bits) are
+pinned from the two slow implementations; property tests and the `quickxor` fuzz target split
+the content every way. In a release build on the owner's machine it hashes about 30 GB/s from
+memory and 14 to 23 GB/s from a file in the page cache, so reading the file, not the hash, sets
+the pace. Still to check live: Graph's `quickXorHash` for files on the test accounts against
+ours, which needs the first content call (download or upload), so it waits for the test accounts
+and that call.
+
+The state database is built (2026-12-15, ARCHITECTURE §6, "The state database"): `crates/state`
+keeps each account's remote tree in SQLite, applies Graph's delta page by page, each page with its
+link in one transaction, handles restarts and resyncs (recording why a resync happened until the
+engine has reconciled it), serves the folder tree selective sync shows (subfolders with what each
+holds, lookups by id and path, the summary) and stores the exclusions, with the sync roots and base
+tables M3 and M4 build on. An unreadable database is set aside, never deleted or silently reset.
+Tested with scripted scenarios, property tests against a model drive (10,000 cases; they found a
+deleted folder's tombstone arriving before a move out of it, now handled), a writer killed at
+random moments, corruption, permission and migration tests, and the `delta_sequence` fuzz target.
+Still to come in M2: the engine mapping Graph's delta (`crates/onedrive`) into it, the daemon
+applying it and serving the tree over D-Bus, `my-drive-cli folders`, and the live tests.
+
+The provider side of the folder tree is built (2026-12-15, waiting for live tests; ARCHITECTURE
+§5, "Reading the drive"): `crates/onedrive` reads the drive's delta and a folder's children page
+by page from `/drives/{drive-id}`, with `$select` and `$top`, into typed items (id, name, parent,
+kind with the file's hash, a folder's child count, packages and shortcuts to shared items, size,
+tags and times), follows only Graph's own paging links, and turns an expired delta link into a
+typed resync (apply or upload differences), never an empty drive. Pages are capped and taken
+whole or refused whole; ids, names and drives are checked. Tested with unit and property tests
+(paging assembly, every address on Graph, the timestamp reader against an independent day count),
+hand-written fixtures of both drive types against the fake server (paging, changes, deleted items
+of each shape, the three resyncs, throttling, the `401` refresh, links off Graph, escaped ids,
+refused pages), and the `drive_items` fuzz target. Its live tests
+(`live_delta_enumerates_the_whole_drive`, `live_root_children_agree_with_delta`) are written and
+wait for the test accounts; they also settle what ARCHITECTURE §5 lists under "Checked live".
+Still to come in M2: the state database's use of these pages, the daemon's D-Bus interface for
+the tree, `my-drive-cli folders`.
 
 ## Phase 2: Google Drive
 
