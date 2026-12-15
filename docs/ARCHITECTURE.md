@@ -172,13 +172,13 @@ and quota. The engine knows nothing provider-specific.
   authorisation code with PKCE as a public client (no client secret), the system browser and a
   loopback redirect. The refresh token goes to the Secret Service (§8).
   - PKCE with `S256` and a fresh `state`, compared before the code is used.
-  - The listener binds `127.0.0.1` only (never `0.0.0.0`) on a random port, accepts one matching
+  - The listener binds loopback only (never `0.0.0.0` or `::`) on a random port, accepts one matching
     request, then closes; it times out. Matching means a `GET` on the exact redirect path with
     the exact `state`; anything else, an error reply included, is ignored without ending the
     attempt. The sign-in address is put on the clipboard only on request and marked secret for
-    clipboard managers. The redirect is registered as `http://127.0.0.1` (RFC 8252
-    §8.3) if Entra accepts it, otherwise `http://localhost`, and the listener binds `127.0.0.1`
-    either way. The reply page is static, loads nothing, and shows any error text escaped.
+    clipboard managers. The redirect is registered as `http://localhost` (2026-12-15),
+    `http://127.0.0.1` (RFC 8252 §8.3) is added if Entra accepts it, and the listener binds only
+    loopback addresses: `127.0.0.1`, and `::1` too while the address is `localhost`. The reply page is static, loads nothing, and shows any error text escaped.
   - Without a browser on the machine (the CLI): first a flow that keeps PKCE (the CLI prints the
     sign-in address, the user signs in on another device and pastes the final redirect address
     back), then the device code flow. Device codes are what phishing campaigns abuse and many
@@ -228,10 +228,14 @@ a Microsoft Entra app registration for all Microsoft account users (personal, wo
 no client secret, one "Mobile and desktop applications" redirect URI `http://localhost` (Entra
 accepts any port on a loopback redirect, so the daemon listens on a free port of its own) and public
 client flows allowed for the device code flow. A client id is not a secret: every desktop client
-ships its own. Checked against Microsoft's endpoints the same day: the authorize endpoint shows the
-sign-in page for `common`, `consumers` and `organizations` with `http://localhost` and
-`http://127.0.0.1` redirects, and the device code endpoint issues a code for all three. Work and
-school users still meet Microsoft's consent rule for unverified multi-tenant apps (ROADMAP).
+ships its own. Checked against Microsoft's device code endpoint the same day: it issues a code for
+`common`, `consumers` and `organizations`, so the registration exists, accepts every account type and
+allows public client flows. The redirect is checked only by a real sign-in: the authorize endpoint
+shows its sign-in page even for an unknown client id or an unregistered redirect and reports those
+only after the user signs in. Whether `http://127.0.0.1` can be registered next to `http://localhost`
+is settled in M1 with the test accounts; until then the listener answers on both loopback addresses
+a browser may pick for `localhost` (`127.0.0.1` and `::1`). Work and school users still meet
+Microsoft's consent rule for unverified multi-tenant apps (ROADMAP).
 
 **The user's own client id** (decided 2026-12-15): an advanced setting per account lets the user
 sign in with an app registration of their own instead of the built-in one, the way rclone does.
