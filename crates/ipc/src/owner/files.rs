@@ -43,8 +43,8 @@ const STICKY: u32 = 0o1000;
 /// Where unit files may come from and who may own them.
 ///
 /// [`UnitFiles::system`] is the rule of every installed program: the folders of
-/// [`SYSTEM_UNIT_FOLDERS`], owned by root. [`UnitFiles::trusting`] makes another, for tests
-/// that cannot write as root.
+/// [`SYSTEM_UNIT_FOLDERS`], owned by root. `UnitFiles::trusting` (feature `test-support`) makes
+/// another, for tests that cannot write as root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnitFiles {
     folders: Vec<PathBuf>,
