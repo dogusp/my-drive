@@ -44,6 +44,13 @@ Exercise the changed screens with mouse and keyboard, in light and dark, and say
 Daemon changes are also run headless (no window, no tray). Screenshots go to a scratch folder, not
 the repository.
 
+`tools/desktop-tests/run.sh` (its README says how) runs the window on GNOME Shell and KWin in
+rootless containers with real key events, light and dark, and checks the systemd unit and D-Bus
+activation under dbus-broker; run it for every milestone and whenever the window, its link to the
+daemon, the daemon's start-up or `packaging/` changes, and report its counts. It does not replace a
+run on the owner's own session for what a container cannot show (a live portal change, a screen
+reader).
+
 ## Never
 Never weaken an assertion or ignore a test to make it pass; fix the cause. Never run tests against a
 personal account with real data.
