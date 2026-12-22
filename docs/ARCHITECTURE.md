@@ -40,7 +40,7 @@ crates/
   remote/                  the Remote trait every provider implements (§5)
   onedrive/                Microsoft Graph drive client and Microsoft sign-in (code + PKCE, loopback redirect, device code, refresh)
   gdrive/                  Google Drive API v3 client (phase 2)
-  local/                   the local side: scanning, hashing
+  local/                   the only code that touches the user's files: checking a sync root, scanning, hashing, writing, moving, trashing (§6)
   watch/                   inotify over a whole sync folder: tells the engine where to look again, never what happened (§6)
   state/                   SQLite, one file per account: the remote tree and its delta link, selective-sync exclusions, sync roots and the base (§6)
   sync/                    the sync engine: compare, plan, execute, conflicts (§6)
@@ -962,6 +962,11 @@ and the [OneDrive error codes](https://learn.microsoft.com/onedrive/developer/re
   - the file system id is `statfs`'s `f_fsid`, derived from the file system's UUID (and the
     subvolume on Btrfs), never `st_dev`, which Btrfs subvolumes and device mapper renumber between
     boots;
+  - **XFS and F2FS** put the device number in `f_fsid` (found and checked on 2026-12-22: `fd10`
+    became `fd70` when the disk came back as another device), so there it can change with a restart.
+    Nothing on another file system is ever entered, so the id only matters for the root itself: on
+    those two its marker (below) stands in for it, and every identity carries the id recorded when
+    the root was bound;
   - the birth time (`statx` `STATX_BTIME`, on ext4, Btrfs and XFS) tells a reused inode from the
     old file: an inode with a new birth time is a new file. Where the file system gives no birth
     time, a reused inode is treated as a new file whenever its old path is gone, never as a move;
@@ -1321,6 +1326,155 @@ parent is writable by another user (a root-owned sticky folder excepted). The ap
 live inside a root. A folder is checked when chosen, and the check returns a token bound to its
 identity; adding, moving or rebinding a root takes that token, checks everything again, and opens
 the folder with `O_DIRECTORY | O_NOFOLLOW` before comparing its identity.
+
+### The user's files
+
+`crates/local` (`my-drive-local`, built with M3, decided 2026-12-22) is the only code that touches
+them. Every operation is told what it expects, does nothing when the disk shows something else
+(`Changed`: look and plan again), and only ever deletes our own temporary files and trash records.
+
+- **The root is known by its identity, its disk and a marker.** Binding a folder writes
+  `.my-drive-root` in it, a small text file with a random 128-bit number and a round, which the
+  state database keeps too. Without it a folder that was emptied looks like one whose files were all
+  deleted. `SyncRoot::open` tells `Missing`, `Replaced` (the empty folder a disk is mounted on, a
+  restored copy, another disk's UUID), `Unmarked` (emptied), `OtherMarker`, `Older`, `Newer` and
+  `OthersWrite` apart, and in none of them is anything deleted. The marker is written whole under
+  another name and renamed, so it is never half there and never overwrites a file, not even one of
+  the user's hard-linked to its name; one that is not ours stays. Binding also tries
+  `RENAME_NOREPLACE` and `RENAME_EXCHANGE` on two empty files of ours. An open root keeps its disk
+  from being unmounted, so the engine opens it for a cycle and closes it after.
+- **A copy of the disk is not the root.** On XFS and F2FS nothing in `f_fsid` tells a copy from the
+  original, and its inodes and birth times are equal. So the record holds the file system's UUID
+  (`FS_IOC_GETFSUUID`, Linux 6.9; `XFS_IOC_FSGEOMETRY` on XFS before), and a clone, which has the
+  same UUID, is told by the round: `begin_cycle` raises it in the marker, then the database stores
+  it, before the first change of each cycle, and `end_cycle` again after the base's last one. A
+  folder that is behind the database is an older copy, one more than a round ahead means the
+  database is one; both need a fresh base. One round ahead is a crash between the two writes. A
+  round is odd while a cycle is under way. A root found so (`is_unfinished`) may be a clone made in
+  the middle of the cycle that crashed, with the same round and without what was synced after it: in
+  its whole next cycle nothing counts as absent, and what is missing is brought back. The price is
+  that a file the user deleted between the crash and that cycle comes back once. A copied folder
+  has the original's marker, which the database refuses; when the user wants it all the same,
+  `bind_copy` gives it a marker of its own, unless it is the original itself. A Btrfs snapshot is a
+  copy too: its file system id is another. A marker whose round my-drive cannot have reached (2^48)
+  is replaced when the folder is bound.
+- **Which file systems:** ext2 to ext4, Btrfs, XFS, F2FS, bcachefs and ZFS. Any other is refused, an
+  unknown one too: network, FUSE and system ones as "network or virtual", tmpfs as a temporary
+  folder, FAT, exFAT, NTFS, OverlayFS and eCryptfs as unsuitable.
+- **Checking a folder** compares places by device and inode as well as by path, so a link or a bind
+  mount to `~/.config` is `~/.config`. The default XDG folders count beside those the environment
+  names. What a hidden name in home, or any name in a folder of settings, leads to is refused like
+  the name itself, with all above and below it: `~/.mozilla` may be a link to another disk,
+  `~/.bashrc` one into a folder of dotfiles (a link to home or above it says nothing and is passed
+  over). The root itself may not be writable for others, checked again each time it is opened, since
+  what they put there would go into the account; a folder above it neither. A group's permission is
+  accepted only when nobody else is in that group (most distributions give each user a group of
+  their own; `root`'s counts as private while only system accounts are in it); access lists are
+  read. Where the lists of users cannot be read no group counts as private, and in a Flatpak, whose
+  lists are its own, only one with the user's number. In a sandbox that maps only the user, `root`
+  and other users look the same, so a folder above the root that belongs to either is taken for
+  `root`'s there; its permissions still count. The check token holds the names still to be created,
+  all of them made 0700.
+- **Never outside:** `openat2` with `RESOLVE_BENEATH`, `NO_SYMLINKS`, `NO_MAGICLINKS` and `NO_XDEV`;
+  otherwise the path is walked name by name with `O_NOFOLLOW`, which gives the same guarantee. The
+  second way is not only for old kernels: systemd's `RestrictSUIDSGID=`, which our unit sets, blocks
+  `openat2`, because a filter cannot read its arguments. The tests run both.
+- **Another file system or Btrfs subvolume below the root** is reported and not entered: a snapshot
+  folder must not be uploaded, and nothing can be renamed across.
+- **A scan never says "absent".** It tells what is there and how well each folder was read:
+  `Complete`, `Changed` (its times moved while it was read, so names may be missing) or
+  `Unreadable`. Even when all are complete, an item moved from a folder not read yet into one read
+  already was told nowhere. So every folder is looked at once more after the last was read: when
+  none changed, there was a moment at which the disk was as it was told. In a tree somebody works in
+  that would hardly ever be so; `scan_again` reads only the folders that changed once more, up to
+  ten times, looks at those first afterwards, and tells what replaces what was told. Memory is
+  bounded but for a small record for each folder and 8 bytes for each item: one buffer, one open
+  folder, and about 8,192 names of subfolders in all; a folder with more is read again for the rest.
+  File times can be equal for two changes within one tick of the kernel's clock (10 ms), so a folder
+  or file changed less than 20 ms ago is read after that time has passed.
+- **Only `SyncRoot::absent` concludes that something is gone**, and a deletion at the provider
+  requires the `Absent` it gives. It takes what the base has and a scan did not tell at its path,
+  each with path and identity, and wants: a scan of the whole root, in which nothing changed
+  meanwhile and everything was read; the root there before and after, and its last cycle finished;
+  the same item told nowhere else, or it was moved (other hard links that are still in their places
+  are counted by the caller); and the system's own answer at the path, which also covers a damaged
+  ext4 folder whose names are left out without an error. Nothing may be there, or certainly another
+  file or folder, which `Absent::instead` tells. That is not always a deletion: a file in a file's
+  place is how most editors save, and only the plan says what it means. An identity that is not
+  clear, a link or a special file proves nothing. `still_absent` asks once more right before the
+  deletion, and says no when something else is there than before.
+- **Only what my-drive read or wrote goes into the base.** A state a scan gave may hold an edit
+  nobody has read; stored as synced, it would never be uploaded. So the base takes a `Synced`, which
+  only `crates/local` makes: from a file read from beginning to end while it stayed the same (for a
+  file edited here it is stored only after the provider has confirmed the upload), or
+  from a download as it was sealed (its size and time after its content was checked), never as it is
+  found after it got its name. A file edited in between is then different from its base, and the
+  next scan finds the edit. `accept` in `trash_folder` runs twice over everything.
+- **A download** is written as `.my-drive-tmp-<32 hex digits>` beside its file, 0600 until it is
+  placed, so a private file's new content is never open to others. It is read back and compared with
+  the announced hash, gets its time, is synced and sealed; the sealed record goes into the database,
+  then it is renamed and its folder synced. A new file gets the permissions a nameless file
+  (`O_TMPFILE`) gets in that folder, which includes the umask and default access lists. A
+  replacement keeps the old file's permissions, group, access list and `user.` attributes (tags);
+  when the group or list cannot be kept, only the user keeps permissions, since whom the group kept
+  out would count as others. A download leaves a hundredth of the disk free, at most 1 GiB; when it
+  cannot (`NoSpace`), syncing pauses and says so.
+- **The replaced file goes to the trash.** After the exchange it is under the temporary name, and it
+  is the user's, not ours: unchanged, it goes to the trash as an item deleted from its old path;
+  changed in the last moment, open in a program, or when the trash does not take it, it becomes a
+  copy beside the new file; `trash_displaced` refuses what is not certainly as expected. It is not
+  simply deleted, because a program may still write to it, and that must land somewhere. The cost is
+  a trash that grows with each change made elsewhere; `Trashed::bytes` lets the window show how much
+  my-drive put there. The exchange is never undone (it was at first: undone, then a crash, then the
+  clean-up of temporary files deleted an edit): a file that was ever under a user's name is never
+  unlinked, and a sealed temporary file only while its size and time are the sealed ones.
+- **A file a program has open for writing is left for the next cycle** (`InUse`), or what the
+  program saves next would land in the trash unnoticed. A read lease (`F_SETLEASE`) tells, and keeps
+  new writers waiting during the exchange or the move; one that waited has the old file, which then
+  becomes the conflict copy. The lease's signal is set to `SIGURG`, which is ignored; the usual
+  `SIGIO` would end the daemon. Where no lease can be had (a file of another user, one that cannot
+  be read) a program that has the file open is not noticed, and what it saves late is in the trash.
+  Leases and UUIDs have no safe interface in any crate: `src/sys.rs` is the only unsafe code, and
+  the crate denies it elsewhere.
+- **After a crash,** the recorded name, identity and seal of the temporary file say which state it
+  is in (`SyncRoot::recover`): not placed, exchanged, placed, or placed and then edited. `NotFound`
+  proves nothing: the user may have renamed the folder, with the old file in it under the temporary
+  name. The record stays open; when a scan meets the name anywhere, `found_temp` continues from
+  there, and only a scan of the whole root that does not meet it closes the record
+  (`Scanned::closes`). A temporary file whose identity was not recorded yet is still empty, and only
+  an empty one is removed. One that holds something and has no record may be a user's file: it is
+  reported.
+- **Trash:** the item's record is written and synced first, then one rename that replaces nothing.
+  Afterwards the item is compared again, and put back when it was changed in between. A folder goes
+  as one item, after everything in it was accepted, and is read once more in the trash. Nothing is
+  copied to another disk's trash, since that would mean deleting the original. A shared `.Trash` is
+  used only when it is `root`'s or the user's; in a sandbox, where `root` shows as nobody, only the
+  user's, and otherwise `.Trash-<uid>`. A Btrfs subvolume that
+  is not mounted by itself has no trash it can use, so nothing in a root there can be removed.
+- **Names:** Linux keeps names apart that a provider may take for one (upper and lower case, composed
+  and decomposed letters); `Name::clash_key` finds them and the engine reports them, neither is
+  renamed. Names are never normalised. At the top of a root `.Trash`, `.Trash-<number>` and
+  `lost+found` belong to the system. A path with its root is at most 4,095 bytes. A name may hold
+  characters that turn the direction of the text; it is kept, and making them visible is the job of
+  the window and the CLI.
+- **Hard links:** each name is its own file. Replacing one leaves the others with the old content.
+  **Sparse files** are read as the zeros they show and come back without holes. **Links, sockets,
+  FIFOs and devices** are reported, never opened.
+- **F2FS gives birth times only when it was made with `inode_crtime`** (seen without on 2026-12-22):
+  there the rule for file systems without them holds (above, "Identity").
+- **Memory maps:** the first write to a page through a map moves the file's time, every later one
+  nothing at all until the page was written to the disk, and writing it back moves nothing either. A
+  later scan therefore would not see such an edit. So a file is written to the disk (`fsync`) before
+  its state is taken and its content read: from then on the next write to any page shows. It cannot
+  work on tmpfs, where no root is.
+- **Tests:** another program's edit, a crash and a failure at every single step of replacing,
+  placing, renaming and trashing, an edit between a crash and the next start, and a change at every
+  step of a scan, judged over all folders; a writer killed at random moments; memory maps; a scan
+  against a plain walk (property test). The same tests run on ext4, XFS, Btrfs, F2FS and tmpfs in
+  `tools/local-tests/run.sh`, a virtual machine that needs no root and adds a full disk, disks
+  mounted inside a root, a disk that comes back as another device or as a copy, a damaged ext4
+  folder, and power cuts: the machine is killed while it writes, and after the next start the file
+  is whole and no version that was there is lost.
 
 ### Watching the local side
 

@@ -275,7 +275,7 @@ jobs:
               echo "::error::$package: my-drive-ipc missing from the tree, the check proves nothing"
               exit 1
             fi
-            if printf '%s\n' "$graph" | grep -E '^my-drive-test-bus |^my-drive-(onedrive|ipc|core) .*(test-endpoints|fuzzing|test-support|dev-unchecked-daemon)'; then
+            if printf '%s\n' "$graph" | grep -E '^my-drive-test-bus |^my-drive-(onedrive|ipc|core|state|sync|local) .*(test-endpoints|fuzzing|test-support|dev-unchecked-daemon|testing)'; then
               echo "::error::$package enables test-only code"
               exit 1
             fi

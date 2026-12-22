@@ -4,6 +4,7 @@ members = [
     "crates/core",
     "crates/desktop",
     "crates/ipc",
+    "crates/local",
     "crates/log",
     "crates/onedrive",
     "crates/secrets",

@@ -187,6 +187,13 @@ altered.
   to an upload address" then changes for `sharepoint.com` alone. An administrator can already switch
   the old addresses off, so a tenant can show the new behaviour before the date.
 
+**M3, begun: the user's files** (2026-12-22, waiting for live tests with the engine; ARCHITECTURE §6,
+"The user's files"): `crates/local` checks a sync root, scans it, and writes, moves and trashes in it, each
+step only when the disk still shows what was expected. Two reviews, for lost files and for security;
+their findings are fixed, each with a test. Run on ext4, XFS, Btrfs, F2FS and tmpfs in a virtual machine,
+with full and failing disks and power cuts (`tools/local-tests/run.sh`, not part of CI). **Still to do:**
+moving a sync root, and the Trash portal for the Flatpak.
+
 The watcher for M4 is built (2026-12-22; ARCHITECTURE §6, "Watching the local side"): `crates/watch`
 tells the engine where to look again. Tested with scenarios, property tests on a real folder, a real
 queue overflow, limits and lost permissions simulated, and real mounts in a user namespace. Not

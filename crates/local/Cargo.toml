@@ -1,0 +1,56 @@
+[package]
+name = "my-drive-local"
+description = "my-drive's local side: the only code that touches the user's files (scanning, reading, writing, moving, trashing)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[features]
+# Steps a test can stop at or act between (`testing`), for this crate's tests and the engine's.
+# No shipped program enables it.
+testing = []
+
+[dependencies]
+# Temporary files' names and sync roots' ids: 128 bits from the operating system's CSPRNG.
+getrandom = { version = "0.4.4", features = ["std"] }
+# Names that are the same text written in two ways (composed and decomposed letters).
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+# The trash records when something was deleted in local time, so the time zone is needed. Only the
+# system's own time zone data is used, none is bundled.
+jiff = { version = "1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-concatenated"] }
+# `fcntl`'s leases, which neither rustix nor nix has (`src/sys.rs`).
+libc = "0.2.191"
+# Every file operation: through directory descriptors, without following links.
+rustix = { workspace = true, features = ["fs", "process"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+# The crate itself with the steps its tests stop at.
+my-drive-local = { path = ".", features = ["testing"] }
+proptest.workspace = true
+# A program that writes through a memory map (`tests/mapped.rs`).
+rustix = { workspace = true, features = ["mm"] }
+tempfile.workspace = true
+
+# The workspace's lints, except `unsafe_code = "forbid"`: leases and a file system's UUID have no
+# safe interface anywhere. `src/sys.rs` alone allows it (and a test's memory map).
+# Keep every other entry identical to `[workspace.lints]` in the root `Cargo.toml`.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+dbg_macro = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
