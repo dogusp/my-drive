@@ -183,12 +183,10 @@ TestCase {
         const window = shown(createTemporaryObject(mainComponent, testCase, { status: fake }))
         tryVerify(() => window.contentItem.children[0].item?.Accessible.name === "Connecting to my-drive…")
 
-        fake.daemonVersion = "1.0.1"
+        // Running without its accounts yet: still connecting (tst_accounts.qml has the rest).
         fake.phase = DaemonStatus.Running
-        tryVerify(() => pageText(window, "daemonVersion")?.text === "1.0.1")
-        compare(pageText(window, "appVersion").text, "1.0.0")
+        compare(window.contentItem.children[0].item?.Accessible.name, "Connecting to my-drive…")
 
-        fake.daemonVersion = ""
         fake.problem = "It didn't answer in time."
         fake.phase = DaemonStatus.Stopped
         tryVerify(() => pageText(window, "startAgain") !== null)

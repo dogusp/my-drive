@@ -50,7 +50,7 @@ static const struct {
     {"w", KEY_W},             {"q", KEY_Q},             {"n", KEY_N},
     {"comma", KEY_COMMA},     {"f5", KEY_F5},           {"f6", KEY_F6},
     {"up", KEY_UP},           {"down", KEY_DOWN},       {"left", KEY_LEFT},
-    {"right", KEY_RIGHT},
+    {"right", KEY_RIGHT},     {"slash", KEY_SLASH},
 };
 
 static struct org_kde_kwin_fake_input *fake_input;

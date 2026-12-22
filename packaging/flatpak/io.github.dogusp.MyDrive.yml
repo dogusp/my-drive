@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# The Flatpak of my-drive. packaging/package.py sources renders this file next to the source
+# archive and cargo-sources.json (every crate of Cargo.lock with its checksum); the build itself
+# has no network. The permissions are ARCHITECTURE §9's table, no more: change both together.
+id: io.github.dogusp.MyDrive
+# KDE's runtime for its Qt, as a library: nothing of the desktop is used. One branch is one Qt
+# minor version, which the window needs (ARCHITECTURE §9).
+runtime: org.kde.Platform
+runtime-version: '6.11'
+sdk: org.kde.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  # lld, which cxx-qt links the window with.
+  - org.freedesktop.Sdk.Extension.llvm21
+command: my-drive
+finish-args:
+  # Talking to the provider.
+  - --share=network
+  # The window.
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --device=dri
+  # Sync folders are picked anywhere in home; portal paths cannot be watched with inotify.
+  - --filesystem=home
+  # The refresh token, in the user's Secret Service.
+  - --talk-name=org.freedesktop.secrets
+  # The tray icon.
+  - --talk-name=org.kde.StatusNotifierWatcher
+  # PrepareForSleep, to scan after resume.
+  - --system-talk-name=org.freedesktop.login1
+modules:
+  - name: my-drive
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm21/bin
+      env:
+        RUSTFLAGS: -Cdebuginfo=2 -Cstrip=none
+    build-commands:
+      - CARGO_BUILD_JOBS="$FLATPAK_BUILDER_N_JOBS" sh packaging/build-programs.sh
+      - sh packaging/install.sh "" "$FLATPAK_DEST" flatpak
+    sources:
+      - type: archive
+        path: @SOURCE_ARCHIVE@
+        sha256: @SOURCE_SHA256@
+      - cargo-sources.json

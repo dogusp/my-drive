@@ -1,0 +1,73 @@
+Source: my-drive
+Section: net
+Priority: optional
+Maintainer: The my-drive contributors <dogusp@users.noreply.github.com>
+Build-Depends:
+ appstream <!nocheck>,
+ cargo (>= 1.89),
+ debhelper-compat (= 13),
+ desktop-file-utils <!nocheck>,
+ libwayland-bin,
+ libwayland-dev,
+ libxcb1-dev,
+ lld,
+ pkgconf,
+ qt6-base-dev (>= 6.8),
+ qt6-base-private-dev,
+ qt6-declarative-dev,
+ rustc (>= 1.89),
+Standards-Version: 4.7.2
+Homepage: https://github.com/dogusp/my-drive
+Vcs-Browser: https://github.com/dogusp/my-drive
+Vcs-Git: https://github.com/dogusp/my-drive.git
+Rules-Requires-Root: no
+
+Package: my-drive
+Architecture: amd64 arm64
+Depends:
+ my-drive-daemon (= ${binary:Version}),
+ hicolor-icon-theme,
+ qml6-module-qtqml-workerscript,
+ qml6-module-qtquick,
+ qml6-module-qtquick-effects,
+ qml6-module-qtquick-layouts,
+ qml6-module-qtquick-shapes,
+ qml6-module-qtquick-templates,
+ qml6-module-qtquick-window,
+ ${misc:Depends},
+ ${qt:Depends},
+ ${shlibs:Depends},
+Recommends:
+ qt6-wayland,
+Description: cloud drive client for OneDrive
+ my-drive is a free cloud drive client for Linux, the same on every
+ distribution and every desktop. It starts with OneDrive.
+ .
+ This is an early development version: it does not sync files yet.
+ .
+ This package holds the window.
+
+Package: my-drive-daemon
+Architecture: amd64 arm64
+Depends:
+ default-dbus-session-bus | dbus-session-bus,
+ hicolor-icon-theme,
+ ${misc:Depends},
+ ${shlibs:Depends},
+Recommends:
+ gnome-keyring | kwallet6 | keepassxc,
+ xdg-desktop-portal,
+ xdg-utils,
+Description: background service of the my-drive cloud drive client
+ The background service of my-drive, a cloud drive client: a systemd user
+ service that the session bus starts when it is needed. It needs no desktop.
+
+Package: my-drive-cli
+Architecture: amd64 arm64
+Depends:
+ my-drive-daemon (= ${binary:Version}),
+ ${misc:Depends},
+ ${shlibs:Depends},
+Description: command line of the my-drive cloud drive client
+ The command line of my-drive, a cloud drive client: shows the accounts and
+ the folders on their drives. It needs no desktop.

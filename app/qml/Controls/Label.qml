@@ -13,10 +13,17 @@ T.Label {
     property bool strong: false
     // Tabular figures, for versions, sizes and counts that line up.
     property bool tabular: false
+    // Underlined, for links. Never `font.underline` from outside: setting one part of the font
+    // there replaces this whole font with the desktop's.
+    property bool underlined: false
 
     textFormat: Text.PlainText
     color: Theme.text
-    font: Theme.font(textStyle, strong, tabular)
+    font: {
+        const font = Theme.font(textStyle, strong, tabular)
+        font.underline = underlined
+        return font
+    }
     lineHeightMode: Text.FixedHeight
     lineHeight: Theme.lineHeight(textStyle)
     verticalAlignment: Text.AlignVCenter

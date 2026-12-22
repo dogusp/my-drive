@@ -1,5 +1,6 @@
 //! `TestSupport`, a QML singleton for the QML tests (module `io.github.dogusp.MyDrive.Testing`):
-//! it changes the fake Settings portal's values, as a user changing a setting would, and gives
+//! it changes the fake Settings portal's values, as a user changing a setting would, runs the
+//! fake daemon with made-up accounts and tells it what to do, and gives
 //! the address of the runner's counting TCP listener and of the files the window's URL guard
 //! must refuse or allow.
 
@@ -42,6 +43,20 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "changeSetting"]
         fn change_setting(self: &TestSupport, group: &QString, key: &QString, value: u32);
+
+        /// Starts the fake daemon with no accounts, or stops it; what went wrong, if anything.
+        #[qinvokable]
+        #[cxx_name = "runDaemon"]
+        fn run_daemon(self: &TestSupport, on: bool) -> QString;
+
+        /// Tells the fake daemon a line (`FakeAccounts::command`); what is wrong with it, if
+        /// anything.
+        #[qinvokable]
+        fn tell(self: &TestSupport, line: &QString) -> QString;
+
+        /// The calls the fake daemon got so far, one a line, without `ReportView`.
+        #[qinvokable]
+        fn calls(self: &TestSupport) -> QString;
     }
 }
 
@@ -80,5 +95,28 @@ impl qobject::TestSupport {
     )]
     fn change_setting(&self, group: &QString, key: &QString, value: u32) {
         crate::change_setting(group.to_string(), key.to_string(), value);
+    }
+
+    #[allow(
+        clippy::unused_self,
+        reason = "an invokable is a method of the QObject; the fake daemon is process-wide"
+    )]
+    fn run_daemon(&self, on: bool) -> QString {
+        QString::from(crate::run_daemon(on).as_str())
+    }
+
+    #[allow(clippy::unused_self, reason = "as run_daemon")]
+    fn tell(&self, line: &QString) -> QString {
+        let line = line.to_string();
+        let told = crate::with_daemon(Err("no fake daemon runs".to_owned()), |daemon| {
+            daemon.command(&line)
+        });
+        QString::from(told.err().unwrap_or_default().as_str())
+    }
+
+    #[allow(clippy::unused_self, reason = "as run_daemon")]
+    fn calls(&self) -> QString {
+        let calls = crate::with_daemon(Vec::new(), crate::fake_accounts::FakeAccounts::calls);
+        QString::from(calls.join("\n").as_str())
     }
 }

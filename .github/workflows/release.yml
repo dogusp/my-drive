@@ -1,0 +1,139 @@
+# Prepares a release: builds the packages of a tagged version and puts them, with their checksums
+# and the changelog's notes, into a DRAFT release on GitHub. Nobody but the repository's owner sees
+# a draft; publishing it is a separate step, by hand, on GitHub.
+#
+# Only the owner decides on a release (CLAUDE.md, "Never release on your own"). This file cannot
+# run by accident; all of these are needed, and none of them exists until the owner makes it:
+#
+# 1. it has no trigger but a start by hand (Actions, Release, Run workflow), on a tag `vX.Y.Z`;
+# 2. the repository variable RELEASES_ENABLED is `true`; without it every job is skipped;
+# 3. the person starting it is the repository's owner and types the version again;
+# 4. the tag, Cargo.toml, Cargo.lock, CHANGELOG.md and the AppStream metainfo name one version,
+#    without a pre-release suffix, and CI is green for that commit;
+# 5. the environment `release`, where the owner approves the one job that may write.
+#
+# The steps for the owner are in packaging/README.md, "Releasing". Flathub is not touched: its
+# packages are built from a pull request in Flathub's own repository.
+
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version to release, as in the tag but without the v (for example 0.1.0)
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    name: May this be released?
+    if: >-
+      vars.RELEASES_ENABLED == 'true'
+      && github.repository == 'dogusp/my-drive'
+      && github.actor == github.repository_owner
+      && github.triggering_actor == github.repository_owner
+      && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The version typed is the tag's
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [ "v$VERSION" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::the version typed is $VERSION, the tag is $GITHUB_REF_NAME"
+            exit 1
+          fi
+
+      - name: Every file names this version
+        run: |
+          python3 -I packaging/package.py check --tag "$GITHUB_REF_NAME"
+          python3 -I packaging/package.py notes "${GITHUB_REF_NAME#v}"
+
+      - name: CI is green for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          passed="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml \
+            --commit "$GITHUB_SHA" --status success --json databaseId --jq length)"
+          if [ "$passed" -lt 1 ]; then
+            echo "::error::CI has not passed for $GITHUB_SHA"
+            exit 1
+          fi
+
+  packages:
+    name: Packages
+    needs: guard
+    permissions:
+      contents: read
+    uses: ./.github/workflows/packages.yml
+    with:
+      keep: true
+
+  draft:
+    name: Draft release
+    needs: packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get the packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          path: ${{ runner.temp }}/packages
+
+      # The .rpm spec and the Flathub manifest name these two archives at the release's address.
+      - name: Get the sources
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sources
+          path: ${{ runner.temp }}/sources
+
+      # Each package job wrote the checksums of its own files; they are checked after the way
+      # here, and one list of all files goes with the release.
+      - name: Collect the files and their checksums
+        run: |
+          mkdir "$RUNNER_TEMP/release"
+          cp "$RUNNER_TEMP"/sources/*.tar.xz "$RUNNER_TEMP/release/"
+          for folder in "$RUNNER_TEMP"/packages/*/; do
+            (cd "$folder" && sha256sum --check --strict SHA256SUMS)
+            find "$folder" -maxdepth 1 -type f \
+              \( -name '*.rpm' -o -name '*.deb' -o -name '*.flatpak' \) \
+              -not -name '*debuginfo*' -not -name '*debugsource*' -not -name '*dbgsym*' \
+              -exec cp --no-clobber --target-directory="$RUNNER_TEMP/release" {} +
+          done
+          cd "$RUNNER_TEMP/release" || exit 1
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Make the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I packaging/package.py notes "${GITHUB_REF_NAME#v}" > "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "my-drive ${GITHUB_REF_NAME#v}" --notes-file "$RUNNER_TEMP/notes.md" \
+            "$RUNNER_TEMP"/release/*

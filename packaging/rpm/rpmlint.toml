@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# rpmlint findings that are right as they are, each with its reason. Any other finding is fixed.
+Filters = [
+    # openSUSE's check takes every name that ends in "-theme" for a branding package. This is the
+    # icon theme's folders, of which any version will do.
+    "branding-requires-unversioned hicolor-icon-theme",
+]

@@ -6,15 +6,16 @@
 
 use std::{
     pin::Pin,
-    sync::{Mutex, PoisonError},
-    time::Instant,
+    sync::{Mutex, OnceLock, PoisonError},
+    time::{Duration, Instant},
 };
 
 use cxx_qt_lib::QQmlEngine;
+use tracing::{debug, info};
 
 use crate::{
     launch::LaunchIds,
-    single_instance::{Answer, Closing, Deliveries},
+    single_instance::{Answer, Closing, Deliveries, LogSpacing, Next, WindowSystem},
 };
 
 #[cxx::bridge(namespace = "my_drive")]
@@ -28,12 +29,57 @@ mod ffi {
         startup_id: String,
         /// The message that ends the start's startup sequence on X11.
         remove_message: String,
+        /// With [`ShowStep::Wait`], the milliseconds to wait before asking again.
+        wait: i32,
+    }
+
+    /// What the Qt thread does next for the starts that asked.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ShowStep {
+        /// Show the window with the request.
+        Show,
+        /// Ask again after the request's `wait`: the window was shown too often just now.
+        Wait,
+        /// Nothing asked, or the window is closing.
+        Nothing,
+    }
+
+    /// How the window was shown for another start.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Shown {
+        /// Wayland, activated with the start's token.
+        WithToken,
+        /// Wayland, without a usable token.
+        WithoutToken,
+        /// X11.
+        OnX11,
+        /// X11, and the start's startup sequence ended.
+        OnX11SequenceEnded,
+        /// Another platform.
+        Raised,
+    }
+
+    /// The window system Qt runs on.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Platform {
+        /// Wayland.
+        Wayland,
+        /// X11.
+        X11,
+        /// Another platform (offscreen, in the tests).
+        Other,
     }
 
     extern "Rust" {
-        /// On the Qt thread, in the call `post_show_window` queued: the request to show the
-        /// window with, merged from every start since; false when there is none.
-        fn take_show_request(request: &mut ShowRequest) -> bool;
+        /// On the Qt thread, in the call `post_show_window` queued: whether to show the window
+        /// now, and the request to show it with, merged from every start since.
+        fn take_show_request(request: &mut ShowRequest) -> ShowStep;
+
+        /// On the Qt thread: the window was shown for another start.
+        fn window_shown(how: Shown);
+
+        /// On the Qt thread, from `attach_window`: the window system the window is on.
+        fn platform_known(platform: Platform);
 
         /// On the Qt thread, when the last window has closed: later starts no longer reach it.
         fn window_closed();
@@ -62,6 +108,8 @@ mod ffi {
         /// See `window_system.h`.
         fn post_show_window();
         /// See `window_system.h`.
+        fn alert_window();
+        /// See `window_system.h`.
         fn post_quit();
         /// See `window_system.h`.
         fn largest_available_size(width: &mut i32, height: &mut i32) -> bool;
@@ -72,6 +120,12 @@ mod ffi {
 
 /// Requests from later starts, waiting for the window (see [`Deliveries`]).
 static DELIVERIES: Deliveries = Deliveries::new();
+
+/// The window system, once the window is attached.
+static WINDOW_SYSTEM: OnceLock<WindowSystem> = OnceLock::new();
+
+/// Spaces out the info lines about showing the window for other starts.
+static SHOWN_LOG: Mutex<LogSpacing> = Mutex::new(LogSpacing::new());
 
 /// Whether the application runs its event loop, so a quit may be posted to it. Held while one is
 /// posted, so [`detach`] returns only once none is under way.
@@ -104,7 +158,8 @@ pub fn attach(engine: Pin<&mut QQmlEngine>, ids: &LaunchIds) {
     if let Some(token) = &ids.activation_token {
         ffi::activate_shown_window(token);
     }
-    DELIVERIES.open(ffi::post_show_window);
+    let system = WINDOW_SYSTEM.get().copied().unwrap_or(WindowSystem::Other);
+    DELIVERIES.open(system, ffi::post_show_window);
     *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) = true;
 }
 
@@ -127,15 +182,66 @@ pub fn deliver(ids: LaunchIds) -> Result<Answer, Closing> {
     DELIVERIES.deliver(ids, Instant::now(), ffi::post_show_window)
 }
 
+/// On the Qt thread: asks the desktop to point the user to the window, unless it is active
+/// (DESIGN §7.3).
+pub(super) fn alert() {
+    ffi::alert_window();
+}
+
 /// The request the Qt thread shows the window with.
-fn take_show_request(request: &mut ffi::ShowRequest) -> bool {
-    let Some(ids) = DELIVERIES.take() else {
-        return false;
+fn take_show_request(request: &mut ffi::ShowRequest) -> ffi::ShowStep {
+    let ids = match DELIVERIES.take(Instant::now()) {
+        Next::Show(ids) => ids,
+        Next::Wait(wait) => {
+            request.wait = whole_milliseconds(wait);
+            return ffi::ShowStep::Wait;
+        }
+        Next::Nothing => return ffi::ShowStep::Nothing,
     };
     request.remove_message = ids.startup_remove_message().unwrap_or_default();
     request.token = ids.activation_token.unwrap_or_default();
     request.startup_id = ids.startup_id.unwrap_or_default();
-    true
+    ffi::ShowStep::Show
+}
+
+/// `wait` in milliseconds, rounded up, so a timer of that length does not end before it.
+fn whole_milliseconds(wait: Duration) -> i32 {
+    i32::try_from(wait.as_micros().div_ceil(1000)).unwrap_or(i32::MAX)
+}
+
+/// The window was shown for another start: at info at most once per `LOG_SPACING`, as the
+/// requests themselves are, and at debug otherwise.
+fn window_shown(how: ffi::Shown) {
+    let how = match how {
+        ffi::Shown::WithToken => "activated with its launch token",
+        ffi::Shown::WithoutToken => "no launch token, Qt asks for one",
+        ffi::Shown::OnX11 => "raised and activated on X11",
+        ffi::Shown::OnX11SequenceEnded => "raised and activated on X11, its startup sequence ended",
+        // `Raised`; cxx's enums are open.
+        _ => "raised and activated",
+    };
+    let line = SHOWN_LOG
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .line(Instant::now());
+    if let Some(skipped) = line {
+        info!(
+            earlier_not_logged = skipped,
+            "shown for another start: {how}"
+        );
+    } else {
+        debug!("shown for another start: {how}");
+    }
+}
+
+/// The window system the window is on.
+fn platform_known(platform: ffi::Platform) {
+    // Set once: a process has one Qt platform.
+    let _ = WINDOW_SYSTEM.set(match platform {
+        ffi::Platform::Wayland => WindowSystem::Wayland,
+        ffi::Platform::X11 => WindowSystem::X11,
+        _ => WindowSystem::Other,
+    });
 }
 
 /// The window closed (the user closed it): from now on, later starts open their own window,
@@ -185,6 +291,18 @@ mod tests {
         assert!(matches!(deliver(LaunchIds::default()), Err(Closing)));
         // Nothing runs that a signal could ask to quit.
         assert!(!post_quit());
+    }
+
+    #[test]
+    fn a_wait_is_rounded_up_to_whole_milliseconds() {
+        for (wait, milliseconds) in [
+            (Duration::from_micros(1), 1),
+            (Duration::from_millis(500), 500),
+            (Duration::from_micros(500_001), 501),
+            (Duration::MAX, i32::MAX),
+        ] {
+            assert_eq!(whole_milliseconds(wait), milliseconds, "{wait:?}");
+        }
     }
 
     /// The vendored protocol is the file its README records, byte for byte, and `build.rs`

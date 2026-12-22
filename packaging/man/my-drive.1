@@ -1,0 +1,26 @@
+.\" SPDX-License-Identifier: GPL-3.0-or-later
+.TH MY-DRIVE 1 "" "my-drive" "User Commands"
+.SH NAME
+my-drive \- window of the my-drive cloud drive client
+.SH SYNOPSIS
+.B my-drive
+.SH DESCRIPTION
+Opens the my-drive window, which shows your accounts and the state of the background service
+.BR my-drived (1).
+The service is started when it is not running. If the window is already open, it is brought to the
+front instead. Closing the window does not stop the service.
+.SH ENVIRONMENT
+.TP
+.B MY_DRIVE_LOG
+What is written to the log on standard error, for example
+.B info
+or
+.BR debug .
+.SH FILES
+.TP
+.I $XDG_STATE_HOME/my-drive/window.toml
+The size of the window and the account shown last.
+.SH SEE ALSO
+.BR my-drived (1)
+.PP
+.I https://github.com/dogusp/my-drive

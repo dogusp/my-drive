@@ -1,0 +1,994 @@
+# The case table (ARCHITECTURE §6). One case is a title, the base, the drive ("there") and the
+# folder ("here"), and the plan expected of them. "=" is the base unchanged. tests/support/mod.rs
+# says how a tree is written; every tree also has twenty synced files that nothing happens to.
+
+== nothing changed
+base 1 a=x | 2 d/ | 3 d/b=y
+
+== edited there
+base 1 a=x
+there 1 a=new
+> replace a with 1
+
+== edited here
+base 1 a=x
+here 1 a=new
+> update 1 from a
+
+== edited on both sides
+base 1 a.txt=x
+there 1 a.txt=drive
+here 1 a.txt=here
+> keep both 1 and a.txt as a (conflict, laptop, 2026-12-22).txt, forget 1 first
+
+== edited the same way on both sides
+base 1 a=x
+there 1 a=new
+here 1 a=new
+> record a = 1
+
+== only the time changed here
+base 1 a=x
+here 1 a=x !touched
+> record a = 1
+
+== the time changed here, the content is not hashed yet
+base 1 a=x
+here 1 a=x !touched !unhashed
+> update 1 from a
+
+== edited there, no hash given there
+base 1 a=x
+there 1 a=new !no-hash
+> replace a with 1
+
+== edited there without a hash and here
+base 1 a=x
+there 1 a=new !no-hash
+here 1 a=new
+> keep both 1 and a as a (conflict, laptop, 2026-12-22), forget 1 first
+
+== created there
+there 1 a=x | 2 d/ | 3 d/b=y
+> make here d for 2
+> download 1 to a
+> download 3 to d/b
+
+== created here
+here 1 a=x | 2 d/ | 3 d/b=y
+> make there d for d
+> upload a to a
+> upload d/b to step0/b
+
+== created on both sides with the same content
+there 1 a=x
+here 51 a=x
+> record a = 1
+
+== created on both sides with other content
+there 1 a.txt=x
+here 51 a.txt=y
+> keep both 1 and a.txt as a (conflict, laptop, 2026-12-22).txt
+
+== created on both sides, no hash there
+there 1 a.txt=x !no-hash
+here 51 a.txt=x
+> keep both 1 and a.txt as a (conflict, laptop, 2026-12-22).txt
+
+== created on both sides, not hashed yet
+there 1 a=x
+here 51 a=x !unhashed
+> hash a?
+
+== a folder created on both sides with a file on each
+there 1 d/ | 2 d/a=x
+here 51 d/ | 52 d/b=y
+> record d = 1
+> upload d/b to 1/b
+> download 2 to d/a
+
+== a folder there, a file here
+there 1 d/ | 2 d/a=x
+here 51 d=y
+> move here d to d (conflict, laptop, 2026-12-22)
+> make here d for 1
+> upload d (conflict, laptop, 2026-12-22) to d (conflict, laptop, 2026-12-22)
+> download 2 to d/a
+
+== a file there, a folder here
+there 1 d=y
+here 51 d/ | 52 d/a=x
+> move here d to d (conflict, laptop, 2026-12-22)
+> make there d (conflict, laptop, 2026-12-22) for d (conflict, laptop, 2026-12-22)
+> download 1 to d
+> upload d (conflict, laptop, 2026-12-22)/a to step1/a
+
+== a file became a folder there
+base 1 a=x
+there 1 a=x !deleted | 2 a/ | 3 a/b=y
+> trash a +0 Deleted
+> make here a for 2
+> download 3 to a/b
+
+== a file became a folder there and was edited here
+base 1 a=x
+there 1 a=x !deleted | 2 a/ | 3 a/b=y
+here 1 a=new
+> move here a to a (conflict, laptop, 2026-12-22)
+> make here a for 2
+> upload a (conflict, laptop, 2026-12-22) to a (conflict, laptop, 2026-12-22), was 1
+> download 3 to a/b
+
+== a file became a folder here
+base 1 a=x
+here 52 a/ | 53 a/b=y
+> recycle 1 +0
+> make there a for a
+> upload a/b to step1/b
+
+== deleted there
+base 1 a=x
+there 1 a=x !deleted
+> trash a +0 Deleted
+
+== deleted here
+base 1 a=x
+here
+> recycle 1 +0
+
+== deleted on both sides
+base 1 a=x
+there 1 a=x !deleted
+here
+> forget 1
+
+== deleted there, edited here
+base 1 a=x
+there 1 a=x !deleted
+here 1 a=new
+> upload a to a, was 1
+
+== deleted here, edited there
+base 1 a=x
+there 1 a=new
+here
+> download 1 to a
+
+== deleted there, renamed here
+base 1 a=x
+there 1 a=x !deleted
+here 1 b=x
+> upload b to b, was 1
+
+== deleted here, renamed there
+base 1 a=x
+there 1 b=x
+here
+> download 1 to b
+
+== deleted there, the time changed here and not hashed yet
+base 1 a=x
+there 1 a=x !deleted
+here 1 a=x !touched !unhashed
+> hash a?
+
+== deleted there, unreadable here
+base 1 a=x
+there 1 a=x !deleted
+here 1 a=x !touched !unreadable
+> tell Unreadable a
+
+== renamed there
+base 1 a=x
+there 1 b=x
+> move here a to b
+
+== renamed here
+base 1 a=x
+here 1 b=x
+> move there 1 to ./b
+
+== renamed on both sides alike
+base 1 a=x
+there 1 b=x
+here 1 b=x
+> record b = 1
+
+== renamed on both sides differently
+base 1 a=x
+there 1 b=x
+here 1 c=x
+> move here c to b
+
+== renamed there and edited here
+base 1 a=x
+there 1 b=x
+here 1 a=new
+> move here a to b
+> update 1 from b
+
+== renamed here and edited there
+base 1 a=x
+there 1 a=new
+here 1 b=x
+> move there 1 to ./b
+> replace b with 1
+
+== renamed there and moved here
+base 1 a=x | 2 d/
+there 1 b=x | 2 d/
+here 1 d/a=x | 2 d/
+> move here d/a to d/b
+> move there 1 to /2/b
+
+== moved into different folders
+base 1 a=x | 2 c/ | 3 d/
+there 1 c/a=x | 2 c/ | 3 d/
+here 2 c/ | 3 d/ | 1 d/a=x
+> move here d/a to c/a
+
+== only upper and lower case changed there
+base 1 a=x
+there 1 A=x
+> move here a to A
+
+== only upper and lower case changed here
+base 1 a=x
+here 1 A=x
+> move there 1 to ./A
+
+== only upper and lower case changed on both sides
+base 1 name=x
+there 1 Name=x
+here 1 NAME=x
+> move here NAME to Name
+
+== two names that differ only in case here
+here 1 a=x | 2 A=y
+> upload A to A
+> tell OnlyCase a
+
+== a name that differs only in case from one there
+base 1 a=x
+here 1 a=x | 2 A=y
+> tell OnlyCase A
+
+== two files swap their names there
+base 1 a=x | 2 b=y
+there 1 b=x | 2 a=y
+> move here a to a (moving 1) for now
+> move here b to a
+> move here a (moving 1) to b
+
+== two files swap their names here
+base 1 a=x | 2 b=y
+here 1 b=x | 2 a=y
+> move there 1 to ./a (moving 1) for now
+> move there 2 to ./a
+> move there 1 to ./b
+
+== three names go round there
+base 1 a=x | 2 b=y | 3 c=z
+there 1 b=x | 2 c=y | 3 a=z
+> move here a to a (moving 1) for now
+> move here c to a
+> move here b to c
+> move here a (moving 1) to b
+
+== a swap that was cut short here
+base 1 a=x !interim-here:a (moving 1) | 2 b=y
+there 1 b=x | 2 a=y
+here 1 a (moving 1)=x | 2 b=y
+> move here b to a
+> move here a (moving 1) to b
+
+== a swap that was cut short there
+base 1 a=x !interim-there:a (moving 1) | 2 b=y
+there 1 a (moving 1)=x | 2 b=y
+here 1 b=x | 2 a=y
+> move there 2 to ./a
+> move there 1 to ./b
+
+== a folder and the file in it swap places there
+base 1 d/ | 2 d/a/ | 3 d/a/f=x
+there 2 d/ | 1 d/a/ | 3 d/a/f=x
+> move here d/a/f to d/f
+> move here d to d (moving 1) for now
+> move here d (moving 1)/a to d
+> move here d (moving 1) to d/a
+
+== two folders moved into each other, one on each side
+base 1 a/ | 2 b/ | 3 a/x=1 | 4 b/y=2
+there 1 a/ | 2 a/b/ | 3 a/x=1 | 4 a/b/y=2
+here 2 b/ | 1 b/a/ | 3 b/a/x=1 | 4 b/y=2
+> move here b/a to a
+> move here b to a/b
+
+== a new file there has the name a file here was renamed to
+base 1 a.txt=x
+there 1 a.txt=x | 2 b.txt=y
+here 1 b.txt=x
+> move here b.txt to b (conflict, laptop, 2026-12-22).txt
+> move there 1 to ./b (conflict, laptop, 2026-12-22).txt
+> download 2 to b.txt
+
+== a new file here has the name a file there was renamed to
+base 1 a.txt=x
+there 1 b.txt=x
+here 1 a.txt=x | 52 b.txt=y
+> move here b.txt to b (conflict, laptop, 2026-12-22).txt
+> move here a.txt to b.txt
+> upload b (conflict, laptop, 2026-12-22).txt to b (conflict, laptop, 2026-12-22).txt
+
+== a folder deleted there
+base 1 d/ | 2 d/a=x | 3 d/e/ | 4 d/e/b=y
+there 1 d/ !deleted | 2 d/a=x !deleted | 3 d/e/ !deleted | 4 d/e/b=y !deleted
+> trash d +3 Deleted
+
+== a folder deleted here
+base 1 d/ | 2 d/a=x | 3 d/e/ | 4 d/e/b=y
+here
+> recycle 1 +3
+
+== a folder deleted there, a file in it edited here
+base 1 d/ | 2 d/a=x | 3 d/b=y
+there 1 d/ !deleted | 2 d/a=x !deleted | 3 d/b=y !deleted
+here 1 d/ | 2 d/a=new | 3 d/b=y
+> make there d for d, was 1
+> upload d/a to step0/a, was 2
+> trash d/b +0 Deleted
+
+== a folder deleted there, a new file in it here
+base 1 d/ | 2 d/a=x
+there 1 d/ !deleted | 2 d/a=x !deleted
+here 1 d/ | 2 d/a=x | 53 d/new=z
+> make there d for d, was 1
+> upload d/new to step0/new
+> trash d/a +0 Deleted
+
+== a folder deleted here, a file in it edited there
+base 1 d/ | 2 d/a=x | 3 d/b=y
+there 1 d/ | 2 d/a=new | 3 d/b=y
+here
+> make here d for 1
+> download 2 to d/a
+> recycle 3 +0
+
+== a folder deleted here, a new file in it there
+base 1 d/ | 2 d/a=x
+there 1 d/ | 2 d/a=x | 3 d/new=z
+here
+> make here d for 1
+> download 3 to d/new
+> recycle 2 +0
+
+== a folder deleted there, only the folder is listed as deleted
+base 1 d/ | 2 d/a=x
+there 1 d/ !deleted | 2 d/a=x !unlisted
+> exists 2?
+
+== a folder deleted there, a file last synced in it lives elsewhere
+base 1 d/ | 2 d/a=x | 3 d/b=y
+there 1 d/ !deleted | 2 a=x | 3 d/b=y !deleted
+> move here d/a to a
+> trash d +1 Deleted
+
+== a folder deleted there, a file last synced in it cannot be used
+base 1 d/ | 2 d/a=x | 3 d/b=y
+there 1 d/ !deleted | 2 d/a=x !waiting | 3 d/b=y !deleted
+> trash d/b +0 Deleted
+
+== a folder deleted there that holds a link
+base 1 d/ | 2 d/a=x
+there 1 d/ !deleted | 2 d/a=x !deleted
+here 1 d/ | 2 d/a=x | 53 d/link=l !link
+> trash d/a +0 Deleted
+> forget 1
+> tell HoldsUnsynced d
+> tell Link d/link
+
+== a folder deleted here that holds a package there
+base 1 d/ | 2 d/a=x
+there 1 d/ | 2 d/a=x | 3 d/book=b !other
+here
+> make here d for 1
+> recycle 2 +0
+
+== a folder renamed there, a file in it edited here
+base 1 d/ | 2 d/a=x
+there 1 e/ | 2 e/a=x
+here 1 d/ | 2 d/a=new
+> move here d to e
+> update 2 from e/a
+
+== a folder renamed there and deleted here
+base 1 d/ | 2 d/a=x
+there 1 e/ | 2 e/a=x
+here
+> make here e for 1
+> download 2 to e/a
+
+== a file moved out of a folder that is then deleted here
+base 1 d/ | 2 d/a=x
+here 2 a=x
+> move there 2 to /a
+> recycle 1 +0
+
+== a file moved into a new folder here
+base 1 a=x
+here 52 new/ | 1 new/a=x
+> make there new for new
+> move there 1 to /step0/a
+
+== a file moved into a new folder there
+base 1 a=x
+there 2 new/ | 1 new/a=x
+> make here new for 2
+> move here a to new/a
+
+== not listed any more
+base 1 a=x
+there
+> exists 1?
+
+== not listed any more, and the drive says it is gone
+base 1 a=x
+there 1 a=x !notfound
+> trash a +0 Deleted
+
+== not listed any more and deleted here
+base 1 a=x
+there
+here
+> exists 1?
+
+== held back there
+base 1 a=x
+there 1 a=x !waiting
+here
+
+== a scan that could not read everything
+base 1 a=x | 2 d/ | 3 d/b=y
+here 2 d/ !partial
+> tell Unreadable d
+
+== the top could not be read to the end
+base 1 a=x
+here 0 .=
+> tell Unreadable 
+
+== unreadable here, unchanged
+base 1 a=x
+here 1 a=x !unreadable
+
+== unreadable here, edited there
+base 1 a=x
+there 1 a=new
+here 1 a=x !unreadable
+> replace a with 1
+
+== being written here
+base 1 a=x
+here 1 a=ne !open
+
+== being written here, edited there
+base 1 a=x
+there 1 a=new
+here 1 a=ne !open
+
+== new and still open here
+here 51 a=x !open
+
+== a link took the place of a file
+base 1 a=x
+here 51 a=l !link
+> forget 1
+> tell TakenHere  (1)
+> tell Link a
+
+== another disk is mounted on a synced folder
+base 1 d/ | 2 d/a=x
+here 51 d/ !not-entered !other-disk
+> forget 1
+> forget 2
+> tell TakenHere  (1)
+> tell NotEntered d
+
+== links, sockets and their like
+here 51 l=l !link | 52 s=s !special | 53 m/ !not-entered !other-disk
+> tell Link l
+> tell NotEntered m
+> tell Special s
+
+== a package takes the name of a file here
+there 1 a=x !other
+here 51 a=x
+> tell TakenThere a
+
+== a link takes the name of a file there
+there 1 a=x
+here 51 a=l !link
+> tell TakenHere  (1)
+> tell Link a
+
+== names the drive cannot hold
+here 51 a:b=x | 52 d:/ | 53 d:/c=y | 54 bad\xff=z
+> tell LocalName a:b
+> tell LocalName bad\xff
+> tell LocalName d:
+
+== a file renamed here to a name the drive cannot hold
+base 1 a=x
+here 1 a:b=x
+> tell LocalName a:b (1)
+
+== a file renamed to such a name and edited
+base 1 a=x
+here 1 a:b=new
+> update 1 from a:b
+> tell LocalName a:b (1)
+
+== a name this system cannot hold
+there 1 lost+found/ | 2 lost+found/a=x
+> tell RemoteName  (1)
+
+== a file renamed there to a name this system cannot hold
+base 1 a=x
+there 1 lost+found=x
+> tell RemoteName a (1)
+
+== a skipped file there and here
+there 1 a.tmp=x !skipped
+here 52 b.tmp=y !skipped
+
+== a synced file is skipped now
+base 1 a=x
+there 1 a=x !skipped
+here 1 a=x !skipped
+> forget 1
+
+== a folder is excluded
+base 1 d/ | 2 d/a=x | 3 d/e/ | 4 d/e/b=y
+there 1 d/ !excluded | 2 d/a=x | 3 d/e/ | 4 d/e/b=y
+> trash d +3 Excluded
+
+== a folder is excluded with an edit still to be uploaded
+base 1 d/ | 2 d/a=x | 3 d/b=y
+there 1 d/ !excluded | 2 d/a=x | 3 d/b=y
+here 1 d/ | 2 d/a=new | 3 d/b=y
+> update 2 from d/a
+> trash d/b +0 Excluded
+
+== a folder is excluded with a file only here
+base 1 d/ | 2 d/a=x
+there 1 d/ !excluded | 2 d/a=x
+here 1 d/ | 2 d/a=x | 53 d/mine=z
+> trash d/a +0 Excluded
+> forget 1
+> tell HoldsUnsynced d (1)
+> tell InExcluded d/mine
+
+== a folder is excluded with a file edited there
+base 1 d/ | 2 d/a=x
+there 1 d/ !excluded | 2 d/a=new
+> forget 2
+> forget 1
+> tell HoldsUnsynced d (1)
+> tell InExcluded d/a (2)
+
+== an excluded folder with a file whose copy cannot be proven
+base 1 d/ | 2 d/a=described !served:served
+there 1 d/ !excluded | 2 d/a=described
+here 1 d/ | 2 d/a=served
+> forget 2
+> forget 1
+> tell HoldsUnsynced d (1)
+> tell InExcluded d/a (2)
+
+== a new folder here is named like an excluded one
+there 1 d/ !excluded | 2 d/a=x
+here 51 D/ | 52 D/b=y
+> tell LikeExcluded D
+
+== an excluded folder that is not here
+there 1 d/ !excluded | 2 d/a=x
+
+== a file served otherwise than described
+base 1 a=described !served:served
+there 1 a=described
+here 1 a=served
+
+== such a file edited here
+base 1 a=described !served:served
+there 1 a=described
+here 1 a=new
+> keep both 1 and a as a (conflict, laptop, 2026-12-22), forget 1 first
+
+== such a file edited there
+base 1 a=described !served:served
+there 1 a=described again
+here 1 a=served
+> replace a with 1
+
+== such a file deleted there
+base 1 a=described !served:served
+there 1 a=described !deleted
+here 1 a=served
+> trash a +0 Deleted
+
+== a file the drive changed right after it was sent
+base 1 a=sent
+there 1 a=altered
+here 1 a=sent
+> replace a with 1
+
+== an editor saved by renaming
+base 1 a=x
+here 51 a=new
+> update 1 from a
+
+== an editor saved by renaming and kept a backup
+base 1 a=x
+here 51 a=new | 1 a~=x
+> update 1 from a
+> upload a~ to a~
+
+== a hard link to a synced file
+base 1 a=x
+here 1 a=x | 52 b=x !inode:1
+> upload b to b
+
+== a copy of a synced file
+base 1 a=x
+here 1 a=x | 52 b=x
+> upload b to b
+
+== renamed here on a disk without birth times
+base 1 a=x !no-birth
+here 1 b=x !no-birth
+> upload b to b
+> recycle 1 +0
+
+== a folder renamed here on a disk without birth times
+base 1 d/ !no-birth | 2 d/a=x !no-birth
+here 1 e/ !no-birth | 2 e/a=x !no-birth
+> make there e for e
+> upload e/a to step0/a
+> recycle 1 +1
+
+== an item my-drive was deleting there came back here
+base 1 a=x !removing-there
+there 1 a=x !deleted
+here 1 a=x
+> forget 1
+> upload a to a
+
+== an item my-drive was deleting here was changed there
+base 1 a=x !removing-here
+there 1 a=x
+here
+> forget 1
+> download 1 to a
+
+== a name the drive forbids only at its top
+here 51 Forms/ | 52 d/ | 53 d/Forms/ | 54 d/Forms/a=x
+> make there d for d
+> make there step0/Forms for d/Forms
+> upload d/Forms/a to step1/a
+> tell LocalName Forms
+
+== a file moved to the top here, where the drive forbids its name
+base 1 d/ | 2 d/forms=x
+here 1 d/ | 2 forms=x
+> tell LocalName forms (2)
+
+== a file moved to the top there, where this system keeps its name
+base 1 d/ | 2 d/lost+found=x
+there 1 d/ | 2 lost+found=x
+> tell RemoteName d/lost+found (2)
+
+== a folder moved there into one that is, here, below it in a folder that does not sync
+base 1 e/ | 2 b/
+there 1 e/ | 2 e/b/
+here 2 b/ | 53 b/x:y/ | 1 b/x:y/e/
+> tell Blocked b (2)
+> tell LocalName b/x:y
+
+== an item my-drive was deleting there came back here, and another has its name there
+base 1 a=x !removing-there
+there 1 a=x !deleted | 2 a=new
+here 1 a=x
+> forget 1
+> keep both 2 and a as a (conflict, laptop, 2026-12-22)
+
+== two items have one place, on a disk without birth times
+base 1 b/ !no-birth | 2 b/ !no-birth !inode:1
+there 1 b/ | 2 lost+found/
+here 1 b/ !no-birth
+> forget 2
+> tell RemoteName  (2)
+
+== a swap that was cut short here, of a file saved by renaming before
+base 1 a=x !interim-here:a (moving 1) !interim-inode:51 | 2 b=y
+there 1 b=x | 2 a=y
+here 51 a (moving 1)=new | 2 b=y
+> move here b to a
+> move here a (moving 1) to b
+> update 1 from b
+
+== only the time changed here, of a file served otherwise than described
+base 1 a=described !served:served
+here 1 a=served !touched
+> record a = 1
+
+== edited here to what the drive describes, of a file served otherwise
+base 1 a=described !served:served
+there 1 a=described !deleted
+here 1 a=described
+> upload a to a, was 1
+
+== saved by renaming, and the scan could not read everything: the old file may be there
+base 1 a=x | 2 d/ | 3 d/b=y
+here 51 a=new | 2 d/ !partial
+> update 1 from a
+> tell Unreadable d
+
+== a file moved out of a folder that is then excluded
+base 1 d/ | 2 d/a=x | 3 d/b=y
+there 1 d/ !excluded | 2 d/a=x | 3 d/b=y
+here 1 d/ | 2 a=x | 3 d/b=y
+> move there 2 to /a
+> trash d +1 Excluded
+
+== a folder moved out of a folder that is then excluded
+base 1 d/ | 2 d/e/ | 3 d/e/a=x | 4 d/b=y | 5 d/e/c=z
+there 1 d/ !excluded | 2 d/e/ | 3 d/e/a=x | 4 d/b=y | 5 d/e/c=z
+here 1 d/ | 2 e/ | 3 e/a=x | 4 d/b=y
+> move there 2 to /e
+> trash d +1 Excluded
+> recycle 5 +0
+
+== a file moved out of a folder that is then excluded, and edited
+base 1 d/ | 2 d/a=x | 3 d/b=y
+there 1 d/ !excluded | 2 d/a=x | 3 d/b=y
+here 1 d/ | 2 a=new | 3 d/b=y
+> move there 2 to /a
+> update 2 from a
+> trash d +1 Excluded
+
+== a file moved into a new folder inside an excluded one
+base 1 d/ | 2 d/a=x
+there 1 d/ !excluded | 2 d/a=x
+here 1 d/ | 53 d/n/ | 2 d/n/a=x
+> trash d/n/a +0 Excluded
+> forget 1
+> tell HoldsUnsynced d (1)
+> tell InExcluded d/n
+
+== an excluded folder that was renamed here
+base 1 d/ | 2 d/a=x
+there 1 d/ !excluded | 2 d/a=x
+here 1 e/ | 2 e/a=x
+> trash e +1 Excluded
+
+== a file moved out of an excluded folder there
+base 1 d/ | 2 d/a=x
+there 1 d/ !excluded | 2 a=x
+here 1 d/ | 2 d/a=x
+> move here d/a to a
+> trash d +0 Excluded
+
+== a file moved there into an excluded folder
+base 1 a=x | 2 d/
+there 2 d/ !excluded | 1 d/a=x
+here 1 a=x
+> trash a +0 Excluded
+> forget 2
+
+== a folder moved below one that leaves it, both here
+base 1 a/ | 2 a/b/ | 3 a/f=x
+there 1 a/ | 2 b/ | 3 a/f=x
+here 2 b/ | 1 b/a/
+> move there 1 to /2/a
+> record b = 2
+> record b/a = 1
+> recycle 3 +0
+
+== a folder in one whose name this system cannot hold there, and the other way round here
+base 1 e/ | 2 b/
+there 2 b/ | 53 b/nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn/ | 1 b/nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn/e/
+here 1 e/ | 2 e/b/
+> tell RemoteName  (53)
+> tell Blocked e/b (2)
+
+== folders renamed there and moved here into one the drive cannot hold
+base 1 e/ | 2 e/s/ | 3 e/s/c=x
+there 1 c/ | 2 c/s/ | 3 c/s/c=x
+here 2 s:/ | 1 s:/e/ | 3 s:/c=x
+> tell LocalName s: (2)
+> tell Blocked s:/e (1)
+
+== a new file here, and one held back there has its name
+there 1 a=x !waiting
+here 51 a=y
+> tell TakenThere a
+
+== a new file here, and one not listed any more had its name
+there 1 a=x !unlisted
+here 51 a=y
+> exists 1?
+
+== a synced folder is too deep to be read now
+base 1 d/ | 2 d/a=x | 3 e/
+here 3 e/ | 1 e/d/ !not-entered
+> tell NotEntered e/d
+
+== a file missing here while a folder is too deep to be read
+base 1 a=x
+here 51 e/ !not-entered
+> tell NotEntered e
+
+== a file deleted here in a folder renamed to what the drive cannot hold
+base 1 d/ | 2 d/a=x
+here 1 d:x/
+> recycle 2 +0
+> tell LocalName d:x (1)
+
+== a file follows a folder that moves away under it
+base 1 d/ | 2 x/ | 3 y=x | 4 e/
+there 4 f/ | 1 e/ | 2 d/ | 3 e/y=x
+> move here e to f
+> move here y to d/y
+> move here d to e
+> move here x to d
+
+== an item my-drive was deleting is on both sides
+base 1 a=x !removing-here | 2 d/ !removing-there
+> record a = 1
+> record d = 2
+
+== a file my-drive had deleted before a crash
+base 1 a=x !removing-here | 2 b=y !removing-there | 3 c=z
+there 1 a=x !deleted | 2 b=y !deleted | 3 c=z
+here 3 c=z
+> forget 2, and count it
+> forget 1, and count it
+
+== the content differs though size and time do not
+base 1 a=ad
+here 1 a=bc
+> update 1 from a
+
+== one of two hard links was deleted here
+base 1 a=x | 2 b=x !inode:1
+here 1 b=x
+> recycle 1 +0
+
+== one of two hard links was renamed here
+base 1 a=x | 2 b=x !inode:1
+here 1 a=x | 52 c=x !inode:1
+> move there 2 to ./c
+
+== a folder here where a file was synced that a folder too deep may hold by now
+base 1 a=x
+here 51 e/ !not-entered | 52 a/
+> tell TakenThere a
+> tell NotEntered e
+
+== the same where the drive does not list the file any more
+base 1 a=x
+there
+here 51 e/ !not-entered | 52 a/
+> exists 1?
+> tell NotEntered e
+
+== another file under the name of one my-drive deleted here before a crash
+base 1 a=x !removing-here
+there 1 a=x !deleted | 2 a=y
+here 52 a=z
+> forget 1
+> keep both 2 and a as a (conflict, laptop, 2026-12-22)
+
+== a folder replaced on the drive by one that was synced elsewhere
+base 1 c/ | 2 d/
+there 1 e/ | 2 d/ !deleted
+here 2 e/
+> forget 2
+> record e = 1
+
+== an update cut short before its record, and the old content put back
+base 1 a=x !begun
+there 1 a=new
+here 1 a=x
+> keep both 1 and a as a (conflict, laptop, 2026-12-22), forget 1 first
+
+== an update cut short before it did anything
+base 1 a=x !begun
+here 1 a=new
+> update 1 from a
+
+== an update cut short, and finished on the drive
+base 1 a=x !begun
+there 1 a=new
+here 1 a=new
+> record a = 1
+
+== a folder moved here into one that was in it, and deleted there
+base 1 a/ | 2 a/b/ | 3 a/f=x
+there 1 a/ !deleted | 2 b/ | 3 a/f=x !deleted
+here 2 b/ | 1 b/a/ | 3 b/a/f=x
+> make there 2/a for b/a, was 1
+> record b = 2
+> upload b/a/f to step0/f, was 3
+
+== two items synced with one file at one place, one of them gone there
+base 1 a=x | 2 a=x !inode:1
+there 1 a=x !deleted | 2 a=x
+here 1 a=x
+> forget 1
+
+== a file moved here to the place of one that was the same file, and is gone there
+base 1 c=x | 2 a=x !inode:1
+there 1 c=x !deleted | 2 a=x
+here 1 c=x | 53 a=y
+> forget 1
+> update 2 from a
+> upload c to c
+
+== the same without birth times
+base 1 c=x !no-birth | 2 a=x !inode:1 !no-birth
+there 1 c=x !deleted | 2 a=x
+here 1 c=x !no-birth | 53 a=y !no-birth
+> forget 1
+> update 2 from a
+> upload c to c
+
+== a folder that is skipped and too deep to be read now
+base 1 d/ | 2 d/a=x
+there =
+here 1 d/ !not-entered !skipped
+> forget 1
+> forget 2
+> tell TakenHere  (1)
+
+== the same without birth times
+base 1 d/ !no-birth | 2 d/a=x !no-birth
+there =
+here 1 d/ !not-entered !skipped !no-birth
+> forget 1
+> forget 2
+> tell TakenHere  (1)
+
+== a folder too deep to be read that moved into a skipped one
+base 1 d/ | 2 d/a=x | 3 d/e/ | 4 d/e/b=y
+there =
+here 51 s/ !skipped | 1 s/d/ !not-entered !skipped
+> forget 1
+> forget 2
+> forget 3
+> forget 4
+> make here d for 1
+> make here d/e for 3
+> download 2 to d/a
+> download 4 to d/e/b
+
+== a renaming here that began when the file was another
+base 1 a=x !interim-here:t !interim-inode:77 !no-birth | 2 t=x !inode:1 !no-birth
+there 1 a=x | 2 t=x
+here 1 t=x !no-birth
+> forget 1
+> download 1 to a
+
+== a file moved here without birth times, whose item may be gone there
+base 1 a=x !no-birth
+there 2 b=x
+here 1 b=x !no-birth
+> forget 1
+> record b = 2
+
+== the same with an item that waits
+base 1 a=x !no-birth
+there 1 a=x !waiting
+here 1 b=x !no-birth
+> forget 1
+> upload b to b

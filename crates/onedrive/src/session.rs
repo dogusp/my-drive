@@ -13,8 +13,9 @@ use crate::error::Error;
 use crate::guid::{PERSONAL_ACCOUNTS_TENANT, TenantId};
 use crate::http::Throttle;
 use crate::identity::{AccountIdentity, AccountKind};
-use crate::oauth::{IdClaims, OAuthClient, TokenSet};
+use crate::oauth::{IdClaims, OAuthClient, TokenAnswer, TokenSet};
 use crate::secret::{AccessToken, RefreshToken};
+use crate::sharepoint::{self, HostTokens, Refusal, UploadProblem};
 
 /// The most parts of files one account uploads at a time.
 const MAX_CONCURRENT_UPLOADS: usize = 4;
@@ -82,6 +83,8 @@ struct Tokens {
     refresh: RefreshToken,
     /// Counts refreshes, so a `401` for an old access token does not refresh twice.
     generation: u64,
+    /// `SharePoint`'s tokens for uploads: in memory only, and gone with the session.
+    sharepoint: HostTokens,
     /// The terminal error that stopped this session, returned again on every call.
     stopped: Option<Error>,
 }
@@ -109,6 +112,7 @@ impl Session {
                 access: Some((tokens.access_token, tokens.refresh_at)),
                 refresh: tokens.refresh_token,
                 generation: 0,
+                sharepoint: HostTokens::default(),
                 stopped: None,
             },
             on_rotate,
@@ -153,6 +157,7 @@ impl Session {
                 access: None,
                 refresh: refresh_token,
                 generation: 0,
+                sharepoint: HostTokens::default(),
                 stopped: None,
             },
             on_rotate,
@@ -204,13 +209,15 @@ impl Session {
     }
 
     /// Refreshes now, whatever the access token's age: checks that the sign-in still works
-    /// (DESIGN §5.4, `CheckNow`).
+    /// (DESIGN §5.4, `CheckNow`). An upload permission that was refused is asked for again by
+    /// the next upload that needs it.
     ///
     /// # Errors
     ///
     /// As [`access_token`](Self::access_token).
     pub async fn refresh_now(&self) -> Result<(), Error> {
         let mut tokens = self.inner.tokens.lock().await;
+        tokens.sharepoint.forget_refusals();
         self.refresh_locked(&mut tokens).await
     }
 
@@ -257,12 +264,65 @@ impl Session {
         &self.inner.expected
     }
 
-    async fn refresh_locked(&self, tokens: &mut Tokens) -> Result<(), Error> {
-        if let Some(stopped) = &tokens.stopped {
-            return Err(stopped
-                .replay()
-                .unwrap_or(Error::SignInAgain { details: None }));
+    /// An access token for uploads to `host`, and its generation: got with the account's refresh
+    /// token the first time, and again before it expires.
+    ///
+    /// `host` is a `SharePoint` host ([`sharepoint::token_host`]), and the token is for it alone.
+    /// Being refused ([`Error::UploadPermission`]) changes nothing for the rest of the account. Where
+    /// the answer could mean that the whole sign-in ended, a refresh for Graph decides.
+    pub(crate) async fn sharepoint_token(&self, host: &str) -> Result<(AccessToken, u64), Error> {
+        let mut tokens = self.inner.tokens.lock().await;
+        tokens.still_good()?;
+        if let Some(known) = tokens.sharepoint.get(host, Instant::now()) {
+            return known;
         }
+        tracing::debug!("getting an access token for uploads to SharePoint");
+        let throttle = &self.inner.token_throttle;
+        let asked = self
+            .inner
+            .oauth
+            .sharepoint_token(&tokens.refresh, throttle, host)
+            .await;
+        let (problem, details) = match asked {
+            Ok(Ok(answer)) => {
+                let grants_all = answer.grants_all;
+                let (token, refresh_at) = self.accept(&mut tokens, answer)?;
+                if grants_all {
+                    let generation = tokens.sharepoint.keep(host, token.clone(), refresh_at);
+                    return Ok((token, generation));
+                }
+                (UploadProblem::ConsentMissing, None)
+            }
+            Err(error) => return Err(error),
+            Ok(Err(details)) => {
+                let details = Box::new(details);
+                match sharepoint::classify(&details) {
+                    Refusal::ForNow => return Err(Error::Provider { details }),
+                    Refusal::Problem(problem) => (problem, Some(details)),
+                    Refusal::PerhapsAll(problem) => {
+                        self.refresh_locked(&mut tokens).await?;
+                        (problem, Some(details))
+                    }
+                }
+            }
+        };
+        let error = Error::UploadPermission { problem, details };
+        tracing::warn!(
+            code = error.code(),
+            "no access token for uploads to SharePoint"
+        );
+        tokens.sharepoint.refuse(host, &error, Instant::now());
+        Err(error)
+    }
+
+    /// `host` refused its token of `generation`: the next upload gets another one.
+    pub(crate) async fn sharepoint_rejected(&self, host: &str, generation: u64) {
+        let mut tokens = self.inner.tokens.lock().await;
+        tokens.sharepoint.rejected(host, generation);
+    }
+
+    async fn refresh_locked(&self, tokens: &mut Tokens) -> Result<(), Error> {
+        tokens.still_good()?;
         tracing::debug!("refreshing the access token");
         let answer = match self
             .inner
@@ -282,6 +342,19 @@ impl Session {
                 return Err(failure.error);
             }
         };
+        tokens.access = Some(self.accept(tokens, answer)?);
+        tokens.generation += 1;
+        Ok(())
+    }
+
+    /// Takes over what the token endpoint gave for the refresh token, whatever it was asked for:
+    /// checks that it names the account, and hands over a rotated refresh token before anything
+    /// uses it. The access token is the caller's to keep.
+    fn accept(
+        &self,
+        tokens: &mut Tokens,
+        answer: TokenAnswer,
+    ) -> Result<(AccessToken, Instant), Error> {
         if let Some(claims) = &answer.id_claims
             && !names_the_account(claims, &self.inner.expected)
         {
@@ -294,9 +367,7 @@ impl Session {
             (self.inner.on_rotate)(&rotated);
             tokens.refresh = rotated;
         }
-        tokens.access = Some((answer.access_token, answer.refresh_at));
-        tokens.generation += 1;
-        Ok(())
+        Ok((answer.access_token, answer.refresh_at))
     }
 
     fn stop(tokens: &mut Tokens, error: &Error) {
@@ -307,6 +378,19 @@ impl Session {
                 .unwrap_or(Error::SignInAgain { details: None }),
         );
         tokens.access = None;
+        tokens.sharepoint.clear();
+    }
+}
+
+impl Tokens {
+    /// The error that stopped the session, if one did.
+    fn still_good(&self) -> Result<(), Error> {
+        match &self.stopped {
+            None => Ok(()),
+            Some(stopped) => Err(stopped
+                .replay()
+                .unwrap_or(Error::SignInAgain { details: None })),
+        }
     }
 }
 

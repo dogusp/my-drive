@@ -13,6 +13,10 @@
 //! connection it was checked on: unique names are never reused on a bus, so the check runs again
 //! only when the name changes owner, or after a failure.
 //!
+//! While the daemon runs and its owner is checked, the link publishes a [`Session`]: the client
+//! the account screens ([`crate::accounts`]) call the daemon through. It is withdrawn as soon as
+//! that stops being true, so nothing is ever sent to an owner that was not checked.
+//!
 //! Work whose answer the machine no longer awaits (a read made before the daemon changed, a
 //! connection from before **Try again**) is aborted, so it neither keeps a call open on the bus
 //! nor leaves a connection behind.
@@ -36,7 +40,7 @@ use my_drive_ipc::{
 };
 use tokio::{
     runtime::Handle,
-    sync::mpsc,
+    sync::{mpsc, watch},
     task::{AbortHandle, JoinHandle, JoinSet},
 };
 use tracing::{debug, info, warn};
@@ -81,10 +85,64 @@ pub enum Bus {
 }
 
 /// A request from the window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Command {
     /// **Start again** or **Try again**.
     StartAgain,
+    /// A call through the session with this number got no answer.
+    SessionFailed(u64, Problem),
+}
+
+/// The daemon, running and checked: what the account screens call it through.
+#[derive(Debug, Clone)]
+pub struct Session {
+    /// Counts the sessions of a link, so a failure told late is not taken for one of the next.
+    number: u64,
+    client: DaemonClient,
+    version: String,
+    commands: mpsc::WeakUnboundedSender<Command>,
+}
+
+impl Session {
+    /// The client, pinned to the owner that was checked.
+    #[must_use]
+    pub fn client(&self) -> &DaemonClient {
+        &self.client
+    }
+
+    /// The daemon's version, as it sent it.
+    #[must_use]
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// A call through this session failed without an answer from the daemon: the window shows
+    /// "isn't answering", with the reason (DESIGN §4.5), unless the session has ended.
+    pub fn failed(&self, error: &my_drive_ipc::Error) {
+        self.no_answer(call_problem(error));
+    }
+
+    /// A call through this session was not answered in time.
+    pub fn timed_out(&self) {
+        self.no_answer(Problem::NoAnswer);
+    }
+
+    fn no_answer(&self, problem: Problem) {
+        if let Some(commands) = self.commands.upgrade() {
+            // The link is gone when this fails, and its window with it.
+            let _ = commands.send(Command::SessionFailed(self.number, problem));
+        }
+    }
+}
+
+/// Where a [`Link`] publishes its [`Session`]; `None` while the daemon cannot be called.
+pub type Sessions = watch::Sender<Option<Session>>;
+
+/// The sessions of the window's own link, for its account screens: QML creates both, so
+/// neither can be handed to the other. One window per process.
+pub fn window_sessions() -> &'static Sessions {
+    static SESSIONS: OnceLock<Sessions> = OnceLock::new();
+    SESSIONS.get_or_init(|| watch::Sender::new(None))
 }
 
 /// The running link. Dropping it stops it, and every call it has under way.
@@ -116,8 +174,36 @@ impl Link {
     where
         F: Fn(Status) + Send + 'static,
     {
+        let sessions = Sessions::new(None);
+        Self::spawn_publishing(runtime, bus, check, timeouts, sessions, report)
+    }
+
+    /// [`Link::spawn_with`], publishing the daemon's [`Session`] to `sessions`.
+    pub fn spawn_publishing<F>(
+        runtime: &Handle,
+        bus: Bus,
+        check: OwnerCheck,
+        timeouts: Timeouts,
+        sessions: Sessions,
+        report: F,
+    ) -> Self
+    where
+        F: Fn(Status) + Send + 'static,
+    {
         let (commands, received) = mpsc::unbounded_channel();
-        let task = runtime.spawn(run(bus, Arc::new(check), timeouts, received, report));
+        let publisher = Publisher {
+            sessions,
+            commands: commands.downgrade(),
+            number: 0,
+        };
+        let task = runtime.spawn(run(
+            bus,
+            Arc::new(check),
+            timeouts,
+            received,
+            publisher,
+            report,
+        ));
         Self { commands, task }
     }
 
@@ -153,9 +239,48 @@ enum Done {
     Read {
         request: u64,
         checked: Option<CheckedOwner>,
-        result: Result<String, ReadFailure>,
+        result: Result<(String, DaemonClient), ReadFailure>,
     },
     Input(Input),
+}
+
+/// Publishes the link's [`Session`], and withdraws it, also when the link is dropped.
+struct Publisher {
+    sessions: Sessions,
+    commands: mpsc::WeakUnboundedSender<Command>,
+    number: u64,
+}
+
+impl Publisher {
+    /// A session with a daemon that has just been checked and has answered.
+    fn open(&mut self, version: String, client: DaemonClient) {
+        self.number += 1;
+        self.sessions.send_replace(Some(Session {
+            number: self.number,
+            client,
+            version,
+            commands: self.commands.clone(),
+        }));
+    }
+
+    fn close(&self) {
+        self.sessions
+            .send_if_modified(|session| session.take().is_some());
+    }
+
+    /// Whether session `number` is the open one.
+    fn is_open(&self, number: u64) -> bool {
+        self.sessions
+            .borrow()
+            .as_ref()
+            .is_some_and(|session| session.number == number)
+    }
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 /// The work under way, by the request it answers, so superseded work can be aborted.
@@ -202,6 +327,7 @@ async fn run<F>(
     check: Arc<OwnerCheck>,
     timeouts: Timeouts,
     mut commands: mpsc::UnboundedReceiver<Command>,
+    mut publisher: Publisher,
     report: F,
 ) where
     F: Fn(Status) + Send + 'static,
@@ -230,9 +356,15 @@ async fn run<F>(
     );
 
     loop {
+        // The client of a read that still counts, for the session it opens.
+        let mut answered = None;
         let input = tokio::select! {
             command = commands.recv() => match command {
                 Some(Command::StartAgain) => Input::StartRequested,
+                Some(Command::SessionFailed(number, problem)) if publisher.is_open(number) => {
+                    Input::CallFailed(problem)
+                }
+                Some(Command::SessionFailed(..)) => continue,
                 // The link was dropped; the task is being aborted anyway.
                 None => return,
             },
@@ -251,9 +383,16 @@ async fn run<F>(
                 }
                 Ok(Done::Read { request, checked: owner, result }) => {
                     // Only the awaited read is about the current connection and owner.
-                    if machine.outstanding().read == Some(request) {
+                    let awaited = machine.outstanding().read == Some(request);
+                    if awaited {
                         checked = owner;
                     }
+                    let result = result.map(|(version, client)| {
+                        if awaited {
+                            answered = Some((version.clone(), client));
+                        }
+                        version
+                    });
                     Input::VersionRead { request, result }
                 }
                 Ok(Done::Input(input)) => input,
@@ -275,9 +414,19 @@ async fn run<F>(
         debug!(?input, "connection input");
         let before = machine.status().clone();
         let effects = machine.handle(input);
+        // Withdrawn before the window is told, opened after: the account screens never call a
+        // daemon the window does not show as running.
+        if machine.status().phase != Phase::Running {
+            publisher.close();
+        }
         if machine.status() != &before {
             info!(phase = ?machine.status().phase, "daemon status changed");
             report(machine.status().clone());
+        }
+        if machine.status().phase == Phase::Running
+            && let Some((version, client)) = answered
+        {
+            publisher.open(version, client);
         }
         under_way.keep_only(machine.outstanding());
         start(
@@ -449,7 +598,10 @@ async fn check_and_read(
     check: &OwnerCheck,
     known: Option<&CheckedOwner>,
     timeout: Duration,
-) -> (Option<CheckedOwner>, Result<String, ReadFailure>) {
+) -> (
+    Option<CheckedOwner>,
+    Result<(String, DaemonClient), ReadFailure>,
+) {
     let owner = match check.check(connection, known).await {
         Ok(owner) => owner,
         Err(OwnerError::NotRunning) => return (None, Err(ReadFailure::NotRunning)),
@@ -467,7 +619,7 @@ async fn check_and_read(
         Err(error) => return (None, Err(ReadFailure::Failed(call_problem(&error)))),
     };
     match tokio::time::timeout(timeout, client.version()).await {
-        Ok(Ok(version)) => (Some(owner), Ok(version)),
+        Ok(Ok(version)) => (Some(owner), Ok((version, client))),
         Ok(Err(my_drive_ipc::Error::NotRunning)) => (None, Err(ReadFailure::NotRunning)),
         Ok(Err(error)) => {
             warn!(error = %chain(&error), "reading the daemon's version failed");

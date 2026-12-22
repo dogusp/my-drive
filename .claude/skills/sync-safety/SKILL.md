@@ -18,8 +18,9 @@ description: The invariants of my-drive's sync engine and how to prove a change 
 4. **Identity by id.** Remote items by provider id, local files by (file system id, inode, birth
    time) as ARCHITECTURE §6 says; renames and moves are renames and moves, and an editor's save by
    rename is an edit.
-5. **Mass changes stop.** A plan deleting or moving more than the safety threshold, or a side that
-   suddenly looks empty, pauses and asks the user instead of acting.
+5. **Mass changes stop.** A plan deleting more than the safety threshold (deletions not proven yet
+   count), or a side that suddenly looks empty, pauses and asks the user instead of acting. Moves do
+   not count: they lose nothing (ARCHITECTURE §6).
 6. **Atomic and resumable.** Downloads land in a temporary file and are renamed after the hash
    matches; every plan step is recorded before it runs; a crash at any point resumes or rolls back.
 7. **Convergence.** With no new changes, a second sync cycle plans nothing.

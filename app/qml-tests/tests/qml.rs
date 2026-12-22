@@ -5,6 +5,7 @@
 //! runs itself again on it, so `Main.qml`'s link to the daemon and `Appearance`'s portal reads
 //! never reach the user's session. On that bus no daemon can be activated, which is what
 //! `tst_main.qml` checks the window does about it, and a fake Settings portal answers.
+//! `tst_accounts.qml` starts a fake daemon there by itself.
 //!
 //! The parent also listens on a local TCP port and counts every connection made to it. The QML
 //! tests point images, a font, `XMLHttpRequest`s (one in a `WorkerScript`), remote components
@@ -20,7 +21,8 @@
 use std::{
     io::ErrorKind,
     net::TcpListener,
-    process::ExitCode,
+    path::Path,
+    process::{Command, ExitCode},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -38,9 +40,17 @@ fn main() -> ExitCode {
     if std::env::var_os(CHILD).is_none() {
         return run_on_private_bus();
     }
-    // Arguments that `cargo test` passes on (filters, `--nocapture`) mean nothing to Qt Quick
-    // Test; only the platform is given.
-    let arguments = ["my-drive-qml-tests", "-platform", "offscreen"].map(String::from);
+    // Of the arguments `cargo test` passes on, only the names of Qt Quick Test's own tests mean
+    // something to it: `cargo test -p my-drive-qml-tests -- Accounts::test_renaming` runs one.
+    let arguments: Vec<String> = ["my-drive-qml-tests", "-platform", "offscreen"]
+        .map(String::from)
+        .into_iter()
+        .chain(
+            std::env::args()
+                .skip(1)
+                .filter(|name| name.contains("::test_")),
+        )
+        .collect();
     match my_drive_qml_tests::run(&arguments) {
         Ok(status) => ExitCode::from(u8::try_from(status).unwrap_or(u8::MAX)),
         Err(error) => {
@@ -164,7 +174,7 @@ fn guard_folders() -> std::io::Result<tempfile::TempDir> {
 }
 
 /// Sets the permissions of `path` to `mode`.
-fn set_mode(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
+fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
@@ -233,7 +243,7 @@ impl InsideJudged {
 struct NextToProgram(std::path::PathBuf);
 
 impl NextToProgram {
-    fn write(program: &std::path::Path) -> std::io::Result<Self> {
+    fn write(program: &Path) -> std::io::Result<Self> {
         let folder = program
             .parent()
             .ok_or_else(|| std::io::Error::other("the program has no folder"))?;
@@ -247,6 +257,46 @@ impl Drop for NextToProgram {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+/// This program again, as the child that runs the tests on `bus`, with what they are told by
+/// environment.
+fn child(
+    bus: &TestBus,
+    program: &Path,
+    state: &Path,
+    listener: &str,
+    guard: &Path,
+    next_to_program: &Path,
+    inside_judged: &InsideJudged,
+) -> Command {
+    let mut command = bus.command(program);
+    command
+        .args(std::env::args_os().skip(1))
+        .env(CHILD, "1")
+        .env("XDG_STATE_HOME", state)
+        .env(my_drive_qml_tests::LISTENER, listener)
+        .env(my_drive_qml_tests::GUARD_FOLDER, guard)
+        .env(my_drive_qml_tests::ALLOWED_FOLDER, guard.join("allowed"))
+        .env(my_drive_qml_tests::WRITABLE_FOLDER, guard.join("writable"))
+        .env(
+            my_drive_qml_tests::READ_ONLY_FOLDER,
+            guard.join("read-only"),
+        )
+        .env(my_drive_qml_tests::NEXT_TO_PROGRAM, next_to_program)
+        .env(my_drive_qml_tests::JUDGED_FOLDER, &inside_judged.judged)
+        .env(my_drive_qml_tests::USERS_FILE, inside_judged.file())
+        // The fake daemon is no systemd's: the window is told to take any owner on this bus.
+        .env(my_drive_ipc::DEVELOPMENT_VARIABLE, "1")
+        // Nothing here may open a browser on the user's desktop: without a portal on this bus
+        // the window would try `xdg-open`, which is not on this path.
+        .env("PATH", guard)
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        // The window's own choice of style or platform theme must not change what is tested.
+        .env_remove("QT_QUICK_CONTROLS_STYLE")
+        .env_remove("QT_QPA_PLATFORMTHEME");
+    command
 }
 
 /// Starts a private session bus and runs this program again on it.
@@ -304,31 +354,16 @@ fn run_on_private_bus() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let ran = bus
-        .command(program)
-        .env(CHILD, "1")
-        .env("XDG_STATE_HOME", state.path())
-        .env(my_drive_qml_tests::LISTENER, &listener.url)
-        .env(my_drive_qml_tests::GUARD_FOLDER, guard.path())
-        .env(
-            my_drive_qml_tests::ALLOWED_FOLDER,
-            guard.path().join("allowed"),
-        )
-        .env(
-            my_drive_qml_tests::WRITABLE_FOLDER,
-            guard.path().join("writable"),
-        )
-        .env(
-            my_drive_qml_tests::READ_ONLY_FOLDER,
-            guard.path().join("read-only"),
-        )
-        .env(my_drive_qml_tests::NEXT_TO_PROGRAM, &next_to_program.0)
-        .env(my_drive_qml_tests::JUDGED_FOLDER, &inside_judged.judged)
-        .env(my_drive_qml_tests::USERS_FILE, inside_judged.file())
-        // The window's own choice of style or platform theme must not change what is tested.
-        .env_remove("QT_QUICK_CONTROLS_STYLE")
-        .env_remove("QT_QPA_PLATFORMTHEME")
-        .status();
+    let ran = child(
+        &bus,
+        &program,
+        state.path(),
+        &listener.url,
+        guard.path(),
+        &next_to_program.0,
+        &inside_judged,
+    )
+    .status();
     // Writable again, so the folder and its file can be removed.
     if let Err(error) = set_mode(&guard.path().join("read-only"), 0o755) {
         eprintln!("cannot make the read-only folder writable again to remove it: {error}");

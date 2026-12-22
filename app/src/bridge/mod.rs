@@ -1,5 +1,6 @@
 //! The cxx-qt bridge: the `QObject`s QML sees, each a thin layer over a Rust type.
 //!
+//! - `Accounts` (`accounts`): the account screens, for `Workspace.qml` and its pages.
 //! - `DaemonStatus` (`daemon_status`): the window's link to the daemon, for `Main.qml`.
 //! - `Appearance` (`appearance`): light or dark, contrast, motion and text scale, for `Theme`.
 //! - `IconSet` (`icon_set`): the bundled icons' path data, for the `Icon` control.
@@ -29,8 +30,10 @@
     reason = "cxx-qt generates `pub` items and needs the Rust structs `pub`; the module is private"
 )]
 
+pub(crate) mod accounts;
 pub(crate) mod appearance;
 pub(crate) mod daemon_status;
+mod desktop;
 pub mod disk_caches;
 pub(crate) mod icon_set;
 pub mod network_guard;

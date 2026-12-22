@@ -29,6 +29,7 @@ use crate::secret::{
     AccessToken, AuthorizationCode, DeviceCode, PkceVerifier, RefreshToken, State, form_body,
     zeroizing_bytes,
 };
+use crate::sharepoint;
 
 /// The scopes every sign-in asks for: `openid` (the ID token, whose `tid` tells personal from
 /// work and school accounts and names the organisation's tenant), `profile` (the ID token's
@@ -121,6 +122,26 @@ impl OAuthClient {
         endpoints: crate::endpoints::TestEndpoints,
     ) -> Result<Self, Error> {
         Self::with_endpoints(client_id, endpoints.into_endpoints()?)
+    }
+
+    /// As [`for_tests`](Self::for_tests), with `address` (plain HTTP on loopback) standing for the
+    /// `SharePoint` host named `host`: what is sent there, a token included, goes to `address`.
+    ///
+    /// # Errors
+    ///
+    /// As [`for_tests`](Self::for_tests).
+    #[cfg(feature = "test-endpoints")]
+    #[doc(hidden)]
+    pub fn for_tests_with_sharepoint(
+        client_id: ClientId,
+        endpoints: crate::endpoints::TestEndpoints,
+        address: &str,
+        host: &str,
+    ) -> Result<Self, Error> {
+        let address = crate::endpoints::TestEndpoints::loopback_base(address)?;
+        let mut endpoints = endpoints.into_endpoints()?;
+        endpoints.sharepoint = Some((address, host.to_owned()));
+        Self::with_endpoints(client_id, endpoints)
     }
 
     fn with_endpoints(client_id: ClientId, endpoints: Endpoints) -> Result<Self, Error> {
@@ -260,6 +281,7 @@ impl OAuthClient {
                     ("scope", SCOPES),
                 ],
                 throttle,
+                Resource::Graph,
             )
             .await?;
         match answer {
@@ -291,6 +313,7 @@ impl OAuthClient {
                     ("scope", SCOPES),
                 ],
                 throttle,
+                Resource::Graph,
             )
             .await;
         match answer {
@@ -311,12 +334,36 @@ impl OAuthClient {
         }
     }
 
+    /// A token for uploads to `host`, a `SharePoint` host, from the account's refresh token, through
+    /// the account's own `throttle`. As with [`refresh`](Self::refresh), a refresh token in the
+    /// answer replaces the old one. `Ok(Err(_))` is Microsoft's refusal.
+    pub(crate) async fn sharepoint_token(
+        &self,
+        refresh_token: &RefreshToken,
+        throttle: &Throttle,
+        host: &str,
+    ) -> Result<Result<TokenAnswer, ProviderDetails>, Error> {
+        let client_id = self.inner.client_id.to_string();
+        self.token_request(
+            &[
+                ("client_id", &client_id),
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token.expose_secret()),
+                ("scope", &sharepoint::scopes(host)),
+            ],
+            throttle,
+            Resource::SharePoint(host),
+        )
+        .await
+    }
+
     /// One `POST` to the token endpoint: the tokens, or Microsoft's OAuth error as data, without
     /// the secrets that were sent.
     async fn token_request(
         &self,
         form: &[(&str, &str)],
         throttle: &Throttle,
+        resource: Resource<'_>,
     ) -> Result<Result<TokenAnswer, ProviderDetails>, Error> {
         let body = form_body(form);
         let response = self
@@ -325,7 +372,7 @@ impl OAuthClient {
         let status = response.status();
         let body = http::read_body(response).await?;
         if status.is_success() {
-            return parse_token_response(&body, &self.inner.client_id).map(Ok);
+            return parse_token_response(&body, &self.inner.client_id, resource).map(Ok);
         }
         let secrets: Vec<&str> = form
             .iter()
@@ -597,7 +644,7 @@ impl DeviceSignIn {
                 ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
                 ("device_code", device_code.expose_secret()),
             ];
-            let poll = oauth.token_request(&form, &throttle);
+            let poll = oauth.token_request(&form, &throttle, Resource::Graph);
             let answer = tokio::select! {
                 answer = poll => answer,
                 () = waiter.cancelled() => return Err(Error::Aborted),
@@ -676,6 +723,9 @@ pub(crate) struct TokenAnswer {
     pub(crate) refresh_token: Option<RefreshToken>,
     pub(crate) refresh_at: Instant,
     pub(crate) id_claims: Option<IdClaims>,
+    /// Whether the access token opens what it was asked for. For Graph always: an answer without
+    /// is an error. A `SharePoint` one without still brings the account's next refresh token.
+    pub(crate) grants_all: bool,
 }
 
 impl TokenAnswer {
@@ -734,11 +784,40 @@ struct RawTokenResponse {
     id_token: Option<SecretString>,
 }
 
+/// What an access token is for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Resource<'a> {
+    /// Microsoft Graph.
+    Graph,
+    /// Uploads to this `SharePoint` host.
+    SharePoint(&'a str),
+}
+
+impl Resource<'_> {
+    /// What my-drive needs there and `scope`, the scopes granted, does not have.
+    fn missing(self, scope: &str) -> Vec<&'static str> {
+        let required: &[&'static str] = match self {
+            Self::Graph => REQUIRED_SCOPES,
+            Self::SharePoint(_) => &[sharepoint::PERMISSION],
+        };
+        let is = |granted: &str, required: &str| match self {
+            Self::Graph => scope_is(granted, required),
+            Self::SharePoint(host) => sharepoint::grants(granted, host),
+        };
+        required
+            .iter()
+            .copied()
+            .filter(|required| !scope.split_ascii_whitespace().any(|one| is(one, required)))
+            .collect()
+    }
+}
+
 /// Parses a token endpoint success answer: a `Bearer` token, its lifetime, the scopes granted
-/// (every one my-drive needs), the refresh token and the ID token's claims.
+/// (every one my-drive needs of `resource`), the refresh token and the ID token's claims.
 pub(crate) fn parse_token_response(
     body: &[u8],
     client_id: &ClientId,
+    resource: Resource<'_>,
 ) -> Result<TokenAnswer, Error> {
     let invalid = |reason| Error::InvalidResponse { reason };
     let raw: RawTokenResponse =
@@ -749,19 +828,10 @@ pub(crate) fn parse_token_response(
     if raw.access_token.expose_secret().is_empty() {
         return Err(invalid("the access token is empty"));
     }
-    if let Some(scope) = &raw.scope {
-        let missing: Vec<&'static str> = REQUIRED_SCOPES
-            .iter()
-            .copied()
-            .filter(|required| {
-                !scope
-                    .split_ascii_whitespace()
-                    .any(|granted| scope_is(granted, required))
-            })
-            .collect();
-        if !missing.is_empty() {
-            return Err(Error::PermissionsNotGranted { missing });
-        }
+    let missing = (raw.scope.as_deref()).map_or_else(Vec::new, |scope| resource.missing(scope));
+    let grants_all = missing.is_empty();
+    if !grants_all && matches!(resource, Resource::Graph) {
+        return Err(Error::PermissionsNotGranted { missing });
     }
     let lifetime = Duration::from_secs(
         raw.expires_in
@@ -783,6 +853,7 @@ pub(crate) fn parse_token_response(
             .map(RefreshToken::from_secret),
         refresh_at: Instant::now() + lifetime.saturating_sub(margin),
         id_claims,
+        grants_all,
     })
 }
 
@@ -1061,23 +1132,40 @@ mod tests {
             "refresh_token": "fake-refresh",
             "id_token": id,
         });
-        let answer = parse_token_response(body.to_string().as_bytes(), &BUILTIN_CLIENT_ID).unwrap();
+        let answer = parse_token_response(
+            body.to_string().as_bytes(),
+            &BUILTIN_CLIENT_ID,
+            Resource::Graph,
+        )
+        .unwrap();
         assert_eq!(answer.access_token.expose_secret(), "fake-access");
         assert!(answer.refresh_at > Instant::now() + Duration::from_secs(3000));
 
         let mut fewer = body.clone();
         fewer["scope"] = "User.Read openid".into();
         assert!(matches!(
-            parse_token_response(fewer.to_string().as_bytes(), &BUILTIN_CLIENT_ID),
+            parse_token_response(fewer.to_string().as_bytes(), &BUILTIN_CLIENT_ID, Resource::Graph),
             Err(Error::PermissionsNotGranted { missing }) if missing == vec!["Files.ReadWrite.All"]
         ));
         let mut mac = body.clone();
         mac["token_type"] = "MAC".into();
-        assert!(parse_token_response(mac.to_string().as_bytes(), &BUILTIN_CLIENT_ID).is_err());
+        assert!(
+            parse_token_response(
+                mac.to_string().as_bytes(),
+                &BUILTIN_CLIENT_ID,
+                Resource::Graph
+            )
+            .is_err()
+        );
         let mut text_lifetime = body;
         text_lifetime["expires_in"] = "3599".into();
         assert!(
-            parse_token_response(text_lifetime.to_string().as_bytes(), &BUILTIN_CLIENT_ID).is_ok()
+            parse_token_response(
+                text_lifetime.to_string().as_bytes(),
+                &BUILTIN_CLIENT_ID,
+                Resource::Graph
+            )
+            .is_ok()
         );
     }
 
@@ -1165,7 +1253,7 @@ mod tests {
     proptest! {
         #[test]
         fn token_parsing_never_panics(body in proptest::collection::vec(any::<u8>(), 0..512)) {
-            let _ = parse_token_response(&body, &BUILTIN_CLIENT_ID);
+            let _ = parse_token_response(&body, &BUILTIN_CLIENT_ID, Resource::Graph);
             let _ = parse_device_code_response(&body);
         }
 

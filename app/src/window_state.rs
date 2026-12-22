@@ -73,8 +73,7 @@ pub struct WindowState {
     pub size: Size,
     /// Whether the window was maximised.
     pub maximized: bool,
-    /// The id of the account shown last, an opaque id (never an address). Kept as it was read;
-    /// the account pages that set it come later (DESIGN §15.2).
+    /// The id of the account shown last, an opaque id (never an address).
     pub account: Option<String>,
 }
 
@@ -561,6 +560,28 @@ pub fn report(width: i32, height: i32, visibility: Visibility) {
     }
 }
 
+/// The window shows the account `account` now (none after the last one was signed out of): the
+/// one it opens with next time. An id [`is_account_id`] refuses is never written.
+pub fn show_account(account: Option<String>) {
+    if let Some(tracker) = CURRENT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_mut()
+    {
+        tracker.state.account = account;
+    }
+}
+
+/// The account remembered with the open window, once [`begin`] has read it.
+#[must_use]
+pub fn remembered_account() -> Option<String> {
+    CURRENT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .and_then(|tracker| tracker.state.account.clone())
+}
+
 /// When the window has closed: writes what [`begin`] and [`report`] followed, if a window was
 /// restored, to the state [`home`]. A failure is logged; nothing else happens.
 pub fn save_current() {
@@ -627,6 +648,30 @@ mod tests {
         // A table where a value was expected; a key inside a table is not the top-level one.
         assert_eq!(parse(b"height = 700\n[width]\nx = 1").size, size(820, 700));
         assert_eq!(parse(b"[window]\nheight = 700").size, DEFAULT_SIZE);
+    }
+
+    /// The one test of the process-wide window: the account goes in and out through it.
+    #[test]
+    fn the_account_shown_last_is_kept_with_the_open_window() {
+        assert_eq!(remembered_account(), None, "no window is open");
+        show_account(Some("before".to_owned()));
+        assert_eq!(remembered_account(), None, "nothing to keep it with");
+
+        let remembered = WindowState {
+            account: Some("first".to_owned()),
+            ..WindowState::default()
+        };
+        begin(remembered, DEFAULT_SIZE);
+        assert_eq!(remembered_account().as_deref(), Some("first"));
+        show_account(Some("second".to_owned()));
+        assert_eq!(remembered_account().as_deref(), Some("second"));
+        let state = CURRENT.lock().unwrap().as_ref().unwrap().state();
+        assert_eq!(state.account.as_deref(), Some("second"));
+        assert_eq!(state.size, DEFAULT_SIZE, "nothing else changed");
+        // The last account was signed out of.
+        show_account(None);
+        assert_eq!(remembered_account(), None);
+        *CURRENT.lock().unwrap() = None;
     }
 
     #[test]

@@ -8,7 +8,9 @@ import io.github.dogusp.MyDrive
 FocusScope {
     id: page
 
-    required property string iconName
+    property string iconName
+    // An image in place of the circle and its icon.
+    property url picture
     // One of Theme.Tone.
     property int tone: Theme.Accent
     required property string title
@@ -20,7 +22,7 @@ FocusScope {
 
     // What the page adds under its text (buttons, a card), each centred with
     // `Layout.alignment: Qt.AlignHCenter`.
-    default property alias content: column.data
+    default property alias content: scroller.content
 
     Accessible.role: Accessible.Pane
     Accessible.name: title
@@ -49,84 +51,61 @@ FocusScope {
     onDetailChanged: if (shown) Qt.callLater(page.announce)
     onBusyChanged: if (shown && !busy) Qt.callLater(page.announce)
 
-    // The item with keyboard focus, when it is on this page.
-    readonly property Item focusedItem: {
-        for (let item = Window.activeFocusItem; item; item = item.parent) {
-            if (item === column)
-                return Window.activeFocusItem
-        }
-        return null
+    function scrollPage(direction) {
+        scroller.scrollPage(direction)
     }
 
-    // Keeps the focused control in view when the page scrolls (large text, a short window).
-    onFocusedItemChanged: if (focusedItem) Qt.callLater(page.showFocused)
-
-    function showFocused() {
-        if (!focusedItem)
-            return
-        const box = focusedItem.mapToItem(column, 0, 0, focusedItem.width, focusedItem.height)
-        const top = column.y + box.y - Theme.pagePaddingVertical
-        const bottom = column.y + box.y + box.height + Theme.pagePaddingVertical - scroller.height
-        if (scroller.contentY > top)
-            scroller.contentY = Math.max(0, top)
-        else if (scroller.contentY < bottom)
-            scroller.contentY = Math.min(bottom, scroller.contentHeight - scroller.height)
-    }
-
-    Flickable {
+    ScrollArea {
         id: scroller
 
         objectName: "scroller"
-        onHeightChanged: Qt.callLater(page.showFocused)
-
         anchors.fill: parent
-        contentWidth: width
-        contentHeight: Math.max(height, column.implicitHeight + 2 * Theme.pagePaddingVertical)
-        boundsBehavior: Flickable.StopAtBounds
-        interactive: contentHeight > height
-        clip: true
+        columnWidth: Theme.paragraphWidth
+        centred: true
 
-        ColumnLayout {
-            id: column
+        Image {
+            Layout.alignment: Qt.AlignHCenter
+            visible: page.picture.toString() !== ""
+            source: page.picture
+            sourceSize: Qt.size(3 * Theme.appIconLarge, 3 * Theme.appIconLarge)
+            Layout.preferredWidth: Theme.appIconLarge
+            Layout.preferredHeight: Theme.appIconLarge
+            mipmap: true
+            Accessible.ignored: true
+        }
 
-            width: Math.min(Theme.paragraphWidth,
-                            scroller.width - 2 * Theme.pagePaddingHorizontal)
-            x: (scroller.width - width) / 2
-            y: Math.max(Theme.pagePaddingVertical, (scroller.height - implicitHeight) / 2)
-            spacing: Theme.space4
+        StatusCircle {
+            Layout.alignment: Qt.AlignHCenter
+            visible: page.iconName !== ""
+            iconName: page.iconName
+            tone: page.tone
+        }
 
-            StatusCircle {
-                Layout.alignment: Qt.AlignHCenter
-                iconName: page.iconName
-                tone: page.tone
-            }
+        Label {
+            Layout.fillWidth: true
+            text: page.title
+            textStyle: Theme.Title
+            wrapMode: Text.Wrap
+            horizontalAlignment: Text.AlignHCenter
+        }
 
-            Label {
-                Layout.fillWidth: true
-                text: page.title
-                textStyle: Theme.Title
-                wrapMode: Text.Wrap
-                horizontalAlignment: Text.AlignHCenter
-            }
+        Label {
+            Layout.fillWidth: true
+            visible: text !== ""
+            text: page.body
+            color: Theme.textSoft
+            wrapMode: Text.Wrap
+            horizontalAlignment: Text.AlignHCenter
+        }
 
-            Label {
-                Layout.fillWidth: true
-                visible: text !== ""
-                text: page.body
-                color: Theme.textSoft
-                wrapMode: Text.Wrap
-                horizontalAlignment: Text.AlignHCenter
-            }
-
-            Label {
-                Layout.fillWidth: true
-                visible: text !== ""
-                text: page.detail
-                textStyle: Theme.Small
-                color: Theme.muted
-                wrapMode: Text.Wrap
-                horizontalAlignment: Text.AlignHCenter
-            }
+        Label {
+            Layout.fillWidth: true
+            visible: text !== ""
+            text: page.detail
+            textStyle: Theme.Small
+            color: Theme.muted
+            wrapMode: Text.Wrap
+            horizontalAlignment: Text.AlignHCenter
         }
     }
 }

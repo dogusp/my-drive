@@ -10,6 +10,11 @@ std::unique_ptr<::DaemonStatus> new_daemon_status()
     return std::make_unique<::DaemonStatus>();
 }
 
+std::unique_ptr<::Accounts> new_accounts()
+{
+    return std::make_unique<::Accounts>();
+}
+
 void process_events()
 {
     QCoreApplication::processEvents();

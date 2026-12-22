@@ -23,6 +23,10 @@ use std::fmt::Write as _;
 /// end with "…".
 pub const OUTSIDE_TEXT_LIMIT: usize = 512;
 
+/// The most characters of an error's details the window shows and copies: room for Microsoft's
+/// longest answers, and no more.
+pub const DETAILS_LIMIT: usize = 8192;
+
 /// The most characters of a version the window accepts.
 pub const VERSION_LIMIT: usize = 64;
 
@@ -82,6 +86,34 @@ pub fn cut(text: &str, limit: usize) -> &str {
 pub fn from_outside(text: &str) -> String {
     let kept = cut(text, OUTSIDE_TEXT_LIMIT);
     let mut shown = escape_for_display(kept);
+    if kept.len() < text.len() {
+        shown.push('…');
+    }
+    shown
+}
+
+/// [`from_outside`], wrapped in a first-strong isolate (FSI … PDI), for a name or an address
+/// inside a sentence of ours: a right-to-left one cannot reorder the words around it (DESIGN
+/// §14). Escaped first and wrapped second, so nothing inside can close the isolate.
+#[must_use]
+pub fn isolated(text: &str) -> String {
+    format!("\u{2068}{}\u{2069}", from_outside(text))
+}
+
+/// The details of an error, for **Show details** and **Copy details** (DESIGN §7.3): their line
+/// breaks are kept, every other character [`is_escaped`] names is escaped, and the whole is cut
+/// to [`DETAILS_LIMIT`] characters.
+#[must_use]
+pub fn details_from_outside(text: &str) -> String {
+    let text = text.trim_end();
+    let kept = cut(text, DETAILS_LIMIT);
+    let mut shown = String::with_capacity(kept.len());
+    for (index, line) in kept.split('\n').enumerate() {
+        if index > 0 {
+            shown.push('\n');
+        }
+        shown.push_str(&escape_for_display(line.strip_suffix('\r').unwrap_or(line)));
+    }
     if kept.len() < text.len() {
         shown.push('…');
     }
@@ -180,6 +212,25 @@ mod tests {
     }
 
     #[test]
+    fn details_keep_their_lines_and_nothing_else() {
+        assert_eq!(
+            details_from_outside("my-drive error: x\r\nHTTP 400\n\tat\u{202E}\n\n"),
+            "my-drive error: x\nHTTP 400\n\\u{0009}at\\u{202E}"
+        );
+        let long = details_from_outside(&"é\n".repeat(DETAILS_LIMIT));
+        assert_eq!(long.chars().count(), DETAILS_LIMIT);
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn a_name_cannot_leave_its_isolate() {
+        assert_eq!(
+            isolated("a\u{2069}b\u{202E}"),
+            "\u{2068}a\\u{2069}b\\u{202E}\u{2069}"
+        );
+    }
+
+    #[test]
     fn versions_are_checked() {
         for good in ["0.1.0-dev", "1.2.3+build.7", "2026.12", "a"] {
             assert!(is_valid_version(good), "{good}");
@@ -218,6 +269,13 @@ mod tests {
             prop_assert!(!shown.chars().any(is_escaped));
             // At most the limit's worth of characters, each at most an eight-character escape.
             prop_assert!(shown.chars().count() <= OUTSIDE_TEXT_LIMIT * 8);
+        }
+
+        #[test]
+        fn details_are_bounded_and_escaped(text in any::<String>()) {
+            let shown = details_from_outside(&text);
+            prop_assert!(!shown.chars().any(|c| c != '\n' && is_escaped(c)));
+            prop_assert!(shown.chars().count() <= DETAILS_LIMIT * 8);
         }
 
         #[test]

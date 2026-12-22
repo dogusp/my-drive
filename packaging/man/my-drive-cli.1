@@ -1,0 +1,96 @@
+.\" SPDX-License-Identifier: GPL-3.0-or-later
+.TH MY-DRIVE-CLI 1 "" "my-drive" "User Commands"
+.SH NAME
+my-drive-cli \- command line of the my-drive cloud drive client
+.SH SYNOPSIS
+.B my-drive-cli accounts
+.RB [ \-\-json ]
+.br
+.B my-drive-cli folders
+.RI [ ACCOUNT ]
+.RI [ PATH ]
+.RB [ \-\-depth
+.IR N ]
+.RB [ \-\-json ]
+.br
+.B my-drive-cli
+.RB [ \-\-help " | " \-\-version ]
+.SH DESCRIPTION
+Shows your accounts and the folders on their drives. It asks the my-drive service,
+.BR my-drived (1),
+which is started when it is not running, and works without a desktop.
+.PP
+The folders are those the service last read from the drive, so they can be shown without a
+connection. Notes on standard error say when the drive has not been read whole yet or may have
+changed since.
+.PP
+Control characters, and characters that hide themselves or turn the direction of text, are shown
+as escapes such as
+.BR \eu{202e} .
+.SH COMMANDS
+.TP
+.B accounts
+List the accounts with their state and id.
+.TP
+.B folders
+Show a folder and the folders in it, each with the size and the number of all files below it;
+\(lq...\(rq while these are not known yet. \(lq(not kept)\(rq marks folders chosen not to be kept on
+this computer.
+.I ACCOUNT
+is an account's name, e-mail address or id, and may be left out when there is only one.
+.I PATH
+is the folder, such as
+.IR /Documents/Work ;
+without it, the top level. Without
+.I ACCOUNT
+it has to start with a slash.
+.SH OPTIONS
+.TP
+.BI \-\-depth " N"
+How many levels of folders to show, 1 to 200; 1 when left out.
+.TP
+.B \-\-json
+Print JSON for scripts.
+.TP
+.BR \-h ", " \-\-help
+Show a short help and exit.
+.TP
+.BR \-V ", " \-\-version
+Show the version and exit.
+.SH EXIT STATUS
+.TP
+.B 0
+Done.
+.TP
+.B 1
+It failed; the reason is printed.
+.TP
+.B 2
+Wrong command-line arguments, or several accounts and none was named.
+.TP
+.B 3
+The my-drive service cannot be reached.
+.TP
+.B 4
+No such account or folder.
+.TP
+.B 5
+Nothing of the drive was read yet; try again later.
+.SH ENVIRONMENT
+.TP
+.B MY_DRIVE_LOG
+When set, the program also logs to standard error, for example
+.B info
+or
+.BR debug .
+.SH EXAMPLES
+Two levels of the only account's documents:
+.PP
+.RS
+my\-drive\-cli folders /Documents \-\-depth 2
+.RE
+.SH SEE ALSO
+.BR my-drive (1),
+.BR my-drived (1)
+.PP
+.I https://github.com/dogusp/my-drive

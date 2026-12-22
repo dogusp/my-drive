@@ -12,11 +12,13 @@
 //!
 //! A value is used only when it is 1 to [`LIMIT`] bytes of printable ASCII (`0x20`–`0x7E`); any
 //! other is dropped, never passed on, and the log says which variable (or `platform_data` key)
-//! and how long it was, not what it held.
+//! and how long it was, not what it held ([`Dropped`]). What this start dropped from its own
+//! environment is logged here; what other starts sent is logged by the window that received it,
+//! which spaces those lines out (`single_instance`).
 
 use std::{collections::HashMap, ffi::OsStr, os::unix::ffi::OsStrExt as _};
 
-use tracing::warn;
+use tracing::{debug, warn};
 use zbus::{OwnedVariant, Variant};
 
 /// The environment variable that carries the Wayland activation token.
@@ -45,50 +47,83 @@ pub struct LaunchIds {
     pub startup_id: Option<String>,
 }
 
-impl LaunchIds {
-    /// The usable values among `activation_token` and `startup_id`, as raw bytes from a caller's
-    /// `platform_data`; unusable ones are dropped and logged by their key and length.
-    #[must_use]
-    pub fn new(activation_token: Option<&[u8]>, startup_id: Option<&[u8]>) -> Self {
-        Self::named(
-            (ACTIVATION_TOKEN_KEY, activation_token),
-            (STARTUP_ID_KEY, startup_id),
-        )
+/// A launch id that was not usable: where it came from and its length, never what it held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dropped {
+    /// The environment variable or the `platform_data` key.
+    pub name: &'static str,
+    /// Its length in bytes; 0 for a `platform_data` value that is not a string.
+    pub bytes: usize,
+}
+
+impl Dropped {
+    const TEXT: &str = "dropped a launch id that is not 1 to 512 bytes of printable ASCII";
+
+    /// Logs it as a warning.
+    pub fn warn(&self) {
+        warn!(name = self.name, bytes = self.bytes, "{}", Self::TEXT);
     }
 
-    /// As [`LaunchIds::new`], for values from the environment: unusable ones are logged by the
-    /// environment variable's name.
+    /// Logs it at debug, when a warning about another start was written a moment ago.
+    pub fn debug(&self) {
+        debug!(name = self.name, bytes = self.bytes, "{}", Self::TEXT);
+    }
+}
+
+impl LaunchIds {
+    /// The usable values among `activation_token` and `startup_id`, as raw bytes from this
+    /// process's environment; unusable ones are dropped and logged by the variable's name and
+    /// their length.
     #[must_use]
     pub fn from_environment(activation_token: Option<&[u8]>, startup_id: Option<&[u8]>) -> Self {
-        Self::named(
+        let (ids, dropped) = Self::checked(
             (ACTIVATION_TOKEN_VARIABLE, activation_token),
             (STARTUP_ID_VARIABLE, startup_id),
-        )
+        );
+        dropped.iter().for_each(Dropped::warn);
+        ids
     }
 
-    fn named(
-        (token_name, token): (&str, Option<&[u8]>),
-        (startup_name, startup_id): (&str, Option<&[u8]>),
-    ) -> Self {
-        Self {
-            activation_token: token.and_then(|value| usable(token_name, value)),
-            startup_id: startup_id.and_then(|value| usable(startup_name, value)),
-        }
+    /// The usable values, and what was dropped.
+    fn checked(
+        token: (&'static str, Option<&[u8]>),
+        startup_id: (&'static str, Option<&[u8]>),
+    ) -> (Self, Vec<Dropped>) {
+        let mut dropped = Vec::new();
+        let mut check = |(name, value): (&'static str, Option<&[u8]>)| {
+            let value = value?;
+            let text = usable(value);
+            if text.is_none() {
+                dropped.push(Dropped {
+                    name,
+                    bytes: value.len(),
+                });
+            }
+            text
+        };
+        let ids = Self {
+            activation_token: check(token),
+            startup_id: check(startup_id),
+        };
+        (ids, dropped)
     }
 
-    /// The values `org.freedesktop.Application.Activate` received in `platform_data`. A key
-    /// whose value is not a string is dropped like an unusable value; other keys are ignored.
+    /// The values `org.freedesktop.Application.Activate` received in `platform_data`, and those
+    /// it dropped, for the caller to log: any program may send any number of them. A key whose
+    /// value is not a string is dropped like an unusable value; other keys are ignored.
     #[must_use]
-    pub fn from_platform_data(platform_data: &HashMap<String, OwnedVariant>) -> Self {
+    pub fn from_platform_data(
+        platform_data: &HashMap<String, OwnedVariant>,
+    ) -> (Self, Vec<Dropped>) {
         let text = |key: &str| {
             platform_data.get(key).map(|value| {
                 // Not a string: unusable, and dropped as such (an empty value never passes).
                 <&str>::try_from(value).map_or_else(|_| Vec::new(), |text| text.as_bytes().to_vec())
             })
         };
-        Self::new(
-            text(ACTIVATION_TOKEN_KEY).as_deref(),
-            text(STARTUP_ID_KEY).as_deref(),
+        Self::checked(
+            (ACTIVATION_TOKEN_KEY, text(ACTIVATION_TOKEN_KEY).as_deref()),
+            (STARTUP_ID_KEY, text(STARTUP_ID_KEY).as_deref()),
         )
     }
 
@@ -140,14 +175,9 @@ impl LaunchIds {
 }
 
 /// `value` as text when it is 1 to [`LIMIT`] bytes of printable ASCII.
-fn usable(name: &str, value: &[u8]) -> Option<String> {
+fn usable(value: &[u8]) -> Option<String> {
     let printable = value.iter().all(|byte| (0x20..=0x7E).contains(byte));
     if value.is_empty() || value.len() > LIMIT || !printable {
-        warn!(
-            name,
-            bytes = value.len(),
-            "dropped a launch id that is not 1 to 512 bytes of printable ASCII"
-        );
         return None;
     }
     // Printable ASCII is UTF-8.
@@ -220,7 +250,10 @@ mod tests {
 
     #[test]
     fn usable_values_are_kept_and_others_dropped() {
-        let ids = LaunchIds::new(Some(b"gnome-shell/my-drive/1234-5-host_TIME77"), Some(b"x"));
+        let ids = LaunchIds::from_environment(
+            Some(b"gnome-shell/my-drive/1234-5-host_TIME77"),
+            Some(b"x"),
+        );
         assert_eq!(
             ids.activation_token.as_deref(),
             Some("gnome-shell/my-drive/1234-5-host_TIME77")
@@ -230,7 +263,7 @@ mod tests {
         let longest = vec![b'a'; LIMIT];
         let too_long = vec![b'a'; LIMIT + 1];
         assert_eq!(
-            LaunchIds::new(Some(&longest), None)
+            LaunchIds::from_environment(Some(&longest), None)
                 .activation_token
                 .map(|token| token.len()),
             Some(LIMIT)
@@ -245,13 +278,13 @@ mod tests {
             "caf\u{e9}".as_bytes(),
             b"\xff\xfe",
         ] {
-            let ids = LaunchIds::new(Some(unusable), Some(unusable));
+            let ids = LaunchIds::from_environment(Some(unusable), Some(unusable));
             assert_eq!(ids, LaunchIds::default(), "{unusable:?}");
         }
         // A space and every other printable character are kept.
         let all: Vec<u8> = (0x20..=0x7E).collect();
         assert_eq!(
-            LaunchIds::new(None, Some(&all))
+            LaunchIds::from_environment(None, Some(&all))
                 .startup_id
                 .map(String::into_bytes),
             Some(all)
@@ -316,10 +349,16 @@ mod tests {
         data.insert("other".to_owned(), owned(&Variant::from(7_u32)));
         assert_eq!(
             LaunchIds::from_platform_data(&data),
-            LaunchIds {
-                activation_token: Some("abc".to_owned()),
-                startup_id: None,
-            }
+            (
+                LaunchIds {
+                    activation_token: Some("abc".to_owned()),
+                    startup_id: None,
+                },
+                vec![Dropped {
+                    name: STARTUP_ID_KEY,
+                    bytes: LIMIT + 1,
+                }]
+            )
         );
         // A value of another type is dropped.
         let mut data = HashMap::new();
@@ -328,7 +367,14 @@ mod tests {
             owned(&Variant::from(5_u32)),
         );
         data.insert(STARTUP_ID_KEY.to_owned(), owned(&Variant::from("ok_TIME5")));
-        let ids = LaunchIds::from_platform_data(&data);
+        let (ids, dropped) = LaunchIds::from_platform_data(&data);
+        assert_eq!(
+            dropped,
+            [Dropped {
+                name: ACTIVATION_TOKEN_KEY,
+                bytes: 0,
+            }]
+        );
         assert_eq!(ids.activation_token, None);
         assert_eq!(ids.startup_time(), Some(5));
     }
@@ -377,7 +423,7 @@ mod tests {
         /// ASCII, unchanged.
         #[test]
         fn only_printable_bounded_values_pass(value in proptest::collection::vec(any::<u8>(), 0..600)) {
-            let kept = LaunchIds::new(Some(&value), None).activation_token;
+            let kept = LaunchIds::from_environment(Some(&value), None).activation_token;
             let usable = !value.is_empty()
                 && value.len() <= LIMIT
                 && value.iter().all(|byte| (0x20..=0x7E).contains(byte));

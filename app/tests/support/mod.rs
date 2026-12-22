@@ -7,6 +7,7 @@
               `fake_portal` too, where it must be `pub`"
 )]
 
+pub mod fake_accounts;
 pub mod fake_daemon;
 pub mod fake_portal;
 pub mod systemd;

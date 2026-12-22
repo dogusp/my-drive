@@ -63,6 +63,11 @@ void activate_shown_window(rust::Str token);
 // arrive while one is queued are merged into it. Call it only while the application exists.
 void post_show_window();
 
+// Qt thread only: asks for the user's attention on the attached window (its entry in the
+// taskbar or the dash is marked), when it is not the active one (QWindow::alert). The desktop
+// ends it when the window is activated.
+void alert_window();
+
 // From any thread: queues QCoreApplication::quit() on the Qt thread, the way closing the window
 // ends the program (a SIGTERM or SIGINT). Does nothing without an application.
 void post_quit();

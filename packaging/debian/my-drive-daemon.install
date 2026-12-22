@@ -1,0 +1,5 @@
+usr/bin/my-drived
+usr/lib/systemd/user/my-drived.service
+usr/share/dbus-1/services
+usr/share/icons/hicolor/symbolic/apps/io.github.dogusp.MyDrive-tray-*-symbolic.svg
+usr/share/man/man1/my-drived.1

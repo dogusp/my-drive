@@ -29,7 +29,8 @@ Item {
             scale: Qt.size(icon.size / Theme.iconGrid, icon.size / Theme.iconGrid)
 
             PathSvg {
-                path: IconSet.path(icon.name)
+                // Hidden circles and buttons without an icon have no name.
+                path: icon.name === "" ? "" : IconSet.path(icon.name)
             }
         }
     }

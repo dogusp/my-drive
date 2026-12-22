@@ -1,5 +1,5 @@
 // The window: the desktop's own frame, one page at a time, picked by what the Rust side knows
-// about the daemon (DESIGN §4, §4.5).
+// about the daemon (DESIGN §4, §4.5) and, while it runs, about the accounts (§15).
 import QtQuick
 import io.github.dogusp.MyDrive
 
@@ -19,6 +19,10 @@ Window {
     // (DESIGN §4.1: remembered, fitted to the screen); without one the window opens at its
     // default size and nothing is remembered.
     property QtObject memory: null
+
+    // The accounts and everything shown about them, with the shape of Accounts. App.qml gives the
+    // real ones; without them the window shows no more than that it connects.
+    property QtObject accounts: null
 
     title: "my-drive"
     width: memory?.width ?? Theme.windowWidth
@@ -50,6 +54,35 @@ Window {
         }
     }
 
+    // The daemon keeps notifications about what the user looks at to itself (DESIGN §4.5).
+    onActiveChanged: {
+        window.accounts?.setFocused(window.active)
+        if (window.active)
+            activation.restart()
+    }
+    onAccountsChanged: window.accounts?.setFocused(window.active)
+
+    // Just activated: keys typed for another window must not confirm a dialog (DESIGN §12.14).
+    Timer {
+        id: activation
+
+        interval: Theme.keyGuard
+    }
+
+    // The accounts are followed from the start; if the window's background thread could not
+    // start then, it can by the time the daemon answers.
+    Connections {
+        target: window.status
+
+        function onPhaseChanged() {
+            if (window.status.phase === DaemonStatus.Running)
+                window.accounts?.start()
+        }
+    }
+
+    // A name still being typed is saved.
+    onClosing: window.accounts?.closing()
+
     // Closing the window never stops syncing (DESIGN §2).
     Shortcut {
         sequences: ["Ctrl+W", "Ctrl+Q"]
@@ -64,7 +97,13 @@ Window {
         focus: true
         sourceComponent: {
             switch (window.status?.phase) {
-            case DaemonStatus.Running: return running
+            case DaemonStatus.Running:
+                // Until the accounts are read, the window still connects.
+                switch (window.accounts?.screen ?? "loading") {
+                case "loading": return connecting
+                case "unavailable": return unavailable
+                default: return workspace
+                }
             case DaemonStatus.Stopped:
             case DaemonStatus.Starting: return stopped
             case DaemonStatus.NoBus: return noBus
@@ -116,12 +155,21 @@ Window {
     }
 
     Component {
-        id: running
+        id: unavailable
 
-        RunningPage {
+        AccountsUnavailablePage {
             focus: true
-            appVersion: window.status?.appVersion ?? ""
-            daemonVersion: window.status?.daemonVersion ?? ""
+            accounts: window.accounts
+        }
+    }
+
+    Component {
+        id: workspace
+
+        Workspace {
+            focus: true
+            accounts: window.accounts
+            keysHeld: activation.running
         }
     }
 

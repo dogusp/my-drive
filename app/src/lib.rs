@@ -7,6 +7,8 @@
 //! - [`connection`]: the window's link to the daemon over D-Bus, a state machine and the task
 //!   that runs it on Tokio; it activates the daemon once, at start, and again only when the user
 //!   asks (DESIGN §4.5).
+//! - [`accounts`]: the account screens: which page and dialog show, what they say and what the
+//!   daemon is asked, again a state machine and the task that runs it (DESIGN §15).
 //! - [`appearance`]: light or dark, high contrast, reduced motion and the text scale, from the
 //!   Settings portal, followed live (DESIGN §3).
 //! - [`icons`]: the bundled Lucide icons turned into path data the views stroke in any colour.
@@ -23,10 +25,11 @@
 //! event (ARCHITECTURE §12).
 //!
 //! The cxx-qt bridge, the only code that touches Qt, lives in a private module and turns these
-//! into `QObject`s for QML: `DaemonStatus`, `Appearance`, `IconSet` and `WindowMemory`.
+//! into `QObject`s for QML: `DaemonStatus`, `Accounts`, `Appearance`, `IconSet` and `WindowMemory`.
 //! [`network_guard`] makes the QML engine refuse every network request (ARCHITECTURE §10);
 //! [`window_system`] carries out what single instance asks of the window system.
 
+pub mod accounts;
 pub mod appearance;
 pub mod cache;
 pub mod connection;

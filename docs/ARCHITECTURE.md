@@ -458,6 +458,14 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
   rule against a real bus, the test binary standing for our program and a hard-linked copy of it
   for another; the namespace rule was checked by hand with `unshare` (user, and user with pid
   namespaces: both refused with the message), since CI's containers cannot make namespaces.
+- **The tray's menu takes any caller, Quit included** (2026-12-22). The menu is drawn by the
+  desktop's panel, any program that speaks the tray's protocol, so there is no executable to check,
+  and which program owns the watcher's name says nothing: it is not always the one that draws. What
+  another program gains is little: it can open the window or a sync folder, pause, resume and quit,
+  the last of which any unsandboxed program of the user can do with a signal. None of them signs
+  out, deletes, or tells anything about files, and the user sees that my-drive stopped. The tray is
+  on a bus connection of its own (§8), which serves nothing else; the daemon's own `Quit` stays
+  for the window and the CLI only.
 - **The core in M1** (`crates/core`, decided 2026-12-15). The daemon claims its name first and
   only then starts the core, so a second daemon that finds the name taken has read and written
   nothing; calls that come in between wait for the start. It stops the core (five seconds at
@@ -530,14 +538,6 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
     in the file, and nothing of them is used or stored; the same person with a new drive is
     taken, and logged (no folder exists in M1); then the storage (DESIGN §5.5: at start, every 30
     minutes, after a sign-in, when the window starts showing the account and the figure is older
-- **The tray's menu takes any caller, Quit included** (2026-12-22). The menu is drawn by the
-  desktop's panel, any program that speaks the tray's protocol, so there is no executable to check,
-  and which program owns the watcher's name says nothing: it is not always the one that draws. What
-  another program gains is little: it can open the window or a sync folder, pause, resume and quit,
-  the last of which any unsandboxed program of the user can do with a signal. None of them signs
-  out, deletes, or tells anything about files, and the user sees that my-drive stopped. The tray is
-  on a bus connection of its own (§8), which serves nothing else; the daemon's own `Quit` stays
-  for the window and the CLI only.
     than five minutes, and on `CheckNow`). Every answer that stops the session (the session's own
     rule: `sign_in_again`, another account, admin consent, a policy, a missing permission, any
     other OAuth client error to a refresh) signs the account out with its reason, kept in the
@@ -1034,86 +1034,6 @@ and the [OneDrive error codes](https://learn.microsoft.com/onedrive/developer/re
   be reported, the wrong item is left where it is, and the local file still counts as not uploaded.
   The live tests upload such names.
 
-**Later:** Dropbox, Box, Nextcloud/WebDAV, others, each as one more `Remote`.
-
-## 6. The sync engine
-
-- **Three trees:** the local tree, the remote tree and the **base**, the state both had at the
-  last successful sync, kept in SQLite. Every decision compares each side with the base, never the
-  two sides with each other, so a change and a deletion are always told apart.
-- **Identity:** remote items by the provider's item id. Local files by (file system id, inode,
-  birth time):
-  - the file system id is `statfs`'s `f_fsid`, derived from the file system's UUID (and the
-    subvolume on Btrfs), never `st_dev`, which Btrfs subvolumes and device mapper renumber between
-    boots;
-  - **XFS and F2FS** put the device number in `f_fsid` (found and checked on 2026-12-22: `fd10`
-    became `fd70` when the disk came back as another device), so there it can change with a restart.
-    Nothing on another file system is ever entered, so the id only matters for the root itself: on
-    those two its marker (below) stands in for it, and every identity carries the id recorded when
-    the root was bound;
-  - the birth time (`statx` `STATX_BTIME`, on ext4, Btrfs and XFS) tells a reused inode from the
-    old file: an inode with a new birth time is a new file. Where the file system gives no birth
-    time, a reused inode is treated as a new file whenever its old path is gone, never as a move;
-  - **an editor's save by rename** (write a temporary file, rename it over the original: vim, gedit,
-    LibreOffice) gives the same path a new inode; it is an edit of that path, not a delete plus an
-    upload, so OneDrive keeps the file's version history;
-  - **hard links** share one inode; each path is its own file, and a shared inode never counts as
-    a move while any of its paths still exists.
-- **Plan, then act:** each cycle builds a plan (downloads, uploads, moves, deletes, conflicts),
-  checks it against safety limits, then executes it step by step, recording each step so a crash
-  or power cut resumes cleanly.
-- **Safety limits:** if one cycle would delete more than a threshold (a share of the files in the
-  sync root, 30 % by default, or a fixed count, 500), it stops and asks the user. The user may
-  change both, within 1–90 % and 1–10,000 files, never turn them off. A remote folder that
-  suddenly looks empty is treated as a fault, not a mass deletion; so is a local sync folder that
-  vanished (an unmounted disk). These two rules cannot be changed.
-- **Rebinding a sync root** (a missing folder located again, or downloaded again): a folder is the
-  same root only when its (file system id, inode, birth time) matches the stored one. Any other
-  folder starts a fresh local base and is merged: nothing is deleted on either side, and files that
-  differ become conflicts with both kept. Moving a root is one `renameat2(RENAME_NOREPLACE)` to a
-  path that does not exist; across file systems or Btrfs subvolumes (`EXDEV`) it is refused.
-- **Excluding a folder** (selective sync) removes only local items whose remote copy matches,
-  checked by hash right before trashing; anything that exists only on this computer (skipped
-  names, links, failed uploads) stays where it is and is reported. Unuploaded changes are uploaded
-  first.
-- **Undo windows:** a change the user can undo (for example excluding folders, resolving a conflict,
-  removing a pattern, restoring the default safety limits) is held by the daemon until its grace
-  period ends; it is cancelled, never committed, when the connection that made it drops, the daemon
-  stops or the account signs out. A grace period of zero applies the change at once: the CLI uses
-  it, since it exits right after the call.
-- **Deletes are never final:** remote deletions go to the provider's recycle bin; local deletions
-  go to the trash (§8). When moving to the trash fails (no usable trash directory on that mount,
-  the Trash portal refuses), the file stays where it is and the user is told; it is never unlinked.
-- **Check again right before acting:** between the scan and a step the user may save the file. So
-  right before replacing or trashing, the target is checked again through its folder's fd against
-  the base (file system id, inode, birth time, size, mtime); if it changed, the step becomes a
-  conflict. A replacement uses `renameat2(RENAME_EXCHANGE)`, and the file swapped out is compared
-  with the base and kept as the conflict copy if it differs; a new file uses `RENAME_NOREPLACE`.
-- **Conflicts keep both:** when both sides changed, the remote version keeps the name and the local
-  one is renamed with "(conflict, <device>, <date>)", and the user is told.
-- **Atomic writes:** downloads go to a temporary file in the same folder and are renamed into place
-  after the hash matches. Replacing a file keeps its local permission bits (OneDrive has none)
-  except setuid, setgid and sticky, which are always cleared; a new file is created 0666 and a new
-  folder 0777, both masked by the umask, never executable; a new sync root itself is created 0700.
-  Temporary files are named in a pattern no synced name can take (it is always skipped, and a remote
-  name matching it cannot sync); they are recorded in the state database, and only recorded ones
-  whose identity still matches are ever unlinked: they are ours, never the user's.
-- **Ignoring is never a deletion:** a newly skipped pattern takes the matching items out of the
-  base on both sides and deletes nothing anywhere; removing a pattern makes them sync again. Items
-  that come back with no base are matched by hash: identical files are linked again without a
-  copy, and only real differences become conflicts.
-  Patterns are at most 1,024 bytes each and 1,000 in all, match in linear time (`globset`) and are
-  written through a TOML serialiser.
-- **Approvals name what was shown:** a safety stop's file set is frozen when it is raised, and it
-  carries an id that changes only when that set or the limits change; approving it covers only the
-  listed items, and deletions that arrive later wait for the next cycle and are checked against
-  the limits again. A conflict carries a generation (local identity, size, mtime, remote
-  eTag), checked again when its Undo window ends.
-- **Symlink-safe file operations:** every operation is relative to an open fd of the sync root
-  (`openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, `renameat2`, `unlinkat`); temporary
-  files are created with `O_CREAT | O_EXCL | O_NOFOLLOW`. A folder swapped for a symbolic link
-  between the scan and a write cannot send the write outside the root. Local paths are built by
-  joining checked single components under the root, never from a remote path string.
 **One item by id** (`crates/onedrive`, `Graph::item`, decided 2026-12-22), for what delta merely left
 out (§6, "Silence is not a deletion"). Contract:
 [driveItem: get](https://learn.microsoft.com/graph/api/driveitem-get),
@@ -1355,18 +1275,40 @@ read that day: driveItem
   first (§6). Gone is said on `Graph::item`'s proof alone. `ParentGone` deletes
   nothing: a root whose id changed gives it too, so the engine reads the drive's changes first.
 - **The upload address is a right to write without signing in** (`UploadUrl`). It is sent no access
-  token (Graph's page: it may cause a `401`), never logged, and no error holds it or its host's text. It is stored only in the
+  token (Graph's page: it may cause a `401`; the one exception is below), never logged, and no error holds it or its host's text. It is stored only in the
   state database (0600, `secure_delete`), with its upload, before the first part is sent; it is
   deleted when the upload ends in any way or the expiry Graph gave has passed. Each use checks it:
   `https`, no port, no user name, and a host under `1drv.com`, `onedrive.com`,
   `microsoftpersonalcontent.com` or `sharepoint.com`. A list, unlike for downloads, because the
   user's files go there; an unknown host gets nothing (`NoSession`), and small files still
   go through Graph.
-- **From 1 April 2027 this is not enough for work and school drives.** Microsoft
+- **A token for SharePoint's upload addresses** (2026-12-22, waiting for live tests;
+  `src/sharepoint.rs`). Microsoft
   [announced on 2026-10-08](https://devblogs.microsoft.com/microsoft365dev/pre-authenticated-tempauth-urls-are-retiring-move-to-microsoft-entra-id-tokens-before-april-1-2027/)
-  that SharePoint's upload addresses will then need an Entra token for the SharePoint host. Until it
-  is built, such a session ends as `NoSession`: files up to 250 MB go through Graph in one request, and
-  larger ones cannot be uploaded and are reported (ROADMAP, M4).
+  that from 1 April 2027 SharePoint's addresses carry no `tempauth`, and every part then needs an Entra
+  token whose audience is the address's host. An administrator can switch the old way off
+  [today](https://learn.microsoft.com/powershell/module/microsoft.online.sharepoint.powershell/set-spotenantpreauthsettings).
+  - **When:** only for an address without `tempauth`, or one that answered `401`. An address that opens by
+    itself still gets no token, so nothing changes where uploads work today.
+  - **Where to:** `https`, no port, exactly one label under `sharepoint.com`, and neither the drive nor
+    the account a personal one. The token is asked for that host by name and kept under it, so
+    another host never gets it; redirects are not followed. Not the national clouds: we do not sign in
+    to them.
+  - **How:** the account's refresh token, asked for `https://{host}/MyFiles.Write`.
+    [Microsoft's page](https://learn.microsoft.com/entra/identity-platform/refresh-tokens) says one is
+    not tied to a resource. The answer takes the same path as any refresh: under the same lock, the ID
+    token must name the account, and a rotated refresh token is handed over before it is used. The
+    access token is in memory only, renewed before it expires and once after a `401`, and gone when
+    the session stops. The request that makes the file gets its token before the look at the drive; after
+    a `401` it looks again.
+  - **Refused:** `Error::UploadPermission` says what is in the way: not agreed to, an administrator's
+    approval, not in the app registration, or blocked by the organisation. It never ends the sign-in; an
+    answer that could mean the whole sign-in ended (`invalid_grant`) is settled by a refresh for Graph. It is
+    remembered for an hour or until `refresh_now`. Files up to 250 MB still go through Graph in one
+    request (`NoSession`); a larger one returns the error, unless its address had a `tempauth` that only
+    aged: a new session opens again (`NoSession`). Which refusal Microsoft gives for a permission that is
+    not registered is not documented; it may be the one for "not agreed to".
+  - The sign-in does not ask for the permission yet (ROADMAP, M4).
 - **Names** (`check_name`, `path_fits`): what OneDrive refuses and Linux allows, from Microsoft's
   [restrictions page](https://support.microsoft.com/office/restrictions-and-limitations-in-onedrive-and-sharepoint-64883a5d-228e-48f5-b3d2-eb39e07630fa),
   each with a reason to show; refused before anything is sent. The 400 characters
@@ -1381,6 +1323,87 @@ read that day: driveItem
   deferred session; whether a `PATCH` onto a taken name is refused; names like
   `v1.0.0`; that our hash is the service's.
 
+**Later:** Dropbox, Box, Nextcloud/WebDAV, others, each as one more `Remote`.
+
+## 6. The sync engine
+
+- **Three trees:** the local tree, the remote tree and the **base**, the state both had at the
+  last successful sync, kept in SQLite. Every decision compares each side with the base, never the
+  two sides with each other, so a change and a deletion are always told apart.
+- **Identity:** remote items by the provider's item id. Local files by (file system id, inode,
+  birth time):
+  - the file system id is `statfs`'s `f_fsid`, derived from the file system's UUID (and the
+    subvolume on Btrfs), never `st_dev`, which Btrfs subvolumes and device mapper renumber between
+    boots;
+  - **XFS and F2FS** put the device number in `f_fsid` (found and checked on 2026-12-22: `fd10`
+    became `fd70` when the disk came back as another device), so there it can change with a restart.
+    Nothing on another file system is ever entered, so the id only matters for the root itself: on
+    those two its marker (below) stands in for it, and every identity carries the id recorded when
+    the root was bound;
+  - the birth time (`statx` `STATX_BTIME`, on ext4, Btrfs and XFS) tells a reused inode from the
+    old file: an inode with a new birth time is a new file. Where the file system gives no birth
+    time, a reused inode is treated as a new file whenever its old path is gone, never as a move;
+  - **an editor's save by rename** (write a temporary file, rename it over the original: vim, gedit,
+    LibreOffice) gives the same path a new inode; it is an edit of that path, not a delete plus an
+    upload, so OneDrive keeps the file's version history;
+  - **hard links** share one inode; each path is its own file, and a shared inode never counts as
+    a move while any of its paths still exists.
+- **Plan, then act:** each cycle builds a plan (downloads, uploads, moves, deletes, conflicts),
+  checks it against safety limits, then executes it step by step, recording each step so a crash
+  or power cut resumes cleanly.
+- **Safety limits:** if a cycle, with what was deleted in the 24 hours before it, would delete more
+  than a threshold (a share of the files in the sync root, 30 % by default, or a fixed count, 500), it
+  stops and asks the user. The user may
+  change both, within 1–90 % and 1–10,000 files, never turn them off. A remote folder that
+  suddenly looks empty is treated as a fault, not a mass deletion; so is a local sync folder that
+  vanished (an unmounted disk). These two rules cannot be changed.
+- **Rebinding a sync root** (a missing folder located again, or downloaded again): a folder is the
+  same root only when its (file system id, inode, birth time) matches the stored one. Any other
+  folder starts a fresh local base and is merged: nothing is deleted on either side, and files that
+  differ become conflicts with both kept. Moving a root is one `renameat2(RENAME_NOREPLACE)` to a
+  path that does not exist; across file systems or Btrfs subvolumes (`EXDEV`) it is refused.
+- **Excluding a folder** (selective sync) removes only local items whose remote copy matches,
+  checked by hash right before trashing; anything that exists only on this computer (skipped
+  names, links, failed uploads) stays where it is and is reported. Unuploaded changes are uploaded
+  first.
+- **Undo windows:** a change the user can undo (for example excluding folders, resolving a conflict,
+  removing a pattern, restoring the default safety limits) is held by the daemon until its grace
+  period ends; it is cancelled, never committed, when the connection that made it drops, the daemon
+  stops or the account signs out. A grace period of zero applies the change at once: the CLI uses
+  it, since it exits right after the call.
+- **Deletes are never final:** remote deletions go to the provider's recycle bin; local deletions
+  go to the trash (§8). When moving to the trash fails (no usable trash directory on that mount,
+  the Trash portal refuses), the file stays where it is and the user is told; it is never unlinked.
+- **Check again right before acting:** between the scan and a step the user may save the file. So
+  right before replacing or trashing, the target is checked again through its folder's fd against
+  the base (file system id, inode, birth time, size, mtime); if it changed, the step becomes a
+  conflict. A replacement uses `renameat2(RENAME_EXCHANGE)`, and the file swapped out is compared
+  with the base and kept as the conflict copy if it differs; a new file uses `RENAME_NOREPLACE`.
+- **Conflicts keep both:** when both sides changed, the remote version keeps the name and the local
+  one is renamed with "(conflict, <device>, <date>)", and the user is told.
+- **Atomic writes:** downloads go to a temporary file in the same folder and are renamed into place
+  after the hash matches. Replacing a file keeps its local permission bits (OneDrive has none)
+  except setuid, setgid and sticky, which are always cleared; a new file is created 0666 and a new
+  folder 0777, both masked by the umask, never executable; a new sync root itself is created 0700.
+  Temporary files are named in a pattern no synced name can take (it is always skipped, and a remote
+  name matching it cannot sync); they are recorded in the state database, and only recorded ones
+  whose identity still matches are ever unlinked: they are ours, never the user's.
+- **Ignoring is never a deletion:** a newly skipped pattern takes the matching items out of the
+  base on both sides and deletes nothing anywhere; removing a pattern makes them sync again. Items
+  that come back with no base are matched by hash: identical files are linked again without a
+  copy, and only real differences become conflicts.
+  Patterns are at most 1,024 bytes each and 1,000 in all, match in linear time (`globset`) and are
+  written through a TOML serialiser.
+- **Approvals name what was shown:** a safety stop's file set is frozen when it is raised, and it
+  carries an id that changes only when that set or the limits change; approving it covers only the
+  listed items, and deletions that arrive later wait for the next cycle and are checked against
+  the limits again. A conflict carries a generation (local identity, size, mtime, remote
+  eTag), checked again when its Undo window ends.
+- **Symlink-safe file operations:** every operation is relative to an open fd of the sync root
+  (`openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, `renameat2`, `unlinkat`); temporary
+  files are created with `O_CREAT | O_EXCL | O_NOFOLLOW`. A folder swapped for a symbolic link
+  between the scan and a write cannot send the write outside the root. Local paths are built by
+  joining checked single components under the root, never from a remote path string.
 - **Ignored files:** temporary and lock files of common editors, and a user-editable ignore list.
 - **Names one side cannot hold** are reported, never silently changed or dropped:
   - from Linux to the provider: names that are not valid UTF-8; names that differ only in case
@@ -1393,6 +1416,181 @@ read that day: driveItem
     allows it) or NUL; a name longer than 255 bytes in UTF-8 (OneDrive counts 255 UTF-16 units, so
     CJK names overflow); a path longer than `PATH_MAX`;
   - symbolic links (not followed, not uploaded), sockets, FIFOs and device files (skipped).
+
+### The plan
+
+`crates/sync` (`my-drive-sync`, decided and built 2026-12-22) is the planner: pure code without I/O
+that takes the three trees and gives a plan. The executor is M3's and M4's. The case table
+(`crates/sync/tests/cases.txt`) has the plan for every pair of changes; these are the rules behind it.
+
+- **What is one item.** On the drive the id decides. Here a file's **place** comes before its identity,
+  so an editor that saves by renaming and keeps the old file as a backup has edited the file; a
+  folder's **identity** comes before its place. What is left on both sides at one place becomes one
+  item, by content for files. Without birth times nothing is taken for a move.
+- **A change wins over a deletion:** an edit, a rename or a move brings the item back on the other
+  side, also a move of the folder it is in. Name and folder are two changes: each comes from the side
+  that made it, from the drive when both did. Two folders moved into each other follow the drive.
+- **A folder goes only when everything in it goes.** The plan lists what it expects inside. A file last
+  synced in it that lives elsewhere now is moved out first; one that is held back or not answered for
+  keeps the folder. So does what does not sync (a link, a skipped file, a package on the drive): the
+  folder then stays here and is reported, or comes back here when it was deleted here.
+- **Only proof deletes.** On the drive: this very item listed as deleted, or a `404` when asked by id;
+  for one that is merely not listed the plan asks. Here: absent from a scan in which **every** folder was
+  read completely, since what is missing in one folder may have been moved to one that was not
+  read. A folder on the root's own file system that is too deep to be read therefore holds back every
+  deletion. A link, another disk or a skipped item in its place is no deletion either: the base forgets
+  the item. Whatever cannot be told (two items synced with one file, or without birth times a
+  file whose number is elsewhere while the drive has not answered) is forgotten, not deleted. Of
+  hard links whose names are gone, each item takes a name nobody has, and only what is left over was
+  deleted.
+- **The limits count deleted files,** not moves and not folders, on each side by itself:
+  - what this plan deletes, and what it would once the drive or a hash answers. Those are asked about
+    first, so a mass deletion cannot pass bit by bit;
+  - what my-drive deleted there in the **last 24 hours** (`Lately`, from the state database). A folder
+    emptied slowly, or a feed that tells it in pages, comes as many small plans, each below the limit.
+    A day holds the whole of such an event, a night and its morning too; a longer one would add up
+    ordinary tidying until it stops people.
+    The share is taken of the files there were before those deletions. The user's answer to a stop
+    begins the count anew;
+  - copies that leave because somebody moved them on the drive into a folder that is not synced here.
+    A folder the **user** excluded does not count: that was the choice itself.
+
+  A stop withholds the **whole** plan. A drive folder with nothing in it stops the plan whatever was
+  approved, and only "bring back" is offered.
+- **Excluded folders** give up only what is in them **here**. A file or folder the user moved out of one
+  is moved out on the drive too, with its edits (in download-only it stays and is reported), and one
+  that was moved out on the drive is followed here.
+- **Content.** A missing hash is unknown: both versions are fetched and compared, and only a
+  difference makes a conflict copy. A file that is unreadable or being written waits. Files the drive
+  serves otherwise than it describes (§5, `AsServed`) have two hashes in the base; the local file is
+  compared with the one served, the remote item with the one described. An edit of such a file here
+  becomes a conflict copy, and excluding its folder leaves it here. A file SharePoint changed after
+  we sent it is a remote change: one download, then rest. After a resync that uploads differences it is
+  a conflict copy, because then nothing tells which side is older.
+- **Names.** When two items want one name, the drive's keeps it and the other gets the conflict name,
+  then ", 2" and so on. When a side cannot hold a name, or could not tell it from another's (case),
+  the item stays where it is on both sides and is reported; its content still syncs. A name held by
+  an item that may be gone or not is asked about, and by one that is held back it is reported. A
+  conflict name fits the path limit, and an item that has one for the wanted name keeps it: a new one
+  with every plan would never end. A swap goes through a name of ours, "(moving 1)", written into the
+  base before it is given.
+- **Order.** Steps that do not wait for each other (`Step::after`) may run in any order. A folder moves
+  only after the steps whose paths go through it. A place is recorded only after its folder's, and
+  only after the item that had it was forgotten, so at every moment the base is a tree with one item at
+  a place. What one side could not follow is moved on neither.
+- **Download-only** (M3) uses the same rules without any step on the drive. What was moved here keeps
+  its place when the drive's name for it is taken here, and what is in the way is reported.
+- **A plan is never resumed.** After a crash, or a step that found something else, the next plan is made
+  from what is there. What was done but not recorded looks as if both sides had made the same change,
+  which only needs recording. Five things are therefore written **before** a step acts:
+  - for a conflict, that the base forgets the item: both versions count as new, and both stay;
+  - for an upload over an item, and for a download when the synced file is still here under another
+    name, which file the item is now (`Adopt`). It never forgets the item: a step that then fails
+    leaves everything as it was. An upload also gives up the old content's hash, for once it has begun,
+    whoever puts the old content back made a new version;
+  - a name of ours;
+  - the mark that my-drive itself is deleting an item on one side. Without it, a file brought back after
+    such a crash would be deleted a second time. A step that did nothing takes it back;
+  - a temporary file.
+
+  When the database cannot be written the plan ends.
+- **Checks belong to the step** (`Step::checks`), and the executor makes them right before it acts.
+- **Tests:** a simulation with a small disk and drive (a feed that leaves things out, moves during a
+  listing, new ids, a lost database, disks without birth times, hard links, unreadable and too deep
+  folders, refused steps, crashes at every point of a step) runs the steps in any order they allow. It
+  checks after each that no content is lost, that nothing is deleted that the other side still has and
+  that the base is a tree, counts the deletions for itself, and sees at the end that both sides agree
+  or that every difference was reported. Faults planted on purpose show that it notices them. It runs as a property test and as a fuzz target.
+- **Measured** (2026-12-22, release build, 500,000 items, a busy desktop): a plan takes 0.7 to 1.9 s and
+  60 to 230 MiB besides the trees; the trees themselves take 380 to 680 MiB. They are only held while
+  planning, but that is too much for a small machine: ROADMAP, M4.
+
+### The engine
+
+`crates/engine` (`my-drive-engine`, begun 2026-12-22 with M3) joins the pieces and syncs one folder. It
+knows no Qt and no D-Bus; the daemon hosts it through `crates/core`.
+
+- **One thread for each root, and only that thread** touches the user's files and the base, so the order
+  of writes below is the order of the code and a root has one cycle at a time. Requests to the drive
+  run on the daemon's runtime and report back by message. Every wait of the thread is a wait for a
+  message, and every request is given up when it should stop; a scan and a hash look for that between
+  two items. After a stop everything it owned is back or recorded. Of a plan's steps only downloads (four)
+  and questions to the drive run beside each other; what changes the folder is done one after the other.
+- **The cycle:** the tree is settled (else wait for the feed) → open the root → finish what a crash
+  left → answer the drive's open questions → scan → plan → answer the plan's questions and plan again
+  → stops are shown → steps → close the root. A cycle that did something is followed by another, until
+  one plans nothing. One that only found checks failing waits 1 s, then twice as long, at most a
+  minute. The next comes with new changes of the feed, a report of the watcher, a request, or an hour
+  later. Every cycle scans the whole folder: for M3, where nothing here is urgent, that is enough.
+- **The change feed stays the core's.** Both use the one `Store`; the feed waits while the engine asks
+  the drive about items (`Database::feed_turn`), or its answers would be out of date.
+
+**The order of writes.** Each line is on the disk before the next begins. A crash after any of them
+leaves the old or the new state. The journal is a small SQLite file of the engine's own, one for each
+root, beside the account's database; one that cannot be read is set aside, which costs a download:
+
+| # | Written | A crash after it |
+| --- | --- | --- |
+| 1 | the marker's round, then the database's (once, before a cycle's first change) | the root is unfinished: what the next whole scan does not find is forgotten by the base, so it comes again and is not taken for deleted; then the round ends |
+| 2 | journal: a temporary name, its folder, what it is for | nothing there, or an empty file, which is removed |
+| 3 | the empty file, then its identity in the journal | the download goes on from what is there |
+| 4 | the content, read back and compared; journal: size, time, hash and the base item to come | the finished file is checked again and used, not fetched again |
+| 5 | the base forgets the item, or gets which file it is now (`Adopt`), where the plan says so | both versions count as new, or the file at the place is the item: nothing is taken for an older version of the other |
+| 6 | the rename, or the exchange | `SyncRoot::recover` says which; the base item of 4 is recorded |
+| 7 | the replaced file to the trash, or beside the new one | as after 6, or done |
+| 8 | the base item | the journal's line is only closed |
+| 9 | the journal's line goes | done |
+| 10 | the marker's round, then the database's | as 1 |
+
+A folder is made and then recorded, a move is done and then recorded, and a removal is marked, done and
+recorded; cut short in between, the next plan finds both sides agreeing (or the mark) and records it.
+A removal is counted in the transaction that records it (`Store::recent_deletions`) when the plan says
+so, also when a crash came in between; every answer to a stop begins the count anew. A place that would
+make the base's folders a loop is not recorded, and the item is forgotten: the next plan finds it again.
+An interim name and its mark are in the base before the move. When the database or the journal cannot
+be written the cycle ends at once.
+
+**While my-drive only downloads (M3)** nothing on the drive is ever changed, and what was done here
+stays:
+
+| Here | On the drive | What happens |
+| --- | --- | --- |
+| new | – | stays, not uploaded |
+| edited | as synced | stays as it is |
+| edited | edited | both kept: the drive's version gets the name, yours the conflict name |
+| edited | deleted | stays, no longer synced |
+| as synced | edited | replaced; the old version is in the trash |
+| as synced | deleted | to the trash, within the safety limits |
+| deleted | as synced | stays deleted here |
+| deleted | edited | comes back: the change is newer than what was deleted |
+| renamed or moved | edited | the new content comes to where the file is now |
+| renamed or moved | renamed or moved | follows the drive |
+| renamed or moved | deleted | stays, no longer synced |
+
+Deletions made here in M3 are in the base as such. **M4 must not take them for new ones:** a base made
+while only downloading is merged afresh when two-way sync begins.
+
+**Checks.** `LocalAsScanned`, `LocalFree` and `LocalHoldsOnly` are made by the calls of `crates/local`,
+with the state the scan saw or an earlier step left. `RemoteAsSeen` for a file's content is the
+download's own proof; for names and folders it is what the feed last told, read right before: these steps
+change only this computer, so a newer name costs one more move and never a file. `RemoteGone` is a
+request to the drive, right before the trash. A step whose kind of check the engine does not know is not
+done.
+
+**What waits and what fails.** Offline, throttled and Microsoft's errors end the cycle, keep what was
+downloaded, and wait: the time asked for, else 5 s doubling to 5 minutes. A full disk ends it and is looked
+at again each minute. A file in use, or one that OneDrive is not ready to give (`try_later`: an hour,
+doubling to a day), waits alone. When the drive no longer has a version its feed listed, the feed is asked
+for and has 5 minutes to tell; asked for in vain again, the file is reported and waits like one that failed.
+A file refused, or started again `MAX_RESTARTS` times, is reported and not asked for again before it changes
+there. Without a usable trash the steps that need one wait, and the others go on.
+
+**A stop keeps its number** while everything it shows would still be deleted; what comes later is
+not in it. An answer names that number, holds for the files it shows, and is kept until a plan is
+empty. It is not stored: after a restart the user is asked again about what is left.
+
+**Kept over restarts,** beside the database: the journal of temporary files, and the issues with the
+time each began and is tried again.
 
 ### Where a sync root may be
 
@@ -2226,6 +2424,58 @@ Everything goes through freedesktop standards, and through the portal when runni
   window-manager bars and Ubuntu's GNOME show it; stock GNOME does not. So the tray is a shortcut,
   never the only way in: the window, opened from the application menu or by starting the app again,
   shows everything, and notifications speak only when something needs the user.
+- **The background services** (`crates/desktop`, decided 2026-12-22 with M6). Rules they share:
+  - **A missing service is a state, not a failure** (`Unavailable`: missing, not answering, refused,
+    nonsense, bus closed). Each service is followed by the owner of its name, so one that comes late
+    or starts again is used without restarting my-drive. A missing service is waited for, not
+    polled. One that is there and fails is asked again, after 5 seconds doubling to 5 minutes, also
+    when it says that it lacks the object or the method: it may still be starting. The one
+    exception is the network portal in the Flatpak, which the bus starts when it is called: it is
+    asked again on the same schedule while it is missing.
+  - **Every call ends** (10 or 20 seconds), and every signal is checked for its sender: it counts
+    only from the present owner of the name, since any program may send a signal straight to us.
+    Signals are read by tasks that never wait and drop what does not fit, because zbus stops the
+    whole connection for one full queue. Dropping a service's handle ends it.
+  - **Notifications**: one task speaks to the server, so replacing and withdrawing keep their order.
+    The numbers of a server that quit are thrown away (they could name another program's
+    notification) and nothing is shown again by itself: the user may have closed it. The portal
+    keeps our own keys, so those stay valid. At most 64 are kept on the screen; the oldest goes.
+    The daemon withdraws all before it quits, because nothing would answer their buttons.
+  - **The tray has a bus connection of its own**: the standard has no way to take an icon back but
+    to leave the bus, and this lets the setting turn it off while the daemon runs. Menu numbers are
+    never used twice, so a click that crosses a change does what the user saw, or nothing. The
+    standard has no bold text, so the menu's header is two lines that cannot be pressed. At most 20
+    folders are listed, then "More folders in my-drive…". Changes are announced at most four times
+    a second. The icon is never `Passive`, which trays hide.
+  - **Tray icons** are symbolic SVGs (`crates/desktop/icons`), named after the application id so
+    that Flatpak exports them; the packages install them in `hicolor/symbolic/apps`. The desktop
+    colours them to match its panel. The same shapes go along as grey pixels for a tray that does
+    not find the names.
+  - **Metered network**: `NetworkManager`'s guess that a network is metered (a phone's hotspot)
+    counts. A system without `NetworkManager` is "unknown": my-drive tries its transfers.
+  - **Sleep**: logind in the Flatpak too, not the Inhibit portal, which can only keep the computer
+    awake, and my-drive never does that. The inhibitor is of the kind that delays, held only while
+    the engine holds a `SleepHold`; the daemon has 4 seconds to pause its transfers (logind's own
+    limit is 5 by default).
+  - **Start at login**: `EnableUnitFiles` and `DisableUnitFiles` on `my-drived.service`, read back
+    afterwards, never forced; a masked unit and one enabled for all users are told apart. The
+    running daemon is not touched. A unit enabled only until the next start of the computer
+    (`enabled-runtime`) counts as off. The Background portal tells no state, so the daemon stores
+    what it last granted. **The portal cannot take back its question**: `Close` waits for the same
+    lock as the open dialog (xdg-desktop-portal 1.22), so the user's "Allow" counts however late it
+    comes. After 5 minutes the setting says that nobody answered, and my-drive keeps listening until
+    the answer comes or the portal quits (`Autostart::granted`). When the user took away the
+    permission to run in the background, the portal refuses to turn it off as well and leaves its
+    entry, so the stored state stays on and the setting says so. A system without a systemd
+    user manager has no start at login yet.
+  - **Folders and files**: only folders are opened; a file is shown in its folder, never opened,
+    because opening could run it. The portal refuses a descriptor of `O_PATH` with `O_NOFOLLOW`
+    and, from the Flatpak, any that could write, so what the engine opened is opened again for
+    reading only, through the descriptor, and compared by device and inode. For a link, a pipe, a
+    device or an unreadable file, the folder it is in is opened.
+  - **No battery saver**: DESIGN asks for none.
+  - **Tests** run fakes of every service on private buses (`crates/desktop/tests`): restarts, late
+    and missing services, silence, wrong types, strangers' signals, floods.
 
 ## 9. Packaging
 
@@ -2248,6 +2498,34 @@ Everything goes through freedesktop standards, and through the portal when runni
 Notifications, background running, trash, metered network and the light/dark preference go through
 portals and need no permission. Flathub's linter is run on this list before the first submission.
 
+**How the packages are made** (2026-12-22; the files and the steps are in `packaging/README.md`):
+
+- **Three native packages**: `my-drive-daemon` (the service, its unit and activation file, no Qt),
+  `my-drive` (the window) and `my-drive-cli` (the command line, no Qt). The last two need the
+  first in exactly their own version. Someone with a desktop installs `my-drive` and gets what it
+  needs; a server installs `my-drive-cli` and gets no Qt.
+- **Built for** Fedora 45, openSUSE Tumbleweed, Debian 13 and Ubuntu 26.04 LTS, each in its own
+  container against its own Qt. A `.deb` fits only the release it was built for, so its version
+  names it (`-1~debian13`). Debian 13's Rust is older than our minimum: there the compiler comes
+  from trixie-backports, everything else from the release.
+- **One build for all**: every package runs `packaging/build-programs.sh` and
+  `packaging/install.sh` on the same source archive and the same archive of vendored crates,
+  without a network, with the distribution's own hardening flags. GCC's LTO is off (the window is
+  linked with lld, which cannot read GCC's LTO objects); Rust's is on.
+- **One version**, `[workspace.package] version` in `Cargo.toml`; the packages' versions are
+  derived from it (`0.1.0-dev` becomes `0.1.0~dev`, which sorts before `0.1.0`), and a check in CI
+  compares it with `Cargo.lock`, `CHANGELOG.md`, the AppStream releases and a release's tag.
+- **An upgrade restarts a running daemon**, a removal stops it; neither touches the user's files,
+  and installing enables the unit for nobody ("Start at login" is each user's choice).
+- **The Flatpak exports an activation file**, without `SystemdService=`: the host's session bus
+  then starts the daemon in the app's sandbox when the window asks for it. This needs no
+  permission. The Background portal stays the way to start it at login (M6).
+- **The Flatpak does not work yet** (2026-12-22): it builds, its programs start and the bus starts
+  the daemon, but inside a sandbox the window cannot check the daemon through systemd and refuses
+  it. That needs the `Hello`/`Prove` handshake (§4), not a wider permission.
+- **CI builds, checks, installs, upgrades and removes every package** on each push and publishes
+  none of them. The release workflow makes a draft only, and only the owner can start it.
+
 **Qt:** 6.8 is the oldest Qt we build against. Native packages therefore need Debian 13 or newer,
 Ubuntu 25.04 or newer, or a current Fedora or openSUSE; older releases (Ubuntu 24.04 ships Qt 6.4)
 use the Flatpak.
@@ -2258,8 +2536,13 @@ DESIGN §4.1), which Qt keeps stable only within a minor version, and it calls v
 of it. A native package is therefore built against one Qt and runs only with that Qt, exactly as
 every distribution handles programs that use Qt's private API:
 
-- **Fedora**: `Requires: qt6-qtbase%{?_isa} = %{_qt6_version}` (the Fedora Qt packaging
-  guideline for private API users); a Qt update rebuilds the package.
+- **Fedora and openSUSE** (changed 2026-12-22): at least the Qt built against and below the next
+  minor, for Qt Gui and for the QML modules: `(qt6-qtbase-gui >= 6.12.1 with qt6-qtbase-gui <
+  6.13~)` (openSUSE: `libQt6Gui6`, `qt6-declarative-imports`). Until 2026-12-22 this said the exact
+  patch version, as Fedora's guideline asks of its own packages, which Fedora rebuilds with every
+  Qt update. Nobody rebuilds ours that way: an exact pin would hold back each Qt patch release,
+  security fixes included, on every machine with my-drive. The interface we use is stable within a
+  minor version, so that is what is pinned. A new Qt minor needs a new build.
 - **Debian and Ubuntu**: `Depends: qt6-base-private-abi (= <the Qt version built against>)`, the
   virtual package Qt's core library provides for this (Debian 13: `libqt6core6t64` provides
   `qt6-base-private-abi (= 6.8.2)`, checked in a `debian:trixie` container on 2026-12-15); a Qt
@@ -2368,55 +2651,3 @@ A notification when something needs the user; silence otherwise.
   finds errors.
 - The state database is created 0600 in a 0700 folder under `$XDG_STATE_HOME` (§6, "The state
   database"); the cache 0700.
-- **The background services** (`crates/desktop`, decided 2026-12-22 with M6). Rules they share:
-  - **A missing service is a state, not a failure** (`Unavailable`: missing, not answering, refused,
-    nonsense, bus closed). Each service is followed by the owner of its name, so one that comes late
-    or starts again is used without restarting my-drive. A missing service is waited for, not
-    polled. One that is there and fails is asked again, after 5 seconds doubling to 5 minutes, also
-    when it says that it lacks the object or the method: it may still be starting. The one
-    exception is the network portal in the Flatpak, which the bus starts when it is called: it is
-    asked again on the same schedule while it is missing.
-  - **Every call ends** (10 or 20 seconds), and every signal is checked for its sender: it counts
-    only from the present owner of the name, since any program may send a signal straight to us.
-    Signals are read by tasks that never wait and drop what does not fit, because zbus stops the
-    whole connection for one full queue. Dropping a service's handle ends it.
-  - **Notifications**: one task speaks to the server, so replacing and withdrawing keep their order.
-    The numbers of a server that quit are thrown away (they could name another program's
-    notification) and nothing is shown again by itself: the user may have closed it. The portal
-    keeps our own keys, so those stay valid. At most 64 are kept on the screen; the oldest goes.
-    The daemon withdraws all before it quits, because nothing would answer their buttons.
-  - **The tray has a bus connection of its own**: the standard has no way to take an icon back but
-    to leave the bus, and this lets the setting turn it off while the daemon runs. Menu numbers are
-    never used twice, so a click that crosses a change does what the user saw, or nothing. The
-    standard has no bold text, so the menu's header is two lines that cannot be pressed. At most 20
-    folders are listed, then "More folders in my-drive…". Changes are announced at most four times
-    a second. The icon is never `Passive`, which trays hide.
-  - **Tray icons** are symbolic SVGs (`crates/desktop/icons`), named after the application id so
-    that Flatpak exports them; the packages install them in `hicolor/symbolic/apps`. The desktop
-    colours them to match its panel. The same shapes go along as grey pixels for a tray that does
-    not find the names.
-  - **Metered network**: `NetworkManager`'s guess that a network is metered (a phone's hotspot)
-    counts. A system without `NetworkManager` is "unknown": my-drive tries its transfers.
-  - **Sleep**: logind in the Flatpak too, not the Inhibit portal, which can only keep the computer
-    awake, and my-drive never does that. The inhibitor is of the kind that delays, held only while
-    the engine holds a `SleepHold`; the daemon has 4 seconds to pause its transfers (logind's own
-    limit is 5 by default).
-  - **Start at login**: `EnableUnitFiles` and `DisableUnitFiles` on `my-drived.service`, read back
-    afterwards, never forced; a masked unit and one enabled for all users are told apart. The
-    running daemon is not touched. A unit enabled only until the next start of the computer
-    (`enabled-runtime`) counts as off. The Background portal tells no state, so the daemon stores
-    what it last granted. **The portal cannot take back its question**: `Close` waits for the same
-    lock as the open dialog (xdg-desktop-portal 1.22), so the user's "Allow" counts however late it
-    comes. After 5 minutes the setting says that nobody answered, and my-drive keeps listening until
-    the answer comes or the portal quits (`Autostart::granted`). When the user took away the
-    permission to run in the background, the portal refuses to turn it off as well and leaves its
-    entry, so the stored state stays on and the setting says so. A system without a systemd
-    user manager has no start at login yet.
-  - **Folders and files**: only folders are opened; a file is shown in its folder, never opened,
-    because opening could run it. The portal refuses a descriptor of `O_PATH` with `O_NOFOLLOW`
-    and, from the Flatpak, any that could write, so what the engine opened is opened again for
-    reading only, through the descriptor, and compared by device and inode. For a link, a pipe, a
-    device or an unreadable file, the folder it is in is opened.
-  - **No battery saver**: DESIGN asks for none.
-  - **Tests** run fakes of every service on private buses (`crates/desktop/tests`): restarts, late
-    and missing services, silence, wrong types, strangers' signals, floods.

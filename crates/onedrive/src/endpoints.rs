@@ -67,6 +67,8 @@ pub(crate) struct Endpoints {
     pub(crate) timing: Timing,
     /// Whether these are the test addresses: plain HTTP to loopback, no proxy.
     pub(crate) is_test: bool,
+    /// Tests only: the address that stands for a `SharePoint` host, and that host's name.
+    pub(crate) sharepoint: Option<(Url, String)>,
 }
 
 impl Endpoints {
@@ -92,6 +94,7 @@ impl Endpoints {
             graph: Url::parse(graph).map_err(invalid)?,
             timing,
             is_test,
+            sharepoint: None,
         })
     }
 }
@@ -113,32 +116,8 @@ impl TestEndpoints {
     /// Checks that both addresses are plain HTTP on a loopback address and builds the
     /// endpoints, with short retry and poll timing.
     pub(crate) fn into_endpoints(self) -> Result<Endpoints, Error> {
-        fn loopback_base(text: &str) -> Result<Url, Error> {
-            let refuse = Error::InvalidResponse {
-                reason: "a test endpoint must be http://127.0.0.1, http://[::1] or http://localhost",
-            };
-            let url = Url::parse(text).map_err(|_| Error::InvalidResponse {
-                reason: "a test endpoint is not a valid URL",
-            })?;
-            let loopback = match url.host() {
-                Some(url::Host::Ipv4(address)) => address.is_loopback(),
-                Some(url::Host::Ipv6(address)) => address.is_loopback(),
-                Some(url::Host::Domain(name)) => name == "localhost",
-                None => false,
-            };
-            if url.scheme() != "http"
-                || !loopback
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.query().is_some()
-                || !url.path().ends_with('/')
-            {
-                return Err(refuse);
-            }
-            Ok(url)
-        }
-        let login = loopback_base(&self.login)?;
-        let graph = loopback_base(&self.graph)?;
+        let login = Self::loopback_base(&self.login)?;
+        let graph = Self::loopback_base(&self.graph)?;
         let join = |base: &Url, path: &str| {
             base.join(path)
                 .map(String::from)
@@ -159,6 +138,32 @@ impl TestEndpoints {
             true,
         )
     }
+
+    /// `text` as an address on this computer, in plain HTTP.
+    pub(crate) fn loopback_base(text: &str) -> Result<Url, Error> {
+        let refuse = Error::InvalidResponse {
+            reason: "a test endpoint must be http://127.0.0.1, http://[::1] or http://localhost",
+        };
+        let url = Url::parse(text).map_err(|_| Error::InvalidResponse {
+            reason: "a test endpoint is not a valid URL",
+        })?;
+        let loopback = match url.host() {
+            Some(url::Host::Ipv4(address)) => address.is_loopback(),
+            Some(url::Host::Ipv6(address)) => address.is_loopback(),
+            Some(url::Host::Domain(name)) => name == "localhost",
+            None => false,
+        };
+        if url.scheme() != "http"
+            || !loopback
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || !url.path().ends_with('/')
+        {
+            return Err(refuse);
+        }
+        Ok(url)
+    }
 }
 
 #[cfg(test)]
@@ -169,6 +174,7 @@ mod tests {
     fn production_endpoints_are_microsofts_https_addresses() {
         let endpoints = Endpoints::microsoft().unwrap();
         assert!(!endpoints.is_test);
+        assert!(endpoints.sharepoint.is_none());
         assert_eq!(
             endpoints.authorize.as_str(),
             "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"

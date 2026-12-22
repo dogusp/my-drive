@@ -69,9 +69,34 @@
 //! | `Selection` | method | `(s account) → a{sv}` | own | [`types::Selection`]: the excluded folders' ids |
 //! | `SetSelection` | method | `(s account, as excluded) → ()` | own | replace them, at most 10,000, all or none; stored only, until M5 syncs by them |
 //! | `DismissTreeNotice` | method | `(s account) → ()` | own | the user has seen `FolderTreeStatus`' `notice` |
+//! | `ProposedSyncRoot` | method | `(s account) → s` | own | the path proposed for the sync folder |
+//! | `CheckSyncRoot` | method | `(s account, s path) → a{sv}` | own | [`types::FolderCheck`]: whether a folder can be the sync folder, with a `check_token` |
+//! | `FinishSetup` | method | `(s account, s check_token, as excluded) → a{sv}` | own | [`types::SetupAnswer`]: make the checked folder the sync folder and start syncing |
+//! | `LocateSyncRoot` | method | `(s account, s path) → a{sv}` | own | [`types::FolderCheck`]: the sync folder found again (`same`, and it goes on), or another |
+//! | `UseSyncRoot` | method | `(s account, s check_token) → a{sv}` | own | [`types::SetupAnswer`]: sync with the checked folder in place of the account's, as a merge |
+//! | `DownloadAgain` | method | `(s account) → a{sv}` | own | [`types::SetupAnswer`]: download everything again into a folder that is gone or was emptied |
+//! | `ContinueWithFolder` | method | `(s account) → a{sv}` | own | [`types::SetupAnswer`]: go on with a folder that lost only its marker |
+//! | `PrepareAdoptDrive` | method | `(s account) → a{sv}` | own | [`types::DriveAdoption`]: what syncing with the drive that replaced the account's means |
+//! | `AdoptReplacedDrive` | method | `(s account, s drive_token) → s` | own | [`types::AdoptResult`]: sync with that drive, as a merge |
+//! | `SyncRootStatus` | method | `(s account) → a{sv}` | any | [`types::SyncRootStatus`]: free space, and the trash |
+//! | `SyncProgress` | method | `(s account) → a{sv}` | any | [`types::SyncProgress`]: what syncs right now |
+//! | `Activity` | method | `(s account, t before, u limit) → a{sv}` | any | [`types::ActivityPage`]: what was done, the newest first, before that entry (0: from the newest) |
+//! | `SyncIssues` | method | `(s account) → a{sv}` | any | [`types::SyncIssues`]: what does not sync, counted by group, no names |
+//! | `SyncIssueItems` | method | `(s account, s group, s section, s after_id, u limit) → a{sv}` | own | [`types::IssuePage`]: the files of one group |
+//! | `RetrySyncIssues` | method | `(s account, s group) → ()` | any | try a group again in the next sync |
+//! | `DismissSyncIssues` | method | `(s account, s group) → ()` | own | the user has seen a group's news |
+//! | `SafetyStops` | method | `(s account) → aa{sv}` | any | [`types::SafetyStop`] for each decision that waits, in the order to look at them |
+//! | `SafetyStopFiles` | method | `(s account, s stop, u offset, u limit, s sort) → a{sv}` | own | [`types::StopFilePage`], sorted by [`types::StopSort`] |
+//! | `ResolveSafetyStop` | method | `(s account, s stop, s choice) → s` | own | [`types::StopAnswer`] to a [`types::StopChoice`], for exactly the stop's files |
+//! | `Pause`, `Resume` | method | `(s account) → ()` | any | stop syncing, over restarts too, and go on |
+//! | `OpenSyncRoot` | method | `(s account, s activation_token) → s` | any | [`types::ShowResult`]: open the sync folder in the file manager |
+//! | `ShowInFolder` | method | `(s account, s path, s activation_token) → s` | any | [`types::ShowResult`]: show something in the sync folder there; it is never opened |
 //! | `AccountsChanged` | signal, to all | `()` | | the list changed: read `ListAccounts` again |
-//! | `AccountChanged` | signal, to all | `(s account)` | | an account's status, storage or details changed |
+//! | `AccountChanged` | signal, to all | `(s account)` | | an account's status, storage, details, safety stops, or its folder's disk and trash changed |
 //! | `FolderTreeChanged` | signal, to all | `(s account)` | | the tree, its status or the excluded folders changed; at most about once a second while a drive is listed |
+//! | `SyncProgressChanged` | signal, to all | `(s account)` | | `SyncProgress` changed; at most twice a second, as the two below |
+//! | `ActivityChanged` | signal, to all | `(s account)` | | something was done |
+//! | `SyncIssuesChanged` | signal, to all | `(s account)` | | the files that do not sync changed |
 //! | `SignInProgress` | signal, to the caller only | `(s id, s step, a{sv} data)` | | [`types::SignInStep`] |
 //! | `SignOutProgress` | signal, to the caller only | `(s id, s step, a{sv} data)` | | [`types::SignOutStep`] |
 //!
@@ -82,7 +107,8 @@
 //!
 //! The daemon's errors ([`DaemonError`]): `NotAllowed`, `UnknownAccount`, `UnknownSignIn`,
 //! `UnknownSignOut`, `InvalidArgument`, `Busy`, `TooManyAccounts`, `TooManySignIns`,
-//! `UnknownFolder`, `TreeNotReady`, `Failed`, all under [`ERROR_PREFIX`].
+//! `UnknownFolder`, `TreeNotReady`, `NoSyncRoot`, `HasSyncRoot`, `UnknownCheck`, `UnknownStop`,
+//! `NotReplaced`, `Failed`, all under [`ERROR_PREFIX`].
 //!
 //! The interface carries names, states and progress, never tokens, pre-authenticated URLs or
 //! file contents. Every argument a method receives is untrusted input: ids are checked for their

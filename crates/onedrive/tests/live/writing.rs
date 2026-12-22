@@ -505,3 +505,43 @@ async fn live_a_deferred_session_makes_no_file_before_its_commit() -> Live {
     })
     .await
 }
+
+/// The addresses of April 2027, today: the same upload session with `tempauth` taken out of its
+/// address, which `SharePoint` then opens only with its own token. Needs the work test account and
+/// its agreement to `MyFiles.Write` (ROADMAP, M4); it says which of the two is missing.
+#[tokio::test]
+#[ignore = "live: needs MY_DRIVE_LIVE=1 and a stored test account sign-in; writes to its folder"]
+async fn live_an_upload_address_without_tempauth_opens_with_sharepoints_token() -> Live {
+    in_a_folder("sharepoint token", async |place| {
+        if place.drive.as_str().len() <= 16 {
+            eprintln!("skipped: a personal drive has no SharePoint address");
+            return Ok(());
+        }
+        let bytes: Vec<u8> = (0..11 * 1024 * 1024_u32)
+            .map(|at| at.to_le_bytes()[1] ^ 0x5a)
+            .collect();
+        let upload = place.new_file("a.bin", &bytes);
+        let session = place.start(&upload).await?;
+        let mut address = url::Url::parse(session.url().expose_secret()).map_err(text)?;
+        let rest: Vec<(String, String)> = (address.query_pairs().into_owned())
+            .filter(|(name, _)| !name.eq_ignore_ascii_case("tempauth"))
+            .collect();
+        address.query_pairs_mut().clear().extend_pairs(rest);
+        let address = UploadUrl::new(address.into()).map_err(text)?;
+        match probing::sharepoint_token(&place.graph, &address).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err("the session is not on a SharePoint host".to_owned()),
+            Err(error) => {
+                let details = error.details_text().unwrap_or_default();
+                return Err(format!("no token: {error}\n{details}"));
+            }
+        }
+        let mut session = UploadSession::stored(address, session.record().clone());
+        let item = done("the upload", place.go_on(&mut session, &bytes).await?)?;
+        if item.size != Some(bytes.len() as u64) {
+            return Err(format!("another size: {:?}", item.size));
+        }
+        Ok(())
+    })
+    .await
+}

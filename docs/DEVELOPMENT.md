@@ -9,7 +9,7 @@ my-drive is built and run on Linux only. The owner develops on Fedora.
 | Rust | latest stable, edition 2024; 1.89 at least (`rust-version`, set by zbus 6.6) | `rustup` (https://rustup.rs) | the same |
 | D-Bus daemon | for the tests: each D-Bus test runs its own private bus | `dbus-daemon` | `dbus-daemon` |
 | GNOME Keyring | for the tests: the Secret Service tests run their own `gnome-keyring-daemon` on a private bus | `gnome-keyring` | `gnome-keyring` |
-| Qt | 6.8 or newer: Qt Network (for the window's network guard), Qt Quick, its Templates, Layouts and Shapes; Qt Quick Test for the QML tests | `qt6-qtbase-devel qt6-qtdeclarative-devel` (every QML module below is in `qt6-qtdeclarative`) | `qt6-base-dev qt6-declarative-dev`, and the QML modules the window loads at run time: `qml6-module-qtquick`, `qml6-module-qtquick-templates`, `qml6-module-qtquick-layouts`, `qml6-module-qtquick-shapes`, `qml6-module-qtquick-window`, `qml6-module-qtqml-workerscript`; for the QML tests `qml6-module-qttest` |
+| Qt | 6.8 or newer: Qt Network (for the window's network guard), Qt Quick, its Templates, Effects, Layouts and Shapes; Qt Quick Test for the QML tests | `qt6-qtbase-devel qt6-qtdeclarative-devel` (every QML module below is in `qt6-qtdeclarative`) | `qt6-base-dev qt6-declarative-dev`, and the QML modules the window loads at run time: `qml6-module-qtquick`, `qml6-module-qtquick-templates`, `qml6-module-qtquick-effects`, `qml6-module-qtquick-layouts`, `qml6-module-qtquick-shapes`, `qml6-module-qtquick-window`, `qml6-module-qtqml-workerscript`; for the QML tests `qml6-module-qttest` |
 | Qt's private headers | Qt Gui's QPA header `qpa/qplatformnativeinterface.h`, for the window's Wayland surface and the xcb plugin's startup-id functions (single instance, DESIGN §4.1). QPA is Qt's semi-private API: the window is built for one Qt minor version and must be rebuilt when Qt's minor version changes (packages pin it, ARCHITECTURE §9). The Qt must have both Wayland and X11 support, or the build stops | `qt6-qtbase-private-devel` | `qt6-base-private-dev` |
 | Wayland | `wayland-scanner` (generates the xdg-activation client from `app/cpp/protocols/`) and libwayland-client | `wayland-devel` | `libwayland-dev libwayland-bin` |
 | libxcb | the startup-notification message of an open window on X11 | `libxcb-devel` | `libxcb1-dev` |
@@ -343,6 +343,14 @@ licence for stops the run, and so does any text that would put a control charact
 line feed, DEL, C1), a Unicode format character (category Cf, bidirectional controls among them)
 or U+2028/U+2029 into the file; the error names the crate or asset it came from. A new bundled
 font, icon set or Wayland protocol is added to `ASSETS` in the script.
+
+## Packages
+
+`packaging/run.sh --out /some/new/folder fedora` builds the .rpm packages of the last commit in a
+container, checks them, and installs, upgrades and removes them in another; `opensuse`,
+`debian13`, `ubuntu26.04` and `flatpak` do the same for theirs. It needs podman and installs nothing
+on this machine (`packaging/README.md`, "Building the packages"). A change users will notice also
+gets a line under "Unreleased" in `CHANGELOG.md`.
 
 ## Rules for changes
 

@@ -1,0 +1,26 @@
+[package]
+name = "my-drive-sync"
+description = "my-drive's sync planner: compares the base, the remote tree and the local tree, and says what to do, in which order and under which conditions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[features]
+# The simulation of both sides with a reference executor (`src/simulation.rs`), for the property
+# tests and the fuzz target. No shipped program enables it.
+fuzzing = []
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+# The crate itself with its simulation, for `tests/`.
+my-drive-sync = { path = ".", features = ["fuzzing"] }
+proptest.workspace = true
+
+[lints]
+workspace = true

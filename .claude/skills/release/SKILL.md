@@ -63,12 +63,13 @@ description: How my-drive is versioned, built in CI and released: GitHub Actions
     lists for the asset), not Fedora's package; PyYAML comes from Fedora (`python3-pyyaml`).
     A finding is fixed, or disabled with `# shellcheck disable=SCxxxx` and a reason on the line
     above it in the script.
-  The AppStream metainfo joins this job when it is written (R1): `appstreamcli validate --explain`.
+  - `shellcheck` on the scripts of `packaging/`.
+- `packages` (`packages.yml`, also called by the release workflow): `packaging/run.sh` for Fedora,
+  openSUSE, Debian 13, Ubuntu 26.04 and the Flatpak, side by side: built offline from one set of
+  sources, linted, installed, upgraded and removed in containers. It keeps no package: only the
+  release workflow asks for that. The same script runs locally; what it does and the files it
+  uses are in `packaging/README.md`.
 - `hooks`: the tests of `.claude/hooks`.
-- **The Flatpak build joins CI together with its manifest** (`packaging/flatpak/`, M6/R1):
-  `flatpak-builder` against the KDE runtime, plus Flathub's linter
-  (`flatpak-builder-lint manifest` and `repo`). Until the manifest exists there is no Flatpak job
-  and no placeholder; R1 is not done without it.
 - Every third-party action pinned to a full commit SHA with its version in a comment;
   `.github/dependabot.yml` proposes updates once a month. Tools a step downloads are pinned by
   version and SHA-256.
@@ -90,9 +91,14 @@ be prepared in advance.
 ## Versions
 - Semantic Versioning, one version for the workspace. `CHANGELOG.md` in Keep a Changelog form:
   user-facing words, `Unreleased` on top.
-- Release: move `Unreleased` under the new version and date, bump `Cargo.toml`, commit
-  "Release X.Y.Z: <headline>", tag `vX.Y.Z`, push, create the GitHub release with that changelog
-  section as notes, attach the packages and their SHA-256 checksums.
+- The version stands in `Cargo.toml` only; `packaging/package.py check` compares everything that
+  repeats it, and `package.py bump X.Y.Z` writes it everywhere, dates the changelog and lists the
+  release in the AppStream metainfo.
+- Release: the steps are in `packaging/README.md`, "Releasing". `.github/workflows/release.yml` builds
+  the packages of the tag and makes a **draft** GitHub release with the changelog section as
+  notes and the SHA-256 checksums. It starts only by hand, by the owner, on a tag, and only once
+  the owner has set the repository variable `RELEASES_ENABLED`. Never set it, start it or tag for
+  them.
 
 ## Third-party licences
 - Our programs statically link Rust crates under MIT, Apache-2.0, BSD, ISC, Zlib, Unicode and
@@ -121,6 +127,7 @@ be prepared in advance.
 
 ## Packages
 - Flatpak (`packaging/flatpak/`, KDE runtime), submitted to Flathub at the first release.
-- `.rpm` (built in the Fedora container) and `.deb` (built in the Debian 13 container, against the
-  system Qt) with the systemd user unit and the D-Bus
-  activation file; the only packages with files on demand (FUSE).
+- `.rpm` (`packaging/rpm/`: Fedora, openSUSE) and `.deb` (`packaging/debian/`: Debian 13, Ubuntu
+  26.04), each built against its system's own Qt: `my-drive-daemon` (with the systemd user unit
+  and the D-Bus activation file), `my-drive` and `my-drive-cli`; the only packages with files on
+  demand (FUSE, phase 3).

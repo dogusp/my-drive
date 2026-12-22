@@ -1,0 +1,42 @@
+.\" SPDX-License-Identifier: GPL-3.0-or-later
+.TH MY-DRIVED 1 "" "my-drive" "User Commands"
+.SH NAME
+my-drived \- background service of the my-drive cloud drive client
+.SH SYNOPSIS
+.B my-drived
+.RB [ \-\-help " | " \-\-version ]
+.SH DESCRIPTION
+Holds your accounts and serves the my-drive window over the D-Bus session bus. You do not need to
+start it: the session bus starts it, as the systemd user service
+.BR my-drived.service ,
+when the window asks for it. One runs for each user.
+.SH OPTIONS
+.TP
+.BR \-h ", " \-\-help
+Show a short help and exit.
+.TP
+.BR \-V ", " \-\-version
+Show the version and exit.
+.SH ENVIRONMENT
+.TP
+.B MY_DRIVE_LOG
+What is written to the log, for example
+.B info
+or
+.BR debug .
+.SH FILES
+.TP
+.I $XDG_STATE_HOME/my-drive/
+The accounts and their state. Sign-ins are kept in the desktop's keyring, not here. Removing the
+package leaves this folder as it is.
+.SH EXAMPLES
+Show the service's log:
+.PP
+.RS
+journalctl \-\-user \-\-unit my\-drived.service
+.RE
+.SH SEE ALSO
+.BR my-drive (1),
+.BR systemctl (1)
+.PP
+.I https://github.com/dogusp/my-drive

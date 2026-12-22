@@ -1,0 +1,102 @@
+# The packages of my-drive: built, checked, installed, upgraded and removed, each in containers of
+# its own distribution, by packaging/run.sh (packaging/README.md). It publishes nothing.
+#
+# Called by ci.yml on every push and pull request, and by release.yml, which alone asks for the
+# packages to be kept (`keep`): packages of a build nobody has tested must not be lying around to
+# be taken for a release.
+#
+# The five targets run side by side; each compiles the two programs once, in release mode, as the
+# package does, so there is nothing a cache could give them.
+
+name: Packages
+
+on:
+  workflow_call:
+    inputs:
+      keep:
+        description: Keep the packages as artifacts of this run
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  sources:
+    name: Versions and sources
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the package tool
+        run: python3 -I -m unittest discover -s packaging/tests -p 'test_*.py' -v
+
+      - name: Versions agree
+        run: python3 -I packaging/package.py check
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          cargo --version
+
+      # The project's source, every crate of Cargo.lock, and what each package is built from: made
+      # once, so that every package comes from the same bytes.
+      - name: Make the sources
+        run: python3 -I packaging/package.py sources --out "$RUNNER_TEMP/out/sources"
+
+      - name: Hand the sources to the package jobs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sources
+          path: ${{ runner.temp }}/out/sources
+          # A release waits for the owner's approval, and the sources go with it.
+          retention-days: ${{ inputs.keep && 5 || 1 }}
+          if-no-files-found: error
+
+  package:
+    name: Package (${{ matrix.target }})
+    needs: sources
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [fedora, opensuse, debian13, ubuntu26.04, flatpak]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get the sources
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sources
+          path: ${{ runner.temp }}/out/sources
+
+      # Ubuntu's AppArmor takes away the capabilities of a sandbox made by an unprivileged user;
+      # bubblewrap, inside the container, makes one. This machine is thrown away after the job.
+      - name: Allow flatpak-builder its sandbox
+        if: matrix.target == 'flatpak'
+        run: sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Build, check and test
+        env:
+          TARGET: ${{ matrix.target }}
+        run: packaging/run.sh --out "$RUNNER_TEMP/out" --jobs "$(nproc)" "$TARGET"
+
+      - name: Keep the packages
+        if: inputs.keep
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/out/${{ matrix.target }}/*
+            !${{ runner.temp }}/out/${{ matrix.target }}/upgrade
+          retention-days: 5
+          if-no-files-found: error

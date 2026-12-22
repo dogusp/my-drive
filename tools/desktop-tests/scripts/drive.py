@@ -57,6 +57,7 @@ from PIL import Image, ImageChops  # noqa: E402
 
 WINDOW = "/opt/my-drive/bin/my-drive"
 DAEMON = "/opt/my-drive/bin/my-drived"
+FAKE_DAEMON = "/opt/my-drive/bin/fake_daemon"
 DAEMON_NAME = "io.github.dogusp.MyDrive.Daemon"
 # This session has no systemd user manager (entrypoint.sh), so the window's owner check
 # (ARCHITECTURE §4) refuses every owner here (it fails closed): the windows of the scenarios run
@@ -71,6 +72,8 @@ ACCENT = {"light": (0x24, 0x57, 0xD6), "dark": (0x7E, 0xA2, 0xFF)}
 # How many pixels of the surface colour a screenshot must hold for the window to count as drawn
 # in that scheme: the 820×600 window has about 490,000 pixels, nearly all surface.
 MIN_SURFACE_PIXELS = 250_000
+# The least contrast between title and title bar of an active window (see `title_contrast`).
+ACTIVE_TITLE_CONTRAST = 7.0
 # How many more accent pixels the focus ring adds around the 38 px high button: its outline is
 # 2 px wide and about 400 px long.
 MIN_RING_PIXELS = 300
@@ -190,6 +193,23 @@ def count_close(image: Image.Image, colour, tolerance: int) -> int:
     return combined.histogram()[255]
 
 
+def title_contrast(image: Image.Image) -> float:
+    """The WCAG contrast between the title in a frame's title bar and the bar behind it. Qt's
+    decorations draw the title of a window without the focus in a faint grey: with `adwaita`,
+    2.8:1 instead of 12.6:1 or more."""
+    def luminance(colour):
+        linear = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+                  for v in (channel / 255 for channel in colour)]
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+    middle = image.width // 2
+    title = image.crop((middle - 100, 14, middle + 100, 38))
+    colours = title.getcolors(title.width * title.height)
+    bar = luminance(max(colours)[1])
+    others = [luminance(colour) for _, colour in colours]
+    return max((max(other, bar) + 0.05) / (min(other, bar) + 0.05) for other in others)
+
+
 # --- Desktops --------------------------------------------------------------------------------
 
 def gsettings(*args: str) -> None:
@@ -296,7 +316,7 @@ class Desktop:
 KEYSYMS = {
     "tab": 0xFF09, "space": 0x20, "enter": 0xFF0D, "return": 0xFF0D, "escape": 0xFF1B,
     "ctrl": 0xFFE3, "shift": 0xFFE1, "alt": 0xFFE9, "super": 0xFFEB,
-    "w": 0x77, "q": 0x71, "n": 0x6E, "comma": 0x2C, "f5": 0xFFC2, "f6": 0xFFC3,
+    "w": 0x77, "q": 0x71, "n": 0x6E, "comma": 0x2C, "slash": 0x2F, "f5": 0xFFC2, "f6": 0xFFC3,
     "up": 0xFF52, "down": 0xFF54, "left": 0xFF51, "right": 0xFF53,
 }
 
@@ -825,6 +845,42 @@ class Window:
         wait_for(reached, f"the window to show the {phase} page", timeout)
 
 
+class FakeDaemon:
+    """The daemon with made-up accounts (`app/examples/fake_daemon.rs`), on the session bus in
+    place of the real one: told what to do line by line, asked what the window called."""
+
+    def __init__(self, log: Path) -> None:
+        with open(log, "w") as stream:
+            self.process = subprocess.Popen([FAKE_DAEMON, WINDOW], stdin=subprocess.PIPE,
+                                            stdout=subprocess.PIPE, stderr=stream, text=True)
+        if self.process.stdout.readline().strip() != "ready":
+            raise HarnessError(f"the fake daemon did not start; see {log.name}")
+
+    def ask(self, line: str) -> str:
+        self.process.stdin.write(line + "\n")
+        self.process.stdin.flush()
+        return self.process.stdout.readline().strip()
+
+    def tell(self, line: str) -> None:
+        answer = self.ask(line)
+        if answer != "ok":
+            raise HarnessError(f"the fake daemon refused {line!r}: {answer!r}")
+
+    def wait_view(self, page: str) -> None:
+        """Waits until the window reports that it shows `page`."""
+        wait_for(lambda: f", {page}," in self.ask("view"), f"the window to show {page}", timeout=10)
+
+    def count(self, call: str) -> int:
+        return self.ask("calls").count(call)
+
+    def stop(self) -> None:
+        self.process.stdin.close()
+        try:
+            self.process.wait(10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+
+
 @dataclass
 class Run:
     desktop: Desktop
@@ -842,7 +898,6 @@ class Run:
     # How the window is started: by the desktop entry's Exec once it is checked.
     command: list[str] = field(default_factory=lambda: [WINDOW])
     # The first running page of each scheme, with the frame Qt picked by itself.
-    default_frame: dict[str, Image.Image] = field(default_factory=dict)
 
     # --- helpers ---
 
@@ -1010,7 +1065,6 @@ class Run:
         self.desktop.park_pointer()
         self.settle()
         image = self.shot(f"{tag}-running")
-        self.default_frame.setdefault(scheme, image)
         self.surface_check(image, scheme, f"[{tag}] running page")
         appearances = window.appearances()
         self.check(f"[{tag}] the portal reports the scheme",
@@ -1107,6 +1161,129 @@ class Run:
         self.stop_daemon()
         by_hand.wait(TIMEOUT)
         self.not_our_service(tag, scheme)
+
+    def accounts(self, scheme: str) -> None:
+        """DESIGN §15: a first account added, its states, Settings and signing out, and the main
+        errors, with the keyboard only, at the default and at the smallest window size, against
+        the fake daemon."""
+        state_file = Path(os.environ["HOME"]) / ".local/state/my-drive/window.toml"
+        for size in ((820, 600), (640, 480)):
+            state_file.unlink(missing_ok=True)
+            self.stop_daemon()
+            tag = f"{scheme}-{size[0]}x{size[1]}"
+            fake = FakeDaemon(self.out / f"fake-daemon-{tag}.log")
+            try:
+                self.accounts_walk(tag, scheme, size, fake)
+            finally:
+                fake.stop()
+                wait_for(lambda: not has_owner(DAEMON_NAME), "the fake daemon to stop")
+                state_file.unlink(missing_ok=True)
+
+    def accounts_walk(self, tag: str, scheme: str, size: tuple[int, int],
+                      fake: FakeDaemon) -> None:
+        window = self.start_window()
+        window.wait_phase("Running")
+        self.focus_check(window)
+        # The compositor's virtual keyboard may exist only from the first key on, and the window
+        # hears of the keyboard after that key: one that does nothing goes first.
+        self.desktop.keys("shift")
+        self.desktop.park_pointer()
+        if size != (820, 600):
+            self.desktop.resize(*size)
+            time.sleep(0.5)
+
+        def shot(name: str) -> Image.Image:
+            self.settle()
+            return self.shot(f"{tag}-{name}")
+
+        def called(what: str, call: str, *keys: str) -> None:
+            before = fake.count(call)
+            self.desktop.keys(*keys)
+            try:
+                wait_for(lambda: fake.count(call) > before, call, timeout=10)
+            except CheckFailed:
+                pass
+            self.check(f"[{tag}] {what}", fake.count(call) > before,
+                       f"{'+'.join(keys)} -> {call} ×{fake.count(call) - before}")
+
+        # Adding an account.
+        fake.wait_view("Welcome")
+        self.surface_check(shot("welcome"), scheme, f"[{tag}] welcome page")
+        self.desktop.keys("enter")
+        fake.wait_view("AddAccount")
+        shot("add-account")
+        called("Enter on Continue in browser starts the sign-in", "BeginSignIn(onedrive", "enter")
+        shot("sign-in-waiting")
+        fake.tell("sign-in keyring")
+        shot("sign-in-keyring")
+        called("Esc cancels the sign-in", "CancelSignIn(", "escape")
+        for plan in ("admin_consent_required", "no_secret_store not_running", "offline"):
+            fake.tell(f"sign-in {plan}")
+            called(f"Enter tries again ({plan})", "BeginSignIn(onedrive", "enter")
+            shot(f"sign-in-{plan.split()[0]}")
+        fake.tell("sign-in ok")
+        called("Enter tries again and signs in", "BeginSignIn(onedrive", "enter")
+        fake.wait_view("Account")
+        shot("account")
+
+        # What an account's page shows and does.
+        fake.tell("state 1 signed_out client_refused")
+        shot("signed-out-client-refused")
+        fake.tell("state 1 keyring_locked")
+        self.settle()
+        called("F6 reaches the page's action, Enter presses it", "UnlockKeyring(", "f6", "enter")
+        shot("keyring-locked")
+        fake.tell("state 1 signed_out ended")
+        fake.tell("sign-in waiting")
+        self.settle()
+        called("Sign in starts from the page", "ReauthenticateAccount(", "enter")
+        shot("sign-in-again")
+        called("Esc closes the dialog and cancels", "CancelSignIn(", "escape")
+        fake.tell("state 1 setup_not_finished")
+        fake.tell("storage 1 full")
+        self.settle()
+        called("F5 checks the account", "CheckNow(", "f5")
+        shot("storage-full")
+        self.desktop.keys("ctrl+shift+slash")
+        shot("shortcuts")
+        self.desktop.keys("escape")
+        # Qt holds shortcuts back while the dialog fades out.
+        self.settle()
+
+        # Settings, and signing out.
+        self.desktop.keys("ctrl+comma")
+        fake.wait_view("Settings")
+        shot("settings-accounts")
+        self.desktop.keys("right")
+        shot("settings-about")
+        self.desktop.keys("left")
+        self.settle()
+        fake.tell("sign-out no_secret_store not_running")
+        # The account's name, Advanced, Sign out.
+        self.desktop.keys("tab", "tab", "tab", "enter")
+        shot("sign-out")
+        called("Tab and Enter sign out", "SignOut(", "tab", "enter")
+        shot("sign-out-failed")
+        self.desktop.keys("escape")
+        self.settle()
+        fake.tell("sign-out ok")
+        self.desktop.keys("enter")
+        self.settle()
+        called("signing out again works", "SignOut(", "tab", "enter")
+        fake.wait_view("Welcome")
+        shot("signed-out")
+        self.check(f"[{tag}] the last account signed out shows the welcome page", True,
+                   fake.ask("view"))
+
+        # Accounts that cannot be loaded are never the welcome page.
+        fake.tell("list-fails")
+        shot("accounts-unavailable")
+        self.desktop.keys("ctrl+q")
+        window.process.wait(TIMEOUT)
+        secrets = [line for line in window.lines()
+                   if "fakestatesecret" in line or "@example." in line]
+        self.check(f"[{tag}] the log holds no sign-in address and no account address",
+                   not secrets, secrets[0] if secrets else f"{len(window.lines())} lines read")
 
     def not_our_service(self, tag: str, scheme: str) -> None:
         """DESIGN §4.5's "Not our service" page, drawn on this desktop: a window that checks the
@@ -1481,32 +1658,52 @@ class Run:
         window.process.wait(TIMEOUT)
         self.desktop.set_appearance(scheme, 1.0)
 
-    def decoration_shot(self, scheme: str, decoration: str) -> Image.Image:
-        """A screenshot of the frame Qt draws with one decoration plugin."""
-        window = self.start_window({"QT_WAYLAND_DECORATION": decoration})
+    def decoration_shot(self, scheme: str, decoration: str | None) -> Image.Image:
+        """A screenshot of the frame Qt draws with one decoration plugin (None: with the one Qt
+        picks), taken once the window has the focus and its frame is drawn that way: only such
+        frames can be compared."""
+        window = self.start_window({"QT_WAYLAND_DECORATION": decoration} if decoration else None)
         window.wait_phase("Running")
         self.desktop.park_pointer()
         self.settle()
-        image = self.shot(f"{scheme}-frame-{decoration}")
+        name = f"{scheme}-frame-{decoration or 'default'}"
+        probe = self.out / f"{name}-probe.png"
+
+        def drawn_active():
+            if not (self.desktop.window_state() or {}).get("focused"):
+                return None
+            self.desktop.window_screenshot(probe)
+            image = Image.open(probe).convert("RGB")
+            return image if title_contrast(image) >= ACTIVE_TITLE_CONTRAST else None
+
+        try:
+            image = wait_for(drawn_active, f"the {name} window to be active and drawn so")
+        except CheckFailed as failure:
+            self.shot(name, window=False)
+            self.check(f"[{scheme}] the {decoration or 'default'} frame is drawn active", False,
+                       str(failure))
+        self.shot(name, window=False)
+        probe.rename(self.out / f"{self.shots:02d}-{name}.png")
         self.desktop.keys("ctrl+q")
         window.process.wait(TIMEOUT)
         return image
 
     def default_decoration(self, scheme: str) -> None:
         """Which decoration plugin Qt picks by itself on GNOME: the frames are compared."""
-        default = self.default_frame.get(scheme)
+        default = self.decoration_shot(scheme, None)
         frames = {name: self.decoration_shot(scheme, name) for name in ("adwaita", "bradient")}
-        if default is None:
-            return
 
         def same_frame(image: Image.Image) -> bool:
             if image.size != default.size:
                 return False
-            # The frame's title bar: the top 40 rows; at most 1 % of its pixels may differ.
-            box = (0, 0, image.width, 40)
-            difference = ImageChops.difference(image.crop(box), default.crop(box)).convert("L")
-            differing = sum(difference.point(lambda v: 255 if v > 8 else 0).histogram()[255:])
-            return differing <= 0.01 * image.width * 40
+            # The frame's title bar: the top 40 rows without the title in the middle, which Qt
+            # centres one pixel to either side; at most 1 % of the pixels may differ.
+            side = (image.width - 200) // 2
+            differing = 0
+            for box in ((0, 0, side, 40), (image.width - side, 0, image.width, 40)):
+                difference = ImageChops.difference(image.crop(box), default.crop(box)).convert("L")
+                differing += difference.point(lambda v: 255 if v > 8 else 0).histogram()[255]
+            return differing <= 0.01 * 2 * side * 40
 
         picked = [name for name, image in frames.items() if same_frame(image)]
         self.check(f"[{scheme}] Qt picks the adwaita frame on GNOME by itself",
@@ -1564,6 +1761,8 @@ def main() -> int:
                         help="QT_WAYLAND_DECORATION for the window (GNOME); unset: Qt's choice")
     parser.add_argument("--qt-logging", default=None,
                         help="QT_LOGGING_RULES for the window, to see what Qt does with the keys")
+    parser.add_argument("--only", default=None, choices=["accounts", "default_decoration"],
+                        help="only this scenario, while working on it; a milestone needs them all")
     args = parser.parse_args()
 
     out = args.out / args.desktop
@@ -1581,20 +1780,19 @@ def main() -> int:
         for scheme in schemes:
             desktop.set_appearance(scheme, 1.0)
             time.sleep(1.0)
-            try:
-                run.scenarios(scheme)
-            except CheckFailed as failure:
-                print(f"scenarios in {scheme} stopped: {failure}", flush=True)
-                status = 1
-                run.cleanup()
-            for scenario in (run.single_instance, run.remembered_size):
+            scenarios = (run.scenarios, run.accounts, run.single_instance, run.remembered_size)
+            for scenario in scenarios if args.only is None else (getattr(run, args.only),):
                 try:
                     scenario(scheme)
                 except CheckFailed as failure:
+                    if not run.results or run.results[-1]["passed"] is not False:
+                        # A wait ran out: a failure too, not only a line in the output.
+                        run.results.append({"check": f"[{scheme}] {scenario.__name__}",
+                                            "passed": False, "detail": str(failure)})
                     print(f"{scenario.__name__} in {scheme} stopped: {failure}", flush=True)
                     status = 1
                     run.cleanup()
-        for scheme in schemes:
+        for scheme in schemes if args.only is None else ():
             try:
                 run.text_scale(scheme, 1.5, args.desktop)
             except CheckFailed as failure:
@@ -1604,7 +1802,7 @@ def main() -> int:
                 print(f"text scale in {scheme} stopped: {failure}", flush=True)
                 status = 1
                 run.cleanup()
-        if args.desktop == "kde":
+        if args.desktop == "kde" and args.only is None:
             run.launcher_timeout()
             try:
                 run.compositor_restart(schemes[-1])
@@ -1614,7 +1812,8 @@ def main() -> int:
                                         "detail": str(failure)})
                 status = 1
                 run.cleanup()
-        if args.desktop == "gnome":
+        if args.desktop == "gnome" and args.only is None:
+            # With --only default_decoration it ran above, as the one scenario.
             for scheme in schemes:
                 desktop.set_appearance(scheme, 1.0)
                 time.sleep(1.0)

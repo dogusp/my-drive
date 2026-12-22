@@ -24,11 +24,15 @@ use crate::{
     caller::{Admitted, CallerPolicy, Refusal},
     error::DaemonError,
     types::{
-        AccountDetails, AccountProblem, AccountStatus, AccountStorage, AccountSummary,
-        EXCLUDED_MAX, FolderTreeStatus, FolderTreeSummary, FoundFolder, ITEM_NAME_MAX, PAGE_MAX,
-        PATH_BYTES_MAX, PATH_LEVELS_MAX, PROVIDER_ONEDRIVE, PROVIDER_ONEDRIVE_NAME, Page,
-        RemoteFolderPage, RenameResult, SecretStoreState, Selection, SignInStep, SignOutData,
-        SignOutStep, StepData, UnusableItemPage, WhenStoreUnreachable, is_id, is_item_id,
+        ACTIVATION_TOKEN_MAX, AccountDetails, AccountProblem, AccountStatus, AccountStorage,
+        AccountSummary, ActivityPage, AdoptResult, DriveAdoption, EXCLUDED_MAX, FOLDER_PATH_MAX,
+        FolderCheck, FolderRefusal, FolderTreeStatus, FolderTreeSummary, FoundFolder, ISSUE_ID_MAX,
+        ITEM_NAME_MAX, IssueGroup, IssuePage, IssueSection, PAGE_MAX, PATH_BYTES_MAX,
+        PATH_LEVELS_MAX, PROVIDER_ONEDRIVE, PROVIDER_ONEDRIVE_NAME, Page, RemoteFolderPage,
+        RenameResult, SafetyStop, SecretStoreState, Selection, SetupAnswer, ShowResult, SignInStep,
+        SignOutData, SignOutStep, StepData, StopAnswer, StopChoice, StopFilePage, StopSort,
+        SyncIssues, SyncProgress, SyncRootStatus, UnusableItemPage, WhenStoreUnreachable, is_id,
+        is_item_id, is_relative_path,
     },
 };
 
@@ -208,6 +212,221 @@ pub trait Backend: Send + Sync + 'static {
         let _ = account;
         no_tree()
     }
+
+    // Syncing, with defaults for the same reason. A token a check gives is bound to its `caller`,
+    // and forgotten with it.
+
+    /// The path proposed for the account's sync folder (DESIGN §7.4).
+    fn proposed_sync_root(&self, account: String) -> BoxFuture<'_, Result<String, DaemonError>> {
+        let _ = account;
+        no_syncing()
+    }
+    /// Whether the folder at `path` (a full path, or `~/…`) can be the account's sync folder (DESIGN
+    /// §7.4). Changes nothing.
+    fn check_sync_root(
+        &self,
+        caller: OwnedUniqueName,
+        account: String,
+        path: String,
+    ) -> BoxFuture<'_, Result<FolderCheck, DaemonError>> {
+        let _ = (caller, account, path);
+        no_syncing()
+    }
+    /// Makes the folder a check gave `check_token` for the account's sync folder and starts syncing
+    /// (DESIGN §7.8).
+    fn finish_setup(
+        &self,
+        caller: OwnedUniqueName,
+        account: String,
+        check_token: String,
+        excluded: Vec<String>,
+    ) -> BoxFuture<'_, Result<SetupAnswer, DaemonError>> {
+        let _ = (caller, account, check_token, excluded);
+        no_syncing()
+    }
+    /// Whether the folder at `path` is the account's sync folder, moved: then syncing goes on with it;
+    /// or can be used in its place (DESIGN §5.4).
+    fn locate_sync_root(
+        &self,
+        caller: OwnedUniqueName,
+        account: String,
+        path: String,
+    ) -> BoxFuture<'_, Result<FolderCheck, DaemonError>> {
+        let _ = (caller, account, path);
+        no_syncing()
+    }
+    /// Syncs with the folder a check gave `check_token` for in place of the account's own, as a merge:
+    /// nothing is deleted (DESIGN §5.4).
+    fn use_sync_root(
+        &self,
+        caller: OwnedUniqueName,
+        account: String,
+        check_token: String,
+    ) -> BoxFuture<'_, Result<SetupAnswer, DaemonError>> {
+        let _ = (caller, account, check_token);
+        no_syncing()
+    }
+    /// Downloads everything again into the account's folder, which is gone or was emptied (DESIGN
+    /// §5.4).
+    fn download_again(&self, account: String) -> BoxFuture<'_, Result<SetupAnswer, DaemonError>> {
+        let _ = account;
+        no_syncing()
+    }
+    /// Goes on with the account's folder, which lost only my-drive's marker (DESIGN §5.6).
+    fn continue_with_folder(
+        &self,
+        account: String,
+    ) -> BoxFuture<'_, Result<SetupAnswer, DaemonError>> {
+        let _ = account;
+        no_syncing()
+    }
+    /// What syncing with the drive that replaced the account's means (DESIGN §5.4).
+    fn prepare_adopt_drive(
+        &self,
+        caller: OwnedUniqueName,
+        account: String,
+    ) -> BoxFuture<'_, Result<DriveAdoption, DaemonError>> {
+        let _ = (caller, account);
+        no_syncing()
+    }
+    /// Syncs the account's folder with the drive `drive_token` names, as a merge (DESIGN §5.4).
+    fn adopt_replaced_drive(
+        &self,
+        caller: OwnedUniqueName,
+        account: String,
+        drive_token: String,
+    ) -> BoxFuture<'_, Result<AdoptResult, DaemonError>> {
+        let _ = (caller, account, drive_token);
+        no_syncing()
+    }
+    /// The disk and the trash of the account's folder (DESIGN §5.3).
+    fn sync_root_status(
+        &self,
+        account: String,
+    ) -> BoxFuture<'_, Result<SyncRootStatus, DaemonError>> {
+        let _ = account;
+        no_syncing()
+    }
+    /// What syncs right now (DESIGN §5.7).
+    fn sync_progress(&self, account: String) -> BoxFuture<'_, Result<SyncProgress, DaemonError>> {
+        let _ = account;
+        no_syncing()
+    }
+    /// At most `limit` of the things done, the newest first, before the entry `before` (0: from the
+    /// newest) (DESIGN §5.4).
+    fn activity(
+        &self,
+        account: String,
+        before: Option<u64>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<ActivityPage, DaemonError>> {
+        let _ = (account, before, limit);
+        no_syncing()
+    }
+    /// What does not sync, counted by group (DESIGN §10.5).
+    fn sync_issues(&self, account: String) -> BoxFuture<'_, Result<SyncIssues, DaemonError>> {
+        let _ = account;
+        no_syncing()
+    }
+    /// At most `limit` files of a group in a section, after the one named (empty: from the first)
+    /// (DESIGN §10.5).
+    fn sync_issue_items(
+        &self,
+        account: String,
+        group: IssueGroup,
+        section: IssueSection,
+        after_id: Option<String>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<IssuePage, DaemonError>> {
+        let _ = (account, group, section, after_id, limit);
+        no_syncing()
+    }
+    /// Tries a group's files again in the next sync, never sooner than Microsoft allows (DESIGN
+    /// §10.5).
+    fn retry_sync_issues(
+        &self,
+        account: String,
+        group: IssueGroup,
+    ) -> BoxFuture<'_, Result<(), DaemonError>> {
+        let _ = (account, group);
+        no_syncing()
+    }
+    /// The user has seen the news of a group (DESIGN §10.5).
+    fn dismiss_sync_issues(
+        &self,
+        account: String,
+        group: IssueGroup,
+    ) -> BoxFuture<'_, Result<(), DaemonError>> {
+        let _ = (account, group);
+        no_syncing()
+    }
+    /// What waits for the user's decision, in the order to look at it; empty when nothing does (DESIGN
+    /// §6).
+    fn safety_stops(&self, account: String) -> BoxFuture<'_, Result<Vec<SafetyStop>, DaemonError>> {
+        let _ = account;
+        no_syncing()
+    }
+    /// At most `limit` files of a safety stop after the first `offset`, sorted by `name`, `folder` or
+    /// `size` (DESIGN §6).
+    fn safety_stop_files(
+        &self,
+        account: String,
+        stop: String,
+        offset: u32,
+        limit: u32,
+        sort: StopSort,
+    ) -> BoxFuture<'_, Result<StopFilePage, DaemonError>> {
+        let _ = (account, stop, offset, limit, sort);
+        no_syncing()
+    }
+    /// Answers a safety stop, for exactly its files (DESIGN §6).
+    fn resolve_safety_stop(
+        &self,
+        account: String,
+        stop: String,
+        choice: StopChoice,
+    ) -> BoxFuture<'_, Result<StopAnswer, DaemonError>> {
+        let _ = (account, stop, choice);
+        no_syncing()
+    }
+    /// Stops syncing until `Resume`, over restarts too (DESIGN §5.4).
+    fn pause(&self, account: String) -> BoxFuture<'_, Result<(), DaemonError>> {
+        let _ = account;
+        no_syncing()
+    }
+    /// Goes on syncing (DESIGN §5.4).
+    fn resume(&self, account: String) -> BoxFuture<'_, Result<(), DaemonError>> {
+        let _ = account;
+        no_syncing()
+    }
+    /// Opens the account's folder in the file manager (DESIGN §5.8); `activation_token` may be empty.
+    ///
+    fn open_sync_root(
+        &self,
+        account: String,
+        activation_token: Option<String>,
+    ) -> BoxFuture<'_, Result<ShowResult, DaemonError>> {
+        let _ = (account, activation_token);
+        no_syncing()
+    }
+    /// Shows something in the account's folder, by its path in it, in the file manager; it is never
+    /// opened (DESIGN §5.8).
+    fn show_in_folder(
+        &self,
+        account: String,
+        path: String,
+        activation_token: Option<String>,
+    ) -> BoxFuture<'_, Result<ShowResult, DaemonError>> {
+        let _ = (account, path, activation_token);
+        no_syncing()
+    }
+}
+
+/// The answer of a backend that syncs nothing.
+fn no_syncing<'a, T: Send + 'a>() -> BoxFuture<'a, Result<T, DaemonError>> {
+    Box::pin(std::future::ready(Err(DaemonError::Failed(
+        "this daemon syncs nothing".to_owned(),
+    ))))
 }
 
 /// The answer of a backend without a folder tree.
@@ -496,6 +715,70 @@ fn folder_path(path: Vec<String>) -> Result<Vec<String>, DaemonError> {
         ));
     }
     Ok(path)
+}
+
+/// Checks the shape of a token a check gave.
+fn given_token(token: &str) -> Result<String, DaemonError> {
+    if is_id(token) {
+        Ok(token.to_owned())
+    } else {
+        Err(DaemonError::UnknownCheck(
+            "no check gave this token".to_owned(),
+        ))
+    }
+}
+
+/// Checks a list of folders to exclude: its length and the shape of each id.
+fn excluded_folders(excluded: Vec<String>) -> Result<Vec<String>, DaemonError> {
+    if excluded.len() > EXCLUDED_MAX {
+        return Err(DaemonError::InvalidArgument(format!(
+            "at most {EXCLUDED_MAX} folders can be excluded"
+        )));
+    }
+    if !excluded.iter().all(|id| is_item_id(id)) {
+        return Err(DaemonError::UnknownFolder(
+            "no folder has this id".to_owned(),
+        ));
+    }
+    Ok(excluded)
+}
+
+/// Checks a path inside a sync folder.
+fn relative_path(path: &str) -> Result<String, DaemonError> {
+    if is_relative_path(path) {
+        Ok(path.to_owned())
+    } else {
+        Err(DaemonError::InvalidArgument(
+            "that isn't a path inside the sync folder".to_owned(),
+        ))
+    }
+}
+
+/// Checks the id a page of files goes on after; empty is `None`. It is compared, never looked up.
+fn issue_id(id: &str) -> Result<Option<String>, DaemonError> {
+    if id.len() > ISSUE_ID_MAX {
+        return Err(DaemonError::InvalidArgument(
+            "no file has this id".to_owned(),
+        ));
+    }
+    Ok((!id.is_empty()).then(|| id.to_owned()))
+}
+
+/// The activation token, when it is one: showing a folder does not depend on it.
+fn usable_token(token: &str) -> Option<String> {
+    let usable = !token.is_empty()
+        && token.len() <= ACTIVATION_TOKEN_MAX
+        && token.bytes().all(|byte| (b' '..=b'~').contains(&byte));
+    usable.then(|| token.to_owned())
+}
+
+/// Refuses the value a choice this version does not know reads as.
+fn known<T: PartialEq>(value: T, unknown: T, what: &str) -> Result<T, DaemonError> {
+    if value == unknown {
+        Err(DaemonError::InvalidArgument(format!("unknown {what}")))
+    } else {
+        Ok(value)
+    }
 }
 
 /// Checks a client id's length; its form is checked by the core. Empty means the built-in one.
@@ -914,16 +1197,7 @@ impl DaemonInterface {
     ) -> Result<(), DaemonError> {
         self.admit(connection, &header, true).await?;
         let account = account_id(account)?;
-        if excluded.len() > EXCLUDED_MAX {
-            return Err(DaemonError::InvalidArgument(format!(
-                "at most {EXCLUDED_MAX} folders can be excluded"
-            )));
-        }
-        if !excluded.iter().all(|id| is_item_id(id)) {
-            return Err(DaemonError::UnknownFolder(
-                "no folder has this id".to_owned(),
-            ));
-        }
+        let excluded = excluded_folders(excluded)?;
         self.backend.set_selection(account, excluded).await
     }
 
@@ -938,12 +1212,419 @@ impl DaemonInterface {
         self.backend.dismiss_tree_notice(account_id(account)?).await
     }
 
+    /// The path proposed for the account's sync folder (DESIGN §7.4). Own: it may hold the
+    /// organisation's name.
+    async fn proposed_sync_root(
+        &self,
+        account: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<String, DaemonError> {
+        self.admit(connection, &header, true).await?;
+        self.backend.proposed_sync_root(account_id(account)?).await
+    }
+
+    /// Whether the folder at `path` (a full path, or `~/…`) can be the account's sync folder (DESIGN
+    /// §7.4). Changes nothing. Own: it looks into the user's folders.
+    async fn check_sync_root(
+        &self,
+        account: &str,
+        path: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<FolderCheck, DaemonError> {
+        let caller = self.admit(connection, &header, true).await?;
+        let account = account_id(account)?;
+        if path.len() > FOLDER_PATH_MAX {
+            return Ok(FolderCheck::refused(FolderRefusal::UnusablePath));
+        }
+        let answer = self
+            .backend
+            .check_sync_root(caller.clone(), account, path.to_owned())
+            .await?;
+        self.forget_if_gone(connection, &caller).await;
+        Ok(answer)
+    }
+
+    /// Makes the folder a check gave `check_token` for the account's sync folder and starts syncing
+    /// (DESIGN §7.8). Own.
+    async fn finish_setup(
+        &self,
+        account: &str,
+        check_token: &str,
+        excluded: Vec<String>,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<SetupAnswer, DaemonError> {
+        let caller = self.admit(connection, &header, true).await?;
+        let answer = self
+            .backend
+            .finish_setup(
+                caller.clone(),
+                account_id(account)?,
+                given_token(check_token)?,
+                excluded_folders(excluded)?,
+            )
+            .await?;
+        self.forget_if_gone(connection, &caller).await;
+        Ok(answer)
+    }
+
+    /// Whether the folder at `path` is the account's sync folder, moved: then syncing goes on with it;
+    /// or can be used in its place (DESIGN §5.4). Own.
+    async fn locate_sync_root(
+        &self,
+        account: &str,
+        path: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<FolderCheck, DaemonError> {
+        let caller = self.admit(connection, &header, true).await?;
+        let account = account_id(account)?;
+        if path.len() > FOLDER_PATH_MAX {
+            return Ok(FolderCheck::refused(FolderRefusal::UnusablePath));
+        }
+        let answer = self
+            .backend
+            .locate_sync_root(caller.clone(), account, path.to_owned())
+            .await?;
+        self.forget_if_gone(connection, &caller).await;
+        Ok(answer)
+    }
+
+    /// Syncs with the folder a check gave `check_token` for in place of the account's own, as a merge:
+    /// nothing is deleted (DESIGN §5.4). Own.
+    async fn use_sync_root(
+        &self,
+        account: &str,
+        check_token: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<SetupAnswer, DaemonError> {
+        let caller = self.admit(connection, &header, true).await?;
+        let answer = self
+            .backend
+            .use_sync_root(
+                caller.clone(),
+                account_id(account)?,
+                given_token(check_token)?,
+            )
+            .await?;
+        self.forget_if_gone(connection, &caller).await;
+        Ok(answer)
+    }
+
+    /// Downloads everything again into the account's folder, which is gone or was emptied (DESIGN
+    /// §5.4). Own.
+    async fn download_again(
+        &self,
+        account: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<SetupAnswer, DaemonError> {
+        self.admit(connection, &header, true).await?;
+        self.backend.download_again(account_id(account)?).await
+    }
+
+    /// Goes on with the account's folder, which lost only my-drive's marker (DESIGN §5.6). Own.
+    async fn continue_with_folder(
+        &self,
+        account: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<SetupAnswer, DaemonError> {
+        self.admit(connection, &header, true).await?;
+        self.backend
+            .continue_with_folder(account_id(account)?)
+            .await
+    }
+
+    /// What syncing with the drive that replaced the account's means (DESIGN §5.4). Own.
+    async fn prepare_adopt_drive(
+        &self,
+        account: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<DriveAdoption, DaemonError> {
+        let caller = self.admit(connection, &header, true).await?;
+        let answer = self
+            .backend
+            .prepare_adopt_drive(caller.clone(), account_id(account)?)
+            .await?;
+        self.forget_if_gone(connection, &caller).await;
+        Ok(answer)
+    }
+
+    /// Syncs the account's folder with the drive `drive_token` names, as a merge (DESIGN §5.4). Own.
+    async fn adopt_replaced_drive(
+        &self,
+        account: &str,
+        drive_token: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<AdoptResult, DaemonError> {
+        let caller = self.admit(connection, &header, true).await?;
+        let answer = self
+            .backend
+            .adopt_replaced_drive(
+                caller.clone(),
+                account_id(account)?,
+                given_token(drive_token)?,
+            )
+            .await?;
+        self.forget_if_gone(connection, &caller).await;
+        Ok(answer)
+    }
+
+    /// The disk and the trash of the account's folder (DESIGN §5.3). Any admitted caller.
+    async fn sync_root_status(
+        &self,
+        account: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<SyncRootStatus, DaemonError> {
+        self.admit(connection, &header, false).await?;
+        self.backend.sync_root_status(account_id(account)?).await
+    }
+
+    /// What syncs right now (DESIGN §5.7). Any admitted caller.
+    async fn sync_progress(
+        &self,
+        account: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<SyncProgress, DaemonError> {
+        self.admit(connection, &header, false).await?;
+        self.backend.sync_progress(account_id(account)?).await
+    }
+
+    /// At most `limit` of the things done, the newest first, before the entry `before` (0: from the
+    /// newest) (DESIGN §5.4). Any admitted caller.
+    async fn activity(
+        &self,
+        account: &str,
+        before: u64,
+        limit: u32,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<ActivityPage, DaemonError> {
+        self.admit(connection, &header, false).await?;
+        self.backend
+            .activity(
+                account_id(account)?,
+                (before != 0).then_some(before),
+                page_limit(limit)?,
+            )
+            .await
+    }
+
+    /// What does not sync, counted by group (DESIGN §10.5). Any admitted caller: it has no names.
+    async fn sync_issues(
+        &self,
+        account: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<SyncIssues, DaemonError> {
+        self.admit(connection, &header, false).await?;
+        self.backend.sync_issues(account_id(account)?).await
+    }
+
+    /// At most `limit` files of a group in a section, after the one named (empty: from the first)
+    /// (DESIGN §10.5). Own: some are only on OneDrive.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "two of them are zbus's, not the caller's"
+    )]
+    async fn sync_issue_items(
+        &self,
+        account: &str,
+        group: &str,
+        section: &str,
+        after_id: &str,
+        limit: u32,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<IssuePage, DaemonError> {
+        self.admit(connection, &header, true).await?;
+        self.backend
+            .sync_issue_items(
+                account_id(account)?,
+                known(choice(group, "group")?, IssueGroup::Unknown, "group")?,
+                known(
+                    choice(section, "section")?,
+                    IssueSection::Unknown,
+                    "section",
+                )?,
+                issue_id(after_id)?,
+                page_limit(limit)?,
+            )
+            .await
+    }
+
+    /// Tries a group's files again in the next sync, never sooner than Microsoft allows (DESIGN
+    /// §10.5). Any admitted caller.
+    async fn retry_sync_issues(
+        &self,
+        account: &str,
+        group: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(), DaemonError> {
+        self.admit(connection, &header, false).await?;
+        self.backend
+            .retry_sync_issues(
+                account_id(account)?,
+                known(choice(group, "group")?, IssueGroup::Unknown, "group")?,
+            )
+            .await
+    }
+
+    /// The user has seen the news of a group (DESIGN §10.5). Own.
+    async fn dismiss_sync_issues(
+        &self,
+        account: &str,
+        group: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(), DaemonError> {
+        self.admit(connection, &header, true).await?;
+        self.backend
+            .dismiss_sync_issues(
+                account_id(account)?,
+                known(choice(group, "group")?, IssueGroup::Unknown, "group")?,
+            )
+            .await
+    }
+
+    /// What waits for the user's decision, in the order to look at it; empty when nothing does (DESIGN
+    /// §6). Any admitted caller.
+    async fn safety_stops(
+        &self,
+        account: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<Vec<SafetyStop>, DaemonError> {
+        self.admit(connection, &header, false).await?;
+        self.backend.safety_stops(account_id(account)?).await
+    }
+
+    /// At most `limit` files of a safety stop after the first `offset`, sorted by `name`, `folder` or
+    /// `size` (DESIGN §6). Own.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "two of them are zbus's, not the caller's"
+    )]
+    async fn safety_stop_files(
+        &self,
+        account: &str,
+        stop: &str,
+        offset: u32,
+        limit: u32,
+        sort: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<StopFilePage, DaemonError> {
+        self.admit(connection, &header, true).await?;
+        let account = account_id(account)?;
+        let (limit, sort) = (page_limit(limit)?, choice(sort, "order")?);
+        if !is_id(stop) {
+            return Err(DaemonError::UnknownStop(
+                "no safety stop has this id".to_owned(),
+            ));
+        }
+        self.backend
+            .safety_stop_files(account, stop.to_owned(), offset, limit, sort)
+            .await
+    }
+
+    /// Answers a safety stop, for exactly its files (DESIGN §6). Own: it can move files to the trash.
+    async fn resolve_safety_stop(
+        &self,
+        account: &str,
+        stop: &str,
+        choice: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<StopAnswer, DaemonError> {
+        self.admit(connection, &header, true).await?;
+        let account = account_id(account)?;
+        let choice = known(
+            self::choice(choice, "answer")?,
+            StopChoice::Unknown,
+            "answer",
+        )?;
+        if !is_id(stop) {
+            return Ok(StopAnswer::Changed);
+        }
+        self.backend
+            .resolve_safety_stop(account, stop.to_owned(), choice)
+            .await
+    }
+
+    /// Stops syncing until `Resume`, over restarts too (DESIGN §5.4). Any admitted caller.
+    async fn pause(
+        &self,
+        account: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(), DaemonError> {
+        self.admit(connection, &header, false).await?;
+        self.backend.pause(account_id(account)?).await
+    }
+
+    /// Goes on syncing (DESIGN §5.4). Any admitted caller.
+    async fn resume(
+        &self,
+        account: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(), DaemonError> {
+        self.admit(connection, &header, false).await?;
+        self.backend.resume(account_id(account)?).await
+    }
+
+    /// Opens the account's folder in the file manager (DESIGN §5.8); `activation_token` may be empty.
+    /// Any admitted caller.
+    async fn open_sync_root(
+        &self,
+        account: &str,
+        activation_token: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<ShowResult, DaemonError> {
+        self.admit(connection, &header, false).await?;
+        self.backend
+            .open_sync_root(account_id(account)?, usable_token(activation_token))
+            .await
+    }
+
+    /// Shows something in the account's folder, by its path in it, in the file manager; it is never
+    /// opened (DESIGN §5.8). Any admitted caller.
+    async fn show_in_folder(
+        &self,
+        account: &str,
+        path: &str,
+        activation_token: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<ShowResult, DaemonError> {
+        self.admit(connection, &header, false).await?;
+        self.backend
+            .show_in_folder(
+                account_id(account)?,
+                relative_path(path)?,
+                usable_token(activation_token),
+            )
+            .await
+    }
+
     /// The list of accounts changed: one was added, removed, renamed or changed state. Ids
     /// only (none here); read `ListAccounts` again.
     #[zbus(signal)]
     async fn accounts_changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 
-    /// The status, storage or details of `account` changed. Ids only.
+    /// The status, storage, details, safety stops or sync folder's disk and trash of `account`
+    /// changed. Ids only.
     #[zbus(signal)]
     async fn account_changed(emitter: &SignalEmitter<'_>, account: &str) -> zbus::Result<()>;
 
@@ -951,6 +1632,18 @@ impl DaemonInterface {
     /// what is shown again. At most about once a second while a drive is being listed.
     #[zbus(signal)]
     async fn folder_tree_changed(emitter: &SignalEmitter<'_>, account: &str) -> zbus::Result<()>;
+
+    /// What `SyncProgress` gives for `account` changed. Ids only; at most twice a second.
+    #[zbus(signal)]
+    async fn sync_progress_changed(emitter: &SignalEmitter<'_>, account: &str) -> zbus::Result<()>;
+
+    /// `Activity` has something new for `account`. Ids only; at most twice a second.
+    #[zbus(signal)]
+    async fn activity_changed(emitter: &SignalEmitter<'_>, account: &str) -> zbus::Result<()>;
+
+    /// The files of `account` that do not sync changed. Ids only; at most twice a second.
+    #[zbus(signal)]
+    async fn sync_issues_changed(emitter: &SignalEmitter<'_>, account: &str) -> zbus::Result<()>;
 
     /// A step of the sign-in `id`; sent only to the connection that started it.
     #[zbus(signal)]
@@ -980,6 +1673,12 @@ pub enum Event {
     AccountChanged(String),
     /// `FolderTreeChanged(account)`, to every listener: ids only.
     FolderTreeChanged(String),
+    /// `SyncProgressChanged(account)`, to every listener: ids only.
+    SyncProgressChanged(String),
+    /// `ActivityChanged(account)`, to every listener: ids only.
+    ActivityChanged(String),
+    /// `SyncIssuesChanged(account)`, to every listener: ids only.
+    SyncIssuesChanged(String),
     /// `SignInProgress`, only to the connection `to`: it may carry e-mail addresses and
     /// Microsoft's messages, which are own-only (DESIGN §4.5).
     SignInProgress {
@@ -1015,6 +1714,15 @@ pub async fn emit(connection: &Connection, event: Event) -> zbus::Result<()> {
         }
         Event::FolderTreeChanged(account) => {
             DaemonInterface::folder_tree_changed(&emitter, &account).await
+        }
+        Event::SyncProgressChanged(account) => {
+            DaemonInterface::sync_progress_changed(&emitter, &account).await
+        }
+        Event::ActivityChanged(account) => {
+            DaemonInterface::activity_changed(&emitter, &account).await
+        }
+        Event::SyncIssuesChanged(account) => {
+            DaemonInterface::sync_issues_changed(&emitter, &account).await
         }
         Event::SignInProgress { to, id, step } => {
             let emitter = emitter.set_destination(BusName::from(to));
@@ -1299,6 +2007,22 @@ mod tests {
         assert!(super::folder_path(path(2, super::PATH_BYTES_MAX / 2 + 1)).is_err());
     }
 
+    #[test]
+    fn arguments_of_syncing_are_bounded() {
+        assert!(super::given_token("0123456789abcdef0123456789abcdef").is_ok());
+        assert!(super::given_token("").is_err());
+        assert_eq!(super::issue_id("").unwrap(), None);
+        assert!(super::issue_id(&"a".repeat(super::ISSUE_ID_MAX)).is_ok());
+        assert!(super::issue_id(&"a".repeat(super::ISSUE_ID_MAX + 1)).is_err());
+        assert_eq!(super::usable_token("t").as_deref(), Some("t"));
+        for unusable in ["", "a\nb", "é", &"a".repeat(513)] {
+            assert_eq!(super::usable_token(unusable), None);
+        }
+        assert!(super::relative_path("a/../b").is_err());
+        assert!(super::excluded_folders(vec!["A!1".to_owned()]).is_ok());
+        assert!(super::excluded_folders(vec!["a b".to_owned()]).is_err());
+    }
+
     /// The standard interface of property reads and writes.
     const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
@@ -1340,6 +2064,29 @@ mod tests {
         "Selection",
         "SetSelection",
         "DismissTreeNotice",
+        "ProposedSyncRoot",
+        "CheckSyncRoot",
+        "FinishSetup",
+        "LocateSyncRoot",
+        "UseSyncRoot",
+        "DownloadAgain",
+        "ContinueWithFolder",
+        "PrepareAdoptDrive",
+        "AdoptReplacedDrive",
+        "SyncRootStatus",
+        "SyncProgress",
+        "Activity",
+        "SyncIssues",
+        "SyncIssueItems",
+        "RetrySyncIssues",
+        "DismissSyncIssues",
+        "SafetyStops",
+        "SafetyStopFiles",
+        "ResolveSafetyStop",
+        "Pause",
+        "Resume",
+        "OpenSyncRoot",
+        "ShowInFolder",
     ];
 
     #[test]
@@ -1362,9 +2109,12 @@ mod tests {
             [
                 "AccountChanged",
                 "AccountsChanged",
+                "ActivityChanged",
                 "FolderTreeChanged",
                 "SignInProgress",
-                "SignOutProgress"
+                "SignOutProgress",
+                "SyncIssuesChanged",
+                "SyncProgressChanged"
             ],
             "{xml}"
         );
@@ -1392,7 +2142,27 @@ mod tests {
             | "FolderTreeStatus"
             | "FolderTreeSummary"
             | "Selection"
-            | "DismissTreeNotice" => send(&(id,)).await,
+            | "DismissTreeNotice"
+            | "ProposedSyncRoot"
+            | "DownloadAgain"
+            | "ContinueWithFolder"
+            | "PrepareAdoptDrive"
+            | "SyncRootStatus"
+            | "SyncProgress"
+            | "SyncIssues"
+            | "SafetyStops"
+            | "Pause"
+            | "Resume" => send(&(id,)).await,
+            "CheckSyncRoot" | "LocateSyncRoot" => send(&(id, "~/OneDrive")).await,
+            "FinishSetup" => send(&(id, id, [].as_slice() as &[&str])).await,
+            "UseSyncRoot" | "AdoptReplacedDrive" => send(&(id, id)).await,
+            "Activity" => send(&(id, 0_u64, 10_u32)).await,
+            "SyncIssueItems" => send(&(id, "in_use", "fix", "", 10_u32)).await,
+            "RetrySyncIssues" | "DismissSyncIssues" => send(&(id, "in_use")).await,
+            "SafetyStopFiles" => send(&(id, id, 0_u32, 10_u32, "name")).await,
+            "ResolveSafetyStop" => send(&(id, id, "keep_here")).await,
+            "OpenSyncRoot" => send(&(id, "")).await,
+            "ShowInFolder" => send(&(id, "a/b", "")).await,
             "ListRemoteFolders" => send(&(id, "", "", "", 10_u32)).await,
             "FindRemoteFolder" => send(&(id, ["Documents"].as_slice())).await,
             "ListUnusableItems" => send(&(id, "", 10_u32)).await,

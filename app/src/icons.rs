@@ -15,6 +15,16 @@ pub const GRID: f64 = 24.0;
 /// Every bundled icon, by name.
 pub const ICONS: &[(&str, &str)] = &[
     (
+        "chevron-right",
+        include_str!("../resources/icons/chevron-right.svg"),
+    ),
+    (
+        "circle-exclamation-point",
+        include_str!("../resources/icons/circle-exclamation-point.svg"),
+    ),
+    ("clock", include_str!("../resources/icons/clock.svg")),
+    ("cloud", include_str!("../resources/icons/cloud.svg")),
+    (
         "cloud-check",
         include_str!("../resources/icons/cloud-check.svg"),
     ),
@@ -26,9 +36,21 @@ pub const ICONS: &[(&str, &str)] = &[
         "cloud-off",
         include_str!("../resources/icons/cloud-off.svg"),
     ),
+    ("copy", include_str!("../resources/icons/copy.svg")),
+    (
+        "key-round",
+        include_str!("../resources/icons/key-round.svg"),
+    ),
+    ("log-in", include_str!("../resources/icons/log-in.svg")),
+    ("plus", include_str!("../resources/icons/plus.svg")),
+    ("settings", include_str!("../resources/icons/settings.svg")),
     (
         "shield-exclamation-point",
         include_str!("../resources/icons/shield-exclamation-point.svg"),
+    ),
+    (
+        "triangle-exclamation-point",
+        include_str!("../resources/icons/triangle-exclamation-point.svg"),
     ),
     ("unplug", include_str!("../resources/icons/unplug.svg")),
 ];

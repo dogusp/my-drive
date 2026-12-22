@@ -8,6 +8,7 @@
 #include <QtCore/QLoggingCategory>
 #include <QtCore/QMetaObject>
 #include <QtCore/QPointer>
+#include <QtCore/QTimer>
 #include <QtCore/QtEnvironmentVariables>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QPlatformSurfaceEvent>
@@ -19,6 +20,7 @@
 #include <qpa/qplatformnativeinterface.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -42,7 +44,8 @@ namespace my_drive {
 
 namespace {
 
-// What the window did for another start, in the window's log (info and above).
+// What the window did with its own launch token, in the window's log (info and above). What it
+// does for other starts is logged by Rust (window_shown), which spaces those lines out.
 Q_LOGGING_CATEGORY(window_category, "my-drive.window", QtInfoMsg)
 
 // The window `attach_window` found. Read and written on the Qt thread only.
@@ -272,9 +275,9 @@ void show_window(const QByteArray& token, const QByteArray& startup_id,
         window->show();
     if (is_wayland()) {
         if (wayland_activate(window, token)) {
-            qCInfo(window_category, "shown for another start: activated with its launch token");
+            window_shown(Shown::WithToken);
         } else {
-            qCInfo(window_category, "shown for another start: no launch token, Qt asks for one");
+            window_shown(Shown::WithoutToken);
             window->requestActivate();
         }
         return;
@@ -284,11 +287,31 @@ void show_window(const QByteArray& token, const QByteArray& startup_id,
     if (is_x11()) {
         if (!startup_id.isEmpty())
             send_startup_message(window, remove_message);
-        qCInfo(window_category, "shown for another start: raised and activated on X11%s",
-               startup_id.isEmpty() ? "" : ", its startup sequence ended");
+        window_shown(startup_id.isEmpty() ? Shown::OnX11 : Shown::OnX11SequenceEnded);
         return;
     }
-    qCInfo(window_category, "shown for another start: raised and activated");
+    window_shown(Shown::Raised);
+}
+
+// On the Qt thread: shows the window for the other starts that asked, or comes back when Rust
+// says the next showing may happen (it limits how often). Requests that arrive while this waits
+// are merged into the one it will take.
+void show_when_due()
+{
+    ShowRequest request;
+    switch (take_show_request(request)) {
+    case ShowStep::Show:
+        show_window(bytes(request.token), bytes(request.startup_id),
+                    bytes(request.remove_message));
+        return;
+    case ShowStep::Wait:
+        // Ends with the application, which `qGuiApp` stands for.
+        QTimer::singleShot(std::chrono::milliseconds(request.wait), Qt::PreciseTimer, qGuiApp,
+                           show_when_due);
+        return;
+    case ShowStep::Nothing:
+        return;
+    }
 }
 
 bool size_of(const QScreen* screen, std::int32_t& width, std::int32_t& height)
@@ -329,6 +352,7 @@ void give_startup_id(rust::Str startup_id, std::uint32_t time)
 
 void attach_window(QQmlEngine& engine)
 {
+    platform_known(is_wayland() ? Platform::Wayland : is_x11() ? Platform::X11 : Platform::Other);
     auto* application = qobject_cast<QQmlApplicationEngine*>(&engine);
     if (application == nullptr)
         return;
@@ -356,15 +380,13 @@ void post_show_window()
     QCoreApplication* application = QCoreApplication::instance();
     if (application == nullptr)
         return;
-    QMetaObject::invokeMethod(
-        application,
-        [] {
-            ShowRequest request;
-            if (take_show_request(request))
-                show_window(bytes(request.token), bytes(request.startup_id),
-                            bytes(request.remove_message));
-        },
-        Qt::QueuedConnection);
+    QMetaObject::invokeMethod(application, show_when_due, Qt::QueuedConnection);
+}
+
+void alert_window()
+{
+    if (QWindow* window = attached(); window != nullptr && !window->isActive())
+        window->alert(0);
 }
 
 void post_quit()

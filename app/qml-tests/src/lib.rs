@@ -7,10 +7,17 @@
 //! guard (`setup.h`), as the window's own does. A fake Settings portal is served on the session
 //! bus (the runner's private one) before Qt starts, so `Appearance` and `Theme` follow it.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use tokio::runtime::Runtime;
 
+#[path = "../../tests/support/fake_accounts.rs"]
+#[allow(
+    dead_code,
+    unreachable_pub,
+    reason = "shared with the window's integration tests, which use more of it, and `pub` there"
+)]
+mod fake_accounts;
 #[path = "../../tests/support/fake_portal.rs"]
 #[allow(
     dead_code,
@@ -144,6 +151,46 @@ fn change_setting(namespace: String, key: String, value: u32) {
             let _ = portal.change(&namespace, &key, value).await;
         });
     }
+}
+
+/// The fake daemon, while the QML tests let one run.
+static DAEMON: Mutex<Option<fake_accounts::Served>> = Mutex::new(None);
+
+/// Starts the fake daemon (`fake_accounts`) on the session bus, or stops it; what went wrong,
+/// empty when nothing did.
+fn run_daemon(on: bool) -> String {
+    let mut daemon = DAEMON.lock().unwrap_or_else(PoisonError::into_inner);
+    *daemon = None;
+    if !on {
+        return String::new();
+    }
+    let Some((runtime, _)) = PORTAL.get() else {
+        return "the runner has no runtime".to_owned();
+    };
+    let served = runtime.block_on(async {
+        let connection = zbus::Connection::session()
+            .await
+            .map_err(|error| error.to_string())?;
+        let program = std::env::current_exe().map_err(|error| error.to_string())?;
+        fake_accounts::serve(connection, env!("CARGO_PKG_VERSION"), [program])
+            .await
+            .map_err(|error| error.to_string())
+    });
+    match served {
+        Ok(served) => {
+            *daemon = Some(served);
+            String::new()
+        }
+        Err(error) => error,
+    }
+}
+
+/// Asks the fake daemon something; `without` when none runs.
+fn with_daemon<T>(without: T, ask: impl FnOnce(&fake_accounts::FakeAccounts) -> T) -> T {
+    let daemon = DAEMON.lock().unwrap_or_else(PoisonError::into_inner);
+    daemon
+        .as_ref()
+        .map_or(without, |served| ask(&served.backend))
 }
 
 #[cxx::bridge]

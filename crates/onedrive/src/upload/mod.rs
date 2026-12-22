@@ -236,11 +236,8 @@ impl Graph {
                     })?;
                     let mut record = UploadRecord::new(drive, upload, commits);
                     record.expires = expires;
-                    Ok(UploadStart::Session(Box::new(UploadSession {
-                        url,
-                        record,
-                        fresh: true,
-                    })))
+                    let session = UploadSession::new(url, record);
+                    Ok(UploadStart::Session(Box::new(session)))
                 }
                 // A session nobody knows of shows nothing in the drive and ends by itself.
                 Reply::Lost(error) => Err(error),
@@ -284,6 +281,9 @@ impl Graph {
     ///
     /// The session is still good ([`Error::Offline`], [`Error::Throttled`], …): keep its address
     /// and continue later. [`Error::Local`] when the local file cannot be read.
+    /// [`Error::UploadPermission`] when the address opens only with a permission this account does
+    /// not have, and the file is too large to go without a session; a smaller one is
+    /// [`WriteRefusal::NoSession`].
     pub async fn continue_upload<S: UploadSource + ?Sized>(
         &self,
         session: &mut UploadSession,
@@ -336,29 +336,27 @@ impl Graph {
     /// Asks the session where it stands.
     async fn stands(&self, session: &mut UploadSession) -> Result<Step, Error> {
         let size = session.record.upload.content.size;
-        Ok(
-            match self.session_request(Ask::State, &session.url, 1).await? {
-                SessionReply::State(Some(state)) => {
-                    session.heard(Some(&state));
-                    let next = state.next.filter(|next| *next < size);
-                    next.map_or(Step::AllThere, Step::At)
-                }
-                SessionReply::State(None) | SessionReply::Complete(_) => {
-                    return Err(Error::InvalidResponse {
-                        reason: "an upload session does not say what it has",
-                    });
-                }
-                SessionReply::Over | SessionReply::OtherRange => {
-                    Step::End(self.session_over(session).await?)
-                }
-                SessionReply::NotOpen => Step::End(self.not_open(session).await?),
-                SessionReply::Lost(error) => return Err(error),
-                SessionReply::Refused { details, error } => {
-                    let fault = classify(details, &error);
-                    Step::End(self.session_refused(session, fault).await?)
-                }
-            },
-        )
+        Ok(match self.ask_session(Ask::State, session).await? {
+            SessionReply::State(Some(state)) => {
+                session.heard(Some(&state));
+                let next = state.next.filter(|next| *next < size);
+                next.map_or(Step::AllThere, Step::At)
+            }
+            SessionReply::State(None) | SessionReply::Complete(_) => {
+                return Err(Error::InvalidResponse {
+                    reason: "an upload session does not say what it has",
+                });
+            }
+            SessionReply::Over | SessionReply::OtherRange => {
+                Step::End(self.session_over(session).await?)
+            }
+            SessionReply::NotOpen(why) => Step::End(self.not_open(session, why).await?),
+            SessionReply::Lost(error) => return Err(error),
+            SessionReply::Refused { details, error } => {
+                let fault = classify(details, &error);
+                Step::End(self.session_refused(session, fault).await?)
+            }
+        })
     }
 
     /// Sends the part from `from` on.
@@ -406,9 +404,7 @@ impl Graph {
         if last {
             return self.make_file(session, Some(&part)).await;
         }
-        let reply = self
-            .session_request(Ask::Part(&part), &session.url, 1)
-            .await?;
+        let reply = self.ask_session(Ask::Part(&part), session).await?;
         self.after_part(session, from, reply).await
     }
 
@@ -422,9 +418,15 @@ impl Graph {
         let inner = &self.session().inner;
         let timing = &self.endpoints().timing;
         let mut attempt = 0;
+        let mut renewed = false;
         let reply = loop {
             attempt += 1;
             http::wait_out(&inner.throttle, timing).await?;
+            // Also before the look: getting a token takes time.
+            let key = match self.session_key(session).await? {
+                Ok(key) => key,
+                Err(reply) => break reply,
+            };
             // Taken before the look: what waits in this queue has not looked yet.
             let permit = inner.uploads.acquire().await.ok();
             if let UploadTo::Replace { .. } = session.record.upload.to
@@ -437,10 +439,13 @@ impl Graph {
                 return Ok(Step::End(UploadEnd::Written(written)));
             }
             let ask = part.map_or(Ask::Commit, Ask::LastPart);
-            let reply = self.session_request(ask, &session.url, attempt).await;
+            let reply = self.session_request(ask, session, &key, attempt).await;
             drop(permit);
             match reply {
                 Err(Error::Throttled { .. }) if attempt < MAX_STALLS => {}
+                // Nothing was done: with another key it is asked again, after another look.
+                Ok(SessionReply::NotOpen(_))
+                    if self.another_key(session, &key, &mut renewed).await => {}
                 reply => break reply?,
             }
         };
@@ -450,7 +455,7 @@ impl Graph {
         Ok(match reply {
             SessionReply::Complete(answer) => Step::End(self.completed(session, &answer).await?),
             SessionReply::Over => Step::End(self.session_over(session).await?),
-            SessionReply::NotOpen => Step::End(self.not_open(session).await?),
+            SessionReply::NotOpen(why) => Step::End(self.not_open(session, why).await?),
             SessionReply::Refused { details, error } => {
                 let fault = classify(details, &error);
                 Step::End(self.session_refused(session, fault).await?)
@@ -504,7 +509,7 @@ impl Graph {
             SessionReply::Over | SessionReply::OtherRange => {
                 Ok(Step::End(self.session_over(session).await?))
             }
-            SessionReply::NotOpen => Ok(Step::End(self.not_open(session).await?)),
+            SessionReply::NotOpen(why) => Ok(Step::End(self.not_open(session, why).await?)),
             SessionReply::Refused { details, error } => {
                 let fault = classify(details, &error);
                 Ok(Step::End(self.session_refused(session, fault).await?))
@@ -519,10 +524,10 @@ impl Graph {
     ///
     /// The host could not be reached or refused; the session then ends by itself at its expiry.
     pub async fn cancel_upload(&self, session: &UploadSession) -> Result<Cancelled, Error> {
-        match self.session_request(Ask::Cancel, &session.url, 1).await? {
+        match self.ask_session(Ask::Cancel, session).await? {
             SessionReply::Lost(error) => Err(error),
             SessionReply::Refused { details, .. } => Err(crate::listing::provider(details)),
-            SessionReply::NotOpen => Ok(Cancelled::LeftToExpire),
+            SessionReply::NotOpen(_) => Ok(Cancelled::LeftToExpire),
             _ => Ok(Cancelled::Ended),
         }
     }
@@ -709,9 +714,19 @@ impl Graph {
         Ok(settled.map_or(UploadEnd::StartAgain, UploadEnd::Written))
     }
 
-    /// The address does not open (any more), which does not say what it did before.
-    async fn not_open(&self, session: &UploadSession) -> Result<UploadEnd, Error> {
+    /// The address does not open (any more), which does not say what it did before. `why` is an
+    /// error only for a file no other way can take.
+    async fn not_open(
+        &self,
+        session: &UploadSession,
+        why: Option<Error>,
+    ) -> Result<UploadEnd, Error> {
         let settled = self.settled_soon(&session.record).await?;
+        if let (None, Some(why)) = (&settled, why)
+            && session.record.upload.content.size > SMALL_UPLOAD_MAX
+        {
+            return Err(why);
+        }
         Ok(UploadEnd::Written(
             settled.unwrap_or(Written::Refused(WriteRefusal::NoSession)),
         ))

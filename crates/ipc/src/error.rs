@@ -128,6 +128,17 @@ pub enum DaemonError {
     UnknownFolder(String),
     /// Nothing of the account's folder tree was read yet: `FolderTreeStatus` says why.
     TreeNotReady(String),
+    /// The account has no sync folder, and the call is about one.
+    NoSyncRoot(String),
+    /// `FinishSetup`: the account has a sync folder, and nothing asks for another setup.
+    HasSyncRoot(String),
+    /// `FinishSetup`, `UseSyncRoot`, `AdoptReplacedDrive`: no check gave this token to this
+    /// connection, or it was used or is too old. Check again.
+    UnknownCheck(String),
+    /// `SafetyStopFiles`: the account has no such safety stop any more.
+    UnknownStop(String),
+    /// `PrepareAdoptDrive`, `AdoptReplacedDrive`: the account's drive was not replaced.
+    NotReplaced(String),
     /// Something on the daemon's side failed (its account list could not be written).
     Failed(String),
 }
@@ -150,6 +161,11 @@ impl DaemonError {
             "TooManySignIns" => Self::TooManySignIns(message),
             "UnknownFolder" => Self::UnknownFolder(message),
             "TreeNotReady" => Self::TreeNotReady(message),
+            "NoSyncRoot" => Self::NoSyncRoot(message),
+            "HasSyncRoot" => Self::HasSyncRoot(message),
+            "UnknownCheck" => Self::UnknownCheck(message),
+            "UnknownStop" => Self::UnknownStop(message),
+            "NotReplaced" => Self::NotReplaced(message),
             "Failed" => Self::Failed(message),
             _ => return None,
         })
@@ -213,6 +229,11 @@ mod tests {
             DaemonError::TooManySignIns(text()),
             DaemonError::UnknownFolder(text()),
             DaemonError::TreeNotReady(text()),
+            DaemonError::NoSyncRoot(text()),
+            DaemonError::HasSyncRoot(text()),
+            DaemonError::UnknownCheck(text()),
+            DaemonError::UnknownStop(text()),
+            DaemonError::NotReplaced(text()),
             DaemonError::Failed(text()),
         ];
         let mut names = std::collections::HashSet::new();

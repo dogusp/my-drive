@@ -107,6 +107,15 @@ for binary in my-drive my-drived; do
             "cargo build -p my-drive -p my-drived --features my-drive/dev-unchecked-daemon --locked"
     fi
 done
+for desktop in "${desktops[@]}"; do
+    if [ "$desktop" = systemd ] && [ ! -x "$bin/my-drive-cli" ]; then
+        die "$bin/my-drive-cli is missing; build it first: cargo build -p my-drive-cli --locked"
+    fi
+    if [ "$desktop" != systemd ] && [ ! -x "$bin/examples/fake_daemon" ]; then
+        die "$bin/examples/fake_daemon is missing; build it first:" \
+            "cargo build -p my-drive --example fake_daemon --locked"
+    fi
+done
 no_colon --bin "$bin"
 no_colon "the repository" "$repo"
 [ -z "$out" ] || no_colon --out "$out"
@@ -300,6 +309,11 @@ for desktop in "${desktops[@]}"; do
         --volume "$here/scripts:/opt/desktop-tests:ro"
         --volume "$out:/out"
     )
+    if [ "$desktop" != systemd ]; then
+        options+=(--volume "$bin/examples/fake_daemon:/opt/my-drive/bin/fake_daemon:ro")
+    else
+        options+=(--volume "$bin/my-drive-cli:/opt/my-drive/bin/my-drive-cli:ro")
+    fi
     name=my-drive-desktop-tests-$desktop-$$
     containers+=("$name")
     result=0

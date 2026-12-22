@@ -177,7 +177,7 @@ Flows
   nobody publishes a folder's contents without being told.
 - **Programs from OneDrive are never opened**: executables, scripts, `.desktop` files, AppImages,
   Flatpak references and files with an exec bit get **Show in folder** instead of **Open**. A
-  double-click must not run something a stranger shared.
+  double-click must not run something a stranger shared. (Since 2026-12-22 no file is opened, below.)
 - **Every name inside a sentence is wrapped in a Unicode isolate** and control and bidirectional
   override characters are shown escaped, so a name can neither reorder the sentence around it nor
   hide its real ending.
@@ -191,7 +191,8 @@ Flows
 - **Moving the sync folder is one rename on the same file system**: the target is the chosen place
   plus the folder's current name, and must not exist; another disk or Btrfs subvolume is refused
   with the way to do it, since a copy across disks is a sync of its own.
-- **Files are opened through the OpenURI portal with a file descriptor**, never by handing a path to
+- **Files are opened through the OpenURI portal with a file descriptor** (replaced 2026-12-22: only
+  folders are opened, below), never by handing a path to
   another program: the daemon has already checked the file is inside the folder. Without the
   portal, Show in folder uses `org.freedesktop.FileManager1.ShowItems`, Open folder runs `xdg-open`
   on the sync folder only, and single files are not opened: the fd is what makes opening safe.
@@ -321,6 +322,74 @@ Added the same day, for the states the daemon reports (ARCHITECTURE §4, "The in
   is wrong while others are being added).
 - **An account that is already signing in or out elsewhere says where to finish it** (§5.2, §9.4):
   another my-drive window or the command line; the user is not left with a dead button.
+
+### Decided by ux-designer for M3 to M5 (2026-12-22)
+
+What the window needs for the folder, selective sync and syncing itself, now that the core says what
+can happen (§5.6, §5.7, §7.4, §8, §10.6, §17).
+
+Problems, and how loud they are
+
+- **What doesn't sync has three classes: To fix, Waiting, Good to know** (§10.6). Only the first
+  gets a banner, a warning dot and a notification: a warning that never leaves, because a folder
+  holds symbolic links, teaches people to ignore warnings.
+- **Problems are grouped by what the user has to do**, not by cause or file: a hundred names to
+  change are one job.
+- **What waits by itself becomes "To fix" after 24 hours**: a file open in a program is normal, one
+  that has not synced for a day is news.
+- **A single failed check is not shown**; one that lasts 10 minutes is (§5.6). Networks fail for
+  seconds all the time and my-drive tries again by itself.
+- **An account that has not synced for 24 hours for a reason that isn't the user's gives one
+  notification** (§11.1), so a quiet waiting state can't last for weeks unseen.
+
+The folder on this computer
+
+- **"The disk isn't connected" is said only when that is known**, and is then a quiet state without
+  a notification: people unplug disks every day, and syncing goes on by itself. Otherwise the page
+  says what it sees: missing, or another folder in its place.
+- **An empty folder never deletes OneDrive and never offers to**: the page offers to download again.
+  Someone who meant it can delete the files on OneDrive's website; a fault can't be told from a wish.
+- **A folder others can write to stops syncing** and says how to change that: whatever they put in
+  it would be uploaded in the user's name.
+- **A place without a usable trash is refused** when it is chosen (§7.4), with the command that makes
+  one where there is one. my-drive replaces and removes nothing without the trash, so a folder there
+  would only half sync. When the trash is lost later, those changes wait and one banner says so.
+- **"Not enough disk space", not "The disk is full"**: my-drive stops while a little is still free,
+  and leaves that to other programs.
+- **The space my-drive uses in the trash is shown** where space is the question and in Settings ›
+  Accounts; my-drive never empties the trash. It is the user's, and holds other programs' files too.
+- **Unchecking folders says that the space comes back only when the trash is emptied** (§8.4):
+  people do it to free space, and would otherwise think it didn't work.
+
+OneDrive's side
+
+- **When my-drive's record of an account was lost, the account asks for its folder and its folder
+  choice again before it syncs** (§5.6): the folders left out were only in that record, and
+  downloading all of them unasked could fill the disk.
+- **Files OneDrive sends differently are synced and explained once** (§10.6): they are usable, so
+  they are no error; what the user has to know is that an edit becomes a second copy, and that the
+  moving part of a Live Photo is only on OneDrive.
+- **A full OneDrive is one banner, not a list of files**: one cause, one fix, and downloads go on.
+- **Shared folders and notebooks appear in the folder tree without a check box**, with the reason:
+  leaving them out would look like missing files.
+
+Syncing
+
+- **The page changes to Syncing only after a second, and the cards only after three** (§5.7): most
+  syncs are shorter, and a flickering page looks like trouble.
+- **No remaining time is shown**, only files and size: an estimate that jumps is worse than none.
+- **Ten or more files of one kind in one folder are one line in the activity list**: one copied
+  photo folder must not push everything else out.
+
+Choosing folders
+
+- **Choosing folders and starting don't wait for the first listing to end** (§8.5): on a large
+  drive it takes minutes, and everything not unchecked syncs anyway.
+- **Files are shown in their folder, never opened, by my-drive** (§10.1; replaces "Open" and the
+  2026-12-15 rule on opening files): `crates/desktop` opens only folders, because opening could
+  run something, and one button that always does the same is easier than two that depend on the file.
+- **Early versions say what they don't do** (§17): while my-drive only downloads, the folder step and
+  the account page say that changes made here are not uploaded.
 
 ## 3. Tokens
 
@@ -461,7 +530,8 @@ Flat by default: cards have a 1 px `line` border and no shadow. Only dialogs and
 
 See §13 for motion. Other timings, also in `Theme`: `checkDelay` 300 ms (the pause after typing
 before a path is checked), `undoGrace` 8 s (a toast's Undo window), `undoHoldLimit` 60 s (the
-daemon's upper limit for a held change, §4.5).
+daemon's upper limit for a held change, §4.5), `toastTurn` 3 s (how long a toast shows at least
+while another one waits).
 
 ## 4. The window
 
@@ -534,9 +604,22 @@ daemon's upper limit for a held change, §4.5).
   why ("held by a program that is not my-drive's window"); a holder that does not answer within
   the deadline is "held by a program that doesn't answer"; one that answers with an error is
   "held by a program that answered with an error" (a window that is closing answers so). In each
-  case the start asks for the name once more (the holder may just have quit) and, still taken,
-  opens its own window; without a session bus it opens its own window too (which shows the No
-  session bus page).
+  case the start asks for the name again (the holder may just have quit) and, still taken when it
+  may wait no longer, opens its own window; without a session bus it opens its own window too
+  (which shows the No session bus page). How long it waits depends on the holder (2026-12-22, the
+  code review):
+  - One that **fails the check** gets one second request, at once, and no waiting: a program
+    squatting on the name cannot delay a start by the 5 seconds. If another holder has come in
+    its place by then, that one is looked at too, once.
+  - One that **answered with an error** is our own window, closing: it refuses requests some
+    milliseconds before it gives the name up. The start subscribes to `NameOwnerChanged` for the
+    name, asks for it again, and then once more on every change until the deadline. Asking just
+    once (as before) lost that race in 1 start of 9 to 33 on a busy machine and left a window
+    without the name, beside which every later start opened another, all writing one
+    `window.toml`. When another start that waited gets the name first, this one hands over to it.
+  - One that **does not answer** is given up on 500 ms before the deadline; that time is for the
+    second request and for waiting for a release the same way. (Before, the deadline had passed by
+    then and the second request was never sent.)
 - **A window that is closing** (2026-12-15). From the moment the user closes the window (or a
   signal asks it to quit), `Activate` answers `org.freedesktop.DBus.Error.Failed` ("the window is
   closing"), and right after its event loop ends the window gives the name up, before it writes
@@ -553,6 +636,27 @@ daemon's upper limit for a held change, §4.5).
   without any launch id is acted on at most once a second (a loop in a terminal does not keep
   raising the window). The log has the first request of a burst at info, the rest at debug and
   counted in the next info line, at most one every 10 seconds.
+- **No launch id is proof that the user asked** (2026-12-22, the security review: any printable
+  text passes for one, and 500 made-up tokens raised the window 500 times in 0.35 s). So every
+  showing for another start counts against one limit, whatever ids it brings: 3 in a row, then one
+  every 500 ms. That is more than a person starts an app by hand, and bounds what a program in a
+  loop costs; it does not stop such a program, which can open windows of its own just as well. A
+  request beyond the limit is not lost: it
+  waits for its turn, merged with those that come meanwhile (the newest launch ids win), and is
+  answered when it is shown, well within the start's 5 seconds, or refused if the window closes
+  first. An id the window system does nothing with counts as none: an activation token alone on
+  X11, a startup id alone on Wayland. The warning about an unusable id and the line "shown for
+  another start" follow the same spacing as the line about the request: at most one every 10
+  seconds at info or above, the rest at debug.
+- **A window that hangs can still be ended** (2026-12-22). `SIGTERM` and `SIGINT` ask the Qt
+  thread to close the window, which a hung one never does. A process that is still there 3
+  seconds after the first of them did not serve it: the next one gets its default action back and
+  is raised again, so it ends the process at once, and whoever waits for it sees that the signal
+  did. The window's size is then not written. The signals have a thread of their own and wait for
+  the log at most 200 ms, because a Qt thread stuck writing a log line (a terminal stopped with
+  Ctrl+S) would otherwise hold them up too. A second signal within the 3 seconds (an impatient
+  second Ctrl+C) changes nothing; closing takes some tens of milliseconds, at most about a second
+  when the bus does not answer the release of the name.
 - **Flatpak** (recorded 2026-12-15, built with the Flatpak package, ROADMAP). Inside the sandbox
   the bus gives the holder's credentials as the sandbox's and `/proc/<pid>/exe` cannot be compared
   with a host file, so the check above cannot prove the holder. There, the second start proves it
@@ -882,7 +986,7 @@ Storage card spans both columns. The page is then: identity line, status header,
 | Signed out | warning | Sign in to keep syncing | Microsoft ended the sign-in for {email}. Your files are safe. | Open folder, **Sign in** |
 | Keyring locked | muted | Waiting for your keyring | Unlock it so my-drive can keep syncing. | **Unlock** |
 | Folder missing | warning | Your OneDrive folder is missing | {path} isn't there. If it's on a disk that isn't connected, connect it. Nothing was deleted on OneDrive. | Download again, **Locate folder…** |
-| Disk full | warning | The disk is full | Free up space on this disk, or choose fewer folders. | Open folder, **Choose folders…** |
+| Disk full (reworded 2026-12-22, §5.6) | warning | Not enough disk space | Syncing waits: too little is free on the disk with {path}, and my-drive leaves the last of it to other programs. Nothing was deleted. | Choose folders…, **Check again** |
 | Setup not finished | muted | Finish setting up | Choose where your files go. | **Continue setup** |
 | Password store missing (2026-12-15) | warning | my-drive can't reach your password store | my-drive keeps your sign-in in your system's password store, and none is running. Start it, or log out and back in. | **Try again** |
 | Signed out, no folder yet (2026-12-15) | warning | You're signed out | Microsoft ended the sign-in for {email}. Sign in to continue. | **Sign in** |
@@ -1073,8 +1177,9 @@ of §7.4 and returns a check token bound to the folder's identity, then:
   toast "Found {path}. Syncing again.";
 - it is another folder: a dialog **Use this folder instead?** — "This isn't the folder my-drive
   synced before. my-drive will treat it as a new folder and merge it with OneDrive: nothing on
-  OneDrive is deleted, and files that differ are both kept. The {n} files in it will be uploaded to
-  OneDrive." (the last sentence only when it holds files) — **Cancel**, **Use this folder**. The
+  OneDrive is deleted, and files that differ are both kept. Files deleted since the last sync may
+  come back. The {n} files in it will be uploaded to OneDrive." (the last sentence only when it holds
+  files; the one before it since 2026-12-22, §5.6) — **Cancel**, **Use this folder**. The
   daemon repeats every check when **Use this folder** sends the token back.
 
 **Download again** opens a dialog **Download again into {path}?** — "my-drive creates this folder
@@ -1089,15 +1194,40 @@ is the recommended action.
 ### 5.3 Banners
 
 - Conflicts (info): "2 files changed in two places. Both copies were kept." · **Review**
-- Files that can't sync (warning): "3 files can't sync." · **Review**
-- Watch limit (info): "my-drive checks this folder every few minutes, because your system's limit
-  on watched folders is reached. To raise it, run:" then the command the daemon built in a
-  read-only field, · **Copy**. The daemon names the limit that was reached
+- Files that can't sync (warning): "3 files can't sync." · **Review**. Only what is "To fix" counts
+  (2026-12-22, §10.6).
+- OneDrive full (warning, 2026-12-22, M4): "Your OneDrive is full, so {n} files wait to be uploaded.
+  They're safe on this computer, and downloads go on. Free up space on OneDrive (its recycle bin
+  counts too) or get more storage from Microsoft." · **Check again**. It leaves when the uploads go
+  on. The files are not listed one by one.
+- No usable trash (warning, 2026-12-22, M3): "my-drive can't use the trash on this disk, so {n}
+  changes from OneDrive that would replace or remove files here are waiting. New files still
+  arrive." · **Check again**, with **Show details**. Nothing is replaced or removed until the trash
+  works.
+- Little space (warning, 2026-12-22, M3; under 10 % of the disk or 2 GB free, as §8.4, and still
+  syncing): "Only {free} is left on this disk." and, from 100 MB, "{size} is in the trash from
+  my-drive; emptying the trash frees it." · **Check again**
+- Live Photos (info, 2026-12-22, M3; news, see below): "OneDrive sent only the still picture of {n}
+  Live Photos. The moving part is only on OneDrive, so don't delete them there if you want to keep
+  it." · **Got it**
+- Watch limit (info; M4): "my-drive looks for changes in this folder every 5 minutes instead of at
+  once, because your system's limit on watched folders is reached. Nothing is missed, it only takes
+  longer. To raise the limit, run:" (reworded 2026-12-22) then the command the daemon built in a
+  read-only field, · **Copy**. The banner leaves by itself once the limit was raised. When
+  following changes fails for another reason and a new try fails too, the banner is "my-drive looks
+  for changes in this folder every 5 minutes, because it couldn't follow them as they happen." with
+  **Show details**. The daemon names the limit that was reached
   (`fs.inotify.max_user_watches`, `fs.inotify.max_user_instances`, or both), each with an integer
   above the current value, in one command that writes one file with both lines (for a limit that
   was not reached, the larger of its current value and the one already in the file, so an earlier
   setting is never lost):
   `printf 'fs.inotify.max_user_watches=<integer>\nfs.inotify.max_user_instances=<integer>\n' | sudo tee /etc/sysctl.d/90-my-drive.conf && sudo sysctl --system`
+
+**Which banners show** (2026-12-22). At most two, in this order: OneDrive full, no usable trash,
+little space, files that can't sync, conflicts, watch limit, news. When there are more, the rest
+follow as links in one line under them (`small`): "Also: 2 files changed in two places". A banner
+that is **news** (Live Photos) has **Got it**, which the daemon remembers for the account; it comes
+back only when more such files arrive. Every other banner stays while its cause does (§12.11).
 
 ### 5.4 What the daemon provides
 
@@ -1118,7 +1248,7 @@ is the recommended action.
 | method | `AdoptReplacedDrive(account, drive_token)` (2026-12-15) | own | checks the drive again; `Ok` (the new drive is recorded, the exclusions dropped, a fresh base merged as ARCHITECTURE §6), `Changed` (the drive is no longer the one the token names; nothing done) |
 | method | `Activity(account, offset, limit ≤ 500)` | any | `[{kind, name, folder, time, page?}]`; signal `ActivityAdded(account)` |
 | method | `WatchLimitCommand()` | any | the command of §5.3, integers filled in by the daemon |
-| method | `OpenSyncRoot(account)` | any | opens the folder through the OpenURI portal's `OpenFile` with the folder's fd; without the portal, `xdg-open` on the sync folder |
+| method | `OpenSyncRoot(account, activation_token)` | any | opens the folder through the OpenURI portal's `OpenFile` with the folder's fd; where the portal can't, `org.freedesktop.FileManager1` (2026-12-22, as `crates/desktop` does it; before, `xdg-open`); the result as §5.8 |
 | signal | `AccountChanged(account)` | | ids only; status, storage or details of that account changed |
 
 ### 5.5 The Storage card (2026-12-15)
@@ -1180,6 +1310,142 @@ level to Almost full, Full or Over the limit is announced politely once.
 The same figure, bar and lines appear in the Storage row of Settings › Accounts (§9.4), with the
 figure in `body` 600.
 
+### 5.6 The other states of a syncing account (2026-12-22)
+
+Rows like those of §5.2, for an account with a folder. Codes are the daemon's (§17.4). Every one of
+them leaves by itself when its cause does; **Check again** calls `CheckNow` and reads "Checking…"
+while it runs. "Details" means **Show details** (§5.2).
+
+**The folder on this computer** (`folder_problem` with a reason; `RootProblem` in `crates/local`,
+`RootLost` in `crates/watch`). In all of them my-drive has deleted nothing, here or on OneDrive.
+
+| Reason | Circle, icon | Title | Detail | Buttons |
+| --- | --- | --- | --- | --- |
+| `missing` | `warningTint`, `folder-x` | Your OneDrive folder is missing | {path} isn't there. If it's on a disk that isn't connected, connect it. Nothing was deleted on OneDrive. | Download again, **Locate folder…** (§5.2) |
+| `disk_not_connected` (the folder's disk is known not to be there) | `subtle`, `hard-drive` | The disk with your OneDrive folder isn't connected | Syncing goes on by itself when you connect it. Nothing was deleted on OneDrive. | Locate folder…, **Check again** |
+| `replaced` (also a marker of another folder, a link or a file in its place, or an unsuitable file system) | `warningTint`, `folder-x` | Another folder is in its place | What is at {path} isn't the folder my-drive synced. A disk may not be connected, or the folder may come from a backup. Nothing was changed in it or on OneDrive. | Use this folder…, **Locate folder…** |
+| `other_time` (`Older`, `Newer`) | `warningTint`, `folder-x` | Your folder and my-drive's record don't match | {path} and what my-drive remembers of it are from different times, as after restoring a backup. Syncing stopped so that nothing is deleted by mistake. | Locate folder…, **Use this folder…** |
+| `emptied` (the same folder, without its marker and without files) | `warningTint`, `folder-x` | Your OneDrive folder is empty | Everything in {path} is gone, so syncing stopped. my-drive deleted nothing on OneDrive. | Open folder, **Download again** |
+| `unmarked` (the same folder, with files, without its marker) | `warningTint`, `folder-x` | Is this still your OneDrive folder? | The file my-drive knows {path} by, .my-drive-root, was deleted. If this is the folder you have been syncing, go on with it. Nothing was changed. | Locate folder…, **Go on with this folder** |
+| `others_can_write` | `warningTint`, `shield-alert` | Other people can change your OneDrive folder | Other users of this computer can write to {path}, and what they put there would be uploaded as yours. In your file manager, open the folder's properties and let only you change it. | Open folder, **Check again** |
+| `unreadable` | `warningTint`, `folder-x` | my-drive can't open your OneDrive folder | {You don't have permission to open {path}. \| The system reported an error when my-drive opened {path}.} Syncing waits, and nothing was deleted. | **Check again**; details |
+| `read_only` | `warningTint`, `hard-drive` | Your OneDrive folder can't be changed | The disk with {path} is read-only at the moment; Linux does that after a disk error, for example. Syncing waits. | Open folder, **Check again** |
+
+- **Use this folder…** opens §5.2's dialog **Use this folder instead?** for the folder at {path};
+  its body gains, for every way into it, "Files deleted since the last sync may come back." (a merge
+  can't know what was deleted). **Locate folder…** and **Download again** are §5.2's.
+- **Download again** on `emptied` has its own body: "my-drive downloads your files into {path}
+  again. If you also want them gone from OneDrive, delete them on OneDrive's website." The files are
+  downloaded into the folder that is there; it is not created again.
+- **Go on with this folder** marks the folder again (`mark_again`), without a dialog: what was
+  deleted in it since then is an ordinary change, and the safety limits (§6) apply.
+- A folder on a disk that isn't connected is never offered "Download again": it would fill the
+  empty folder the disk belongs on.
+
+**Space and trash**
+
+| State | Circle, icon | Title | Detail | Buttons |
+| --- | --- | --- | --- | --- |
+| `disk_full` (`NoSpace`) | `warningTint`, `hard-drive` | Not enough disk space | Syncing waits: too little is free on the disk with {path}, and my-drive leaves the last of it to other programs. Nothing was deleted. When my-drive has put 100 MB or more in the trash of this disk, also: "{size} is in the trash from my-drive; emptying the trash frees it." | Choose folders… (from M5; before, Open folder), **Check again** |
+
+It goes on by itself within a minute of space being there. No usable trash is a banner (§5.3), not a
+state: everything else goes on.
+
+**OneDrive and my-drive's record of it** (`TreeProblem` and `TreeNotice` of `FolderTreeStatus`)
+
+| Problem | Circle, icon | Title | Detail | Buttons |
+| --- | --- | --- | --- | --- |
+| `changes_unreadable` | `subtle`, `clock` | Waiting to check OneDrive again | my-drive couldn't read Microsoft's list of changes to its end several times, so it waits before it asks again, at {time}. Your files stay as they are; changes sync after that. | Open folder, **Check now** |
+| `listed_too_often` | `subtle`, `clock` | Waiting to check OneDrive again | OneDrive kept asking my-drive to list all your files from the start, so it waits before it does, until {time}. Your files stay as they are; changes sync after that. | Open folder, **Check now** |
+| `throttled`, when the wait is over a minute | `subtle`, `clock` | Waiting for Microsoft | Microsoft asked my-drive to slow down. Syncing goes on by itself at {time}. | **Open folder** |
+| `provider`, after 10 minutes | `subtle`, `cloud-off` | Waiting for Microsoft | Microsoft keeps answering with an error. my-drive tries again by itself; your files stay as they are. | Open folder, **Check again**; details |
+| `drive_not_found` | `warningTint`, `cloud-exclamation-point` | Microsoft can't find your OneDrive | Microsoft says the OneDrive of {email} isn't there. That can pass; if it doesn't, {it may have been closed \| your organisation may have removed it}. my-drive deleted nothing on this computer and keeps checking. | Open folder, **Check again**; details |
+| `database` | `warningTint`, `triangle-alert` | my-drive can't use its record of your files | It is a file on this computer; the disk may be full, or its folder not writable. Nothing syncs until my-drive can use it, and your files stay as they are. | Open folder, **Try again**; details |
+| `database_newer` | `warningTint`, `triangle-alert` | This account needs a newer my-drive | A newer version of my-drive has synced it, and this one can't read what it left. Update my-drive to go on. Nothing was changed. | **Open folder** |
+| a problem the window doesn't know | `warningTint`, `triangle-alert` | Syncing is waiting | my-drive ran into a problem it can't describe here. Your files stay as they are. | Open folder, **Check again**; details |
+
+- `offline` is §5.2's Offline; `needs_sign_in` and the password store's are §5.2's rows.
+- "{time}" is §7.3's ("10:24", "tomorrow at 10:24"), from `retry_at`; without one, "in a few hours"
+  for the first two and "in a few minutes" for `throttled`.
+- **Check now** ends a rest, at most once in 5 minutes. When it changes nothing within 3 seconds the
+  toast says "my-drive checked a few minutes ago. It checks again at {time}."
+
+**Setting up again** (`setup_again`, when `notice` is there and the account had a folder). Circle
+`warningTint`, icon `folder`. Title **Check your folders to go on**. The detail begins by `notice`,
+then "Your files here and on OneDrive were not touched. Check your folder and which folders you want,
+and syncing goes on.":
+
+| `notice` | First sentence |
+| --- | --- |
+| `replaced` | my-drive's record of this account couldn't be read, so it was set aside and a new one was started. |
+| `lost`, or one the window doesn't know | my-drive's record of this account was gone, so a new one was started. |
+| `exchanged` | my-drive's record of this account was replaced by another, such as an old copy from a backup. |
+
+Button **Continue setup**: the Folder step (§7.4) with the folder of before proposed when the daemon
+knows it, whose merge line says what will happen, then (from M5) Choose folders (§8). There the
+folders that are not on this computer start unchecked, with the line "Folders that aren't on this
+computer are unchecked. Check the ones you want." when the daemon can tell which. Finishing the
+steps dismisses the notice. Nothing syncs before that. An account that had no folder shows nothing
+of a notice; the window dismisses it.
+
+**Which state shows**, after §5.2's order (safety stops, password store, keyring, signed out,
+OneDrive replaced): `database_newer`, `database`, setting up again, the folder on this computer, disk
+space, `drive_not_found`, Paused, Offline, the two rests, `throttled`, Metered, `provider`, Getting
+ready, Syncing, Up to date.
+
+**Sidebar.** "Needs attention" with the `warning` dot for every row with `warningTint`; "Disk not
+connected", "Waiting to check again" and "Waiting for Microsoft" with the `muted` dot; "Getting ready"
+and "Syncing 3 files" with `accent`. When the account is up to date but files need fixing (§10.6),
+"3 files can't sync" with the `warning` dot: a green dot would hide that a file never arrives. While
+OneDrive is the only provider the line has no "OneDrive · " (§15.11).
+
+### 5.7 What syncing looks like (2026-12-22)
+
+| Phase | Circle, icon | Title | Detail |
+| --- | --- | --- | --- |
+| The first listing isn't complete (`complete` false) | `accentTint`, spinner | Getting ready | Listing what's in your OneDrive. A large one can take a few minutes. |
+| Looking through or comparing the local files, over 3 seconds, nothing transferring | `accentTint`, spinner | Getting ready | Looking through the files in your folder. |
+| Transfers run or wait | `accentTint`, `refresh-cw` | Syncing | see below |
+| Only renames, moves, new folders or removals | `accentTint`, `refresh-cw` | Syncing | Applying {n} changes |
+| Nothing to do | `successTint`, `cloud-check` | Up to date | Checked 2 minutes ago |
+
+- **The detail while transferring**: "{n} files downloading · {size} left", "{n} files uploading ·
+  {size} left", or "{n} downloading, {m} uploading · {size} left". {n} counts running and queued
+  files. In "{size} left" sizes are rounded up (§14's "over"), so it never reads 0 before the end.
+- **Waiting files** add nothing to the title. With only those left the state is Up to date and the
+  detail reads "Checked 2 minutes ago · 2 files wait"; "2 files wait" is a link to their group
+  (§10.6).
+- **Calm changes.** Syncing shows once it has lasted 1 second and stays at least 1 second. The
+  Transfers card replaces the two cards once syncing has lasted 3 seconds, and the cards come back 1
+  second after it ended. Figures change at most twice a second. If the focus was in a card that
+  leaves, it goes to the header's primary button.
+- **The Transfers card** (§5.1) lists running files first (uploads and downloads as they started),
+  then queued ones. Its rows are not focusable; the card's accessible name is "Transfers", each bar's
+  "{name}, {percent} percent". Progress is not announced; the state's title is, once (polite), when
+  it changes, but not a change between Syncing and Up to date that happened by itself.
+- **Before the first sync ends** the Folder card's second line reads "{done} of {total} files are on
+  this computer" while the total is known.
+- **Activity** (§5.1): ten or more files of one kind, in one folder, in one sync make one row, "{n}
+  files" over the folder, with the action. Its page lists the same rows. New action names: "Kept as a
+  second copy" (an edit of a file OneDrive sends differently, §10.6), "Folder added".
+
+### 5.8 When a folder or file can't be shown (2026-12-22)
+
+**Open folder**, Ctrl+O and every **Show in folder** say nothing when they work. The button is busy
+until the desktop answered, at most 2 seconds, then free again. When it fails (`NotShown` in
+`crates/desktop`), a toast without Undo:
+
+| Result | Toast |
+| --- | --- |
+| `Gone`, `NotAFolder` | {name} isn't there any more. |
+| `Unreadable` | You don't have permission to open {name}. |
+| `PortalTimedOut` | Your desktop hasn't opened the folder yet. If nothing appears, try again. |
+| `Failed` | my-drive couldn't open a file manager. The folder is {path}. · **Copy path** |
+| `Cancelled` | none: the user closed the desktop's own question |
+
+For the account's own folder `Gone` shows no toast: the daemon checks the folder and the page shows
+§5.6's state.
+
 ## 6. The safety stop
 
 A sub-page of the account, opened from **Review** or the notification. Layout, top to bottom,
@@ -1238,6 +1504,20 @@ Focus starts on the recommended button; Esc goes back to the account page with n
 page stays reachable from the header's **Review** until the user picks one. The choice is applied
 at once (no Undo toast: both choices are themselves reversible, from the trash or the recycle bin)
 and the account page shows the result.
+
+**More cases** (2026-12-22):
+- **Before the page can ask.** my-drive raises a stop only for files it is sure about; while it
+  still asks OneDrive about some of them nothing is deleted, and the account page reads Syncing with
+  the detail "Checking with OneDrive whether {n} files were really deleted".
+- **Both sides at once.** The page shows the stop of this computer first and the other after it was
+  answered, with the line "One more to look at." above the header. Nothing syncs until both are.
+- **While the choice is applied** both buttons are disabled and the chosen one is busy; when the
+  daemon can't be asked, the line "Nothing was changed. Try again." shows above the cards.
+- **While my-drive only downloads (M3 only)** there is only the remote-side variant, and nothing can
+  be uploaded. **Keep them here** (recommended) — "The {n} files stay on this computer and no longer
+  sync. Choose this if they were deleted by mistake or on another device." — **Keep {n} files**;
+  **Delete them here too** as above. "OneDrive suddenly looks empty" has **Check again** only. The
+  footnote ends before "Change it in", as Settings › Sync comes with M4.
 
 | Kind | Name | Caller | Carries |
 | --- | --- | --- | --- |
@@ -1512,20 +1792,37 @@ and at once after **Choose…**; under the field one line shows the result:
 | Checking | "Checking…" (spinner, `muted`) | disabled |
 | New folder | "my-drive will create this folder, readable only by you." (`muted`) | enabled |
 | Empty folder | "This folder is empty and ready." (success icon, `text`) | enabled |
-| Holds files | Warning banner: "This folder already holds {n} files. They will be merged with your OneDrive: files that exist in both places and differ are both kept, and nothing is overwritten. The {n} files in it will be uploaded to OneDrive." | enabled |
+| Holds files | Warning banner: "This folder already holds {n} files. They will be merged with your OneDrive: files that exist in both places and differ are both kept, and nothing is overwritten. The {n} files in it will be uploaded to OneDrive." When the count was ended (2026-12-22, `more`): "more than 100,000 files" and "The files in it will be uploaded to OneDrive." | enabled |
+| Holds folders but no files (2026-12-22) | "This folder holds folders but no files. They will be merged with your OneDrive." (`muted`) | enabled |
 | Link | "This is a link to {target}; my-drive will use {target}." (`muted`); then the target is checked | per target |
 | Refused | the reason below (danger icon, `danger` text) | disabled |
+| Couldn't be checked (2026-12-22, `Failed`) | "my-drive couldn't look at this folder." (danger icon, `danger` text) with **Try again** and **Show details** (the system's error) | disabled |
+
+**Space** (2026-12-22). When the folder can be used, one more line under the result, from the same
+check (`free_bytes`, and `needed_bytes`: what has to be downloaded, less what is there already):
+
+| Case | Line | Continue |
+| --- | --- | --- |
+| It fits | "Downloads {needed} · {free} free on this disk" (`muted`) | enabled |
+| Tight (§8.4's limits) | Warning line: "Downloads {needed}, which leaves only {left} free on this disk." | enabled |
+| It doesn't fit | Warning line: "Your OneDrive needs {needed} and only {free} is free on this disk. You can leave folders out in the next step." While there is no such step (M3, M4), an error line instead: "Your OneDrive needs {needed} and only {free} is free on this disk. Choose a folder on a bigger disk." | enabled; disabled in M3 and M4 |
+| The size isn't known, because the first listing isn't complete | "my-drive is still listing your OneDrive, so its size isn't known yet. {free} is free on this disk." (`muted`); it changes into one of the others by itself | enabled |
 
 | Refused because | Wording |
 | --- | --- |
 | It is the home folder | This is your home folder. Choose a folder inside it, such as ~/OneDrive. |
 | It contains the home folder | This folder contains your home folder. Choose a folder inside your home folder. |
 | Settings or programs (`$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, `$XDG_STATE_HOME`, `$XDG_CACHE_HOME`, `~/.local/bin`, `~/.var`, inside or around them) | This folder holds settings and programs. Files from the cloud placed here could change what runs when you log in, so my-drive won't sync here. |
-| A hidden folder in home (`~/.*`) or inside one | This is a hidden folder, where settings and programs live. Files from the cloud placed here could change what runs on your computer, so my-drive won't sync here. |
+| A hidden folder in home (`~/.*`) or inside one, also when it is reached through a link or is where a hidden name in home leads (2026-12-22: then the first sentence is "A hidden folder in your home folder leads here, where settings and programs live.") | This is a hidden folder, where settings and programs live. Files from the cloud placed here could change what runs on your computer, so my-drive won't sync here. |
 | `~/bin` or a folder on `$PATH`, inside one, or containing one (the user's login `$PATH` from systemd's user environment, not the sandbox's; empty, relative, `/` and `$HOME` entries ignored) | This folder holds programs you can run by name. Files from the cloud placed here could run in their place, so my-drive won't sync here. |
 | A temporary folder (`/tmp`, `/var/tmp`, `/dev/shm`, or inside one) | This is a temporary folder that the system empties. Choose a folder that stays. |
 | Not owned by you | This folder belongs to another user. Choose a folder of your own. |
 | A parent other users can write to (other than a root-owned folder with the sticky bit) | Other users can change a folder above this one, so they could swap it for another. Choose a folder inside your home folder. |
+| Other users can write to it (2026-12-22, `OthersWrite`) | Other users of this computer can write to this folder, and what they put there would be uploaded as yours. Choose another folder, or let only you change this one in its properties in your file manager. |
+| No usable trash for it (2026-12-22, `TrashProblem::NoneHere`) | my-drive removes and replaces files only through the trash, and this disk has none it can use. Choose a folder inside your home folder, or make a trash on this disk with this command, then try again: (read-only field with the command the daemon built, **Copy**; without a command the sentence ends at "home folder.") |
+| In a Btrfs subvolume without a trash of its own (2026-12-22, `TrashProblem::Subvolume`) | my-drive removes and replaces files only through the trash, and files in this place (a Btrfs subvolume) can't be moved there. Choose another folder inside your home folder. |
+| A link that leads nowhere (2026-12-22) | This is a link to a place that isn't there. |
+| A file named .my-drive-root in it isn't my-drive's (2026-12-22, `OtherMarker`) | This folder holds a file named .my-drive-root that my-drive can't read, and it needs that name. Choose another folder, or move the file away. |
 | Path not valid UTF-8, or longer than the system allows | my-drive can't use this path: its name isn't valid text, or it is too long. Choose another folder. |
 | Keys (`~/.ssh`, `~/.gnupg`, inside or around them) | This folder holds your private keys. my-drive won't sync here: they would be uploaded, and files from the cloud could replace them. |
 | A trash folder | This is a trash folder. Choose another one. |
@@ -1534,14 +1831,19 @@ and at once after **Choose…**; under the field one line shows the result:
 | Inside another account's folder | This folder is inside the folder of {account}. |
 | Contains another account's folder | This folder contains the folder of {account}. |
 | Network or virtual file system (NFS, SMB, sshfs, FUSE) | This folder is on a network or virtual drive ({fs}). my-drive can't see changes made to it from elsewhere, so it couldn't keep it safely in step. |
-| FAT, exFAT | This disk uses {fs}, which can't tell files apart the way my-drive needs. Choose a folder on a Linux disk (ext4, Btrfs or XFS). |
+| FAT, exFAT, and since 2026-12-22 NTFS, OverlayFS, eCryptfs (`Unsuitable`) and a disk without the kinds of rename my-drive needs (`Unsupported`) | This disk uses {fs}, where my-drive can't sync safely. Choose a folder on a Linux disk (ext4, Btrfs or XFS). |
 | Not writable | You can't write to this folder. |
 | A file | This is a file, not a folder. |
 | Not a full path | Enter a full path, such as ~/OneDrive. |
 | Outside home in the Flatpak | my-drive can reach only your home folder. To use this place, run this command, then try again: (read-only field with the command the daemon built, **Copy**) |
 | Outside home in the Flatpak, path can't be given safely | my-drive can reach only your home folder, and this path can't be given to Flatpak safely. Choose a folder whose name has no ' \ : or control characters, or one inside your home folder. |
 
-When several reasons apply, the most specific one shows (keys before hidden folders, for example).
+When several reasons apply, the most specific one shows (keys before hidden folders, for example). A
+reason the window doesn't know reads "my-drive can't use this folder. Choose another one."
+
+The trash command (2026-12-22) is `sudo install -d -m 700 -o {uid} -g {gid} '{top}/.Trash-{uid}'`, `{top}`
+being the top of that disk. The daemon builds it under the rules of the Flatpak command below, and
+only for `NoneHere` on a disk that is not the one of the home folder.
 
 The Flatpak command is `flatpak override --user --filesystem='{path}' io.github.dogusp.MyDrive`. The
 daemon builds it only when the path is valid UTF-8, holds no `'`, `\`, `:` or control character,
@@ -1572,6 +1874,11 @@ the summary line below it. Everything is checked at first.
 When the chosen folder already holds files (a merge), a folder left unchecked that also exists
 locally is not touched: what is on this computer under that name stays, is not uploaded, and is
 listed under "Files that can't sync" (§10.1, "In a folder you don't sync").
+
+The step doesn't wait for the first listing to end (2026-12-22, §8.5): **Start syncing** is enabled
+from the start, since everything not unchecked syncs. When the folder can't be used any more at that
+moment (`Changed`), the flow goes back to the Folder step, which shows the new result; the checked
+and unchecked folders are kept.
 
 **Start syncing** creates the account's folder, stores the choice and starts the first sync; the
 account page opens with the toast "{Account} is ready. Your files are downloading to {path}." On
@@ -1605,7 +1912,7 @@ change (a polite live region).
 | method | `SignInAddress(id)` | own | the authorisation address for Copy (it holds the client id, PKCE challenge and state only; nothing pre-authenticated) |
 | enum | `SignInError` (extended 2026-12-15) | | every variant is sent as `{code, details, …}`: `code` the stable code of §7.3's table, `details` the plain text for **Show details** (first line "my-drive error: {code}"). Variants: `NoSecretStore{reason: not_running\|not_answering\|no_encryption}` (`no_secret_store`), `KeyringStillLocked` (`keyring_still_locked`), `NoKeyringOpen` (`no_keyring_open`: the store's window to create one was closed), `NoDefaultKeyring` (`no_default_keyring`), `AdminConsentRequired{organisation?, admin_consent_address?}` (address built from fixed parts, §7.3), `BlockedByPolicy`, `CancelledByUser`, `TimedOut`, `Offline`, `Throttled{retry_at?}` (`throttled`; unix seconds, when Microsoft gave a time), `PermissionsNotGranted{missing: [scope]}`, `AlreadyAdded{account_id, path?}` (no path while setup isn't finished), `DifferentAccount{other_email}`, `NoDrive{email}` (a work or school account whose `/me/drive` does not exist yet; its tokens are discarded, never stored), `InvalidResponse` (`invalid_response`), `LocalFailure` (`local_failure`), `Provider` (`provider_error`; Microsoft's code and message are in `details`, shown as plain text). Codes not listed with a variant are the snake-case of its name (`admin_consent_required`, `blocked_by_policy`, `cancelled_by_user`, `timed_out`, `offline`, `permissions_not_granted`, `already_added`, `different_account`, `no_drive`). The window must accept a code it doesn't know (§7.3, "Which row shows") |
 | method | `ProposedSyncRoot(account)` | own | the default path (§7.4) |
-| method | `CheckSyncRoot(account, path)` | own | `New{check_token}`, `Empty{check_token}`, `HoldsFiles{count, check_token}`, `Link{target, then}`, `Refused{reason, detail, command?}`; `detail` is the other account's name or the file system type, `command` the Flatpak command |
+| method | `CheckSyncRoot(account, path)` | own | `New{check_token}`, `Empty{check_token}`, `HoldsFiles{count, check_token}`, `Link{target, then}`, `Refused{reason, detail, command?}`; `detail` is the other account's name or the file system type, `command` the Flatpak command. Since 2026-12-22 also `folders`, `more`, `free_bytes`, `disk_bytes`, `needed_bytes?` (absent until the size is known) with every result that can be used, the new reasons of §7.4 (`others_can_write`, `no_trash` with its `command?`, `trash_out_of_reach`, `dead_link`, `foreign_marker`), and `Failed{details}` |
 | method | `FinishSetup(account, check_token, excluded_folder_ids)` | own | repeats every check, creates the folder (0700) if needed, stores the selection, starts the sync; `Changed{result}` when the folder no longer matches the token |
 | method | `RemoveAccount(account)` | own | Cancel setup, Use another account (and Sign out, §9.7) |
 
@@ -1636,6 +1943,18 @@ Tree row (`treeRowHeight`): `treeIndent` per level · disclosure chevron (`iconS
 (`iconSmall`, `muted`) · `space2` · name (`body`, middle-elided) · size (`caption`, `muted`,
 `columnSize`, right-aligned, tabular figures). Selected row: `selected`; hover: `hoverOverlay`.
 
+**Order and long lists** (2026-12-22). Folders are sorted by name without regard to capitals. The
+daemon gives 500 at a time in byte order, so the window reads all of an opened folder before it shows
+them; in a folder with more than 5,000 subfolders it keeps the daemon's order and reads on as the
+user scrolls, ending in the row "Loading more…".
+
+**What isn't synced yet** (2026-12-22). A folder someone shared with the user and a OneNote notebook
+have a row at their place in the tree, without a check box, dimmed to `muted`, with their own icon
+(`users`, `notebook`), and a `caption` after the name: "Shared folder · my-drive doesn't sync these
+yet", "OneNote notebook · open it on the web". Anything else my-drive doesn't know reads "my-drive
+can't sync this". They can be reached with the arrow keys; Space does nothing. They don't count in
+sizes or totals, and nothing in them is ever changed.
+
 ### 8.2 The check boxes
 
 - **Checked**: the folder and everything in it are kept on this computer, including subfolders
@@ -1645,6 +1964,13 @@ Tree row (`treeRowHeight`): `treeIndent` per level · disclosure chevron (`iconS
   checks it fully; clicking a checked box unchecks it and all below.
 - The model is a list of **excluded** folders: anything not excluded is kept, so new folders, at
   the top or inside any kept folder, sync by default.
+- **What is stored** (2026-12-22): the topmost unchecked folders only. Checking a folder inside an
+  unchecked one makes the folders above it partly checked and unchecks their other subfolders. The
+  files directly in those folders, and subfolders added to them later, then come too: "partly" is
+  never less than what the dash says.
+- **Clear** unchecks every folder at the top level, **Select all** checks everything. At more than
+  10,000 unchecked folders the last click is taken back and the summary says "At most 10,000 folders
+  can be left out one by one. Uncheck the folder above them instead."
 
 ### 8.3 What unchecking does
 
@@ -1653,6 +1979,12 @@ it. Right before trashing, the daemon compares each file with its OneDrive copy 
 has no OneDrive copy or differs from it — skipped files, links, names OneDrive forbids, failed or
 pending uploads — is **not** trashed: it stays where it is and is listed under "Files that can't
 sync" (§10.1, "In a folder you don't sync"). Pending uploads are uploaded first where they can be.
+
+**When it has to wait** (2026-12-22). Offline, signed out, with a full OneDrive or without a usable
+trash the folder stays where it is and still counts as unchecked: nothing new comes into it, and it
+is removed once its files are safely on OneDrive. The account page says so under the Folder card's
+second line: "{n} folders are waiting to be removed from this computer." A file OneDrive sends
+differently from what it stores (§10.6) doesn't count as safely on OneDrive: it stays and is listed.
 
 ### 8.4 Summary area
 
@@ -1663,8 +1995,10 @@ One line in `body`, live as boxes change, then more lines in `caption` when they
 | First run | Downloads {size} · {free} free on this disk | |
 | Nothing changed | No changes | {kept} of {total} folders are on this computer. |
 | More selected | Downloads {size} more · {free} free on this disk | |
-| Some unchecked | Removes {n} folders ({size}) from this computer | They stay on OneDrive. The copies on this computer go to the trash. |
-| Both | Downloads {size} more and removes {n} folders ({size}) from this computer | They stay on OneDrive. The copies on this computer go to the trash. |
+| Some unchecked | Removes {n} folders ({size}) from this computer | They stay on OneDrive. The copies on this computer go to the trash; empty it to get the space back. (The last clause since 2026-12-22: the trash is on the same disk.) |
+| Both | Downloads {size} more and removes {n} folders ({size}) from this computer | As above. "Doesn't fit" counts without the space in the trash. |
+| Working it out (2026-12-22) | Working out the sizes… (small spinner) | Apply stays enabled |
+| Sizes not known yet, because the first listing isn't complete (2026-12-22) | {free} free on this disk | my-drive is still listing your OneDrive, so sizes aren't known yet. If the disk gets too full, my-drive stops and tells you. |
 | Changes not uploaded yet in an unchecked folder | (as above) | Warning line: "{folder} has {n} changes that aren't uploaded yet. my-drive uploads them first, then removes the folder." |
 | Files only on this computer in an unchecked folder | (as above) | Line: "{n} files in {folder} exist only on this computer and stay where they are." |
 | Doesn't fit | Error banner: "Not enough space: {size} to download, {free} free. Uncheck some folders, or move the folder to a bigger disk." | Apply disabled |
@@ -1687,6 +2021,28 @@ One line in `body`, live as boxes change, then more lines in `caption` when they
   computer · Undo" (`undoGrace`, a pending change, §4.5). Afterwards the activity list shows
   "Removed from this computer (in the trash)" per folder. Only additions: toast "Downloading
   {size}" (no Undo; uncheck again to undo).
+- **Still being listed for the first time** (2026-12-22; `FolderTreeStatus` without `complete`): what
+  was found so far shows and grows in place, without moving the focus, the scroll position or a
+  choice. Under the header row, one line (`caption`, `muted`, small spinner): "Still listing your
+  OneDrive; more folders may appear." Nothing found yet (`TreeNotReady`) is "Loading the top level".
+  Sizes read "…". Every box works.
+- **Maybe out of date** (2026-12-22; `complete` without `up_to_date`): the same line reads "Checking
+  for changes…" while `reading`; otherwise "As of {when}. {reason}" with {when} as §5.5, from
+  `checked_at` (left out without one), and {reason}: `offline` "You're offline.", `throttled`
+  "Microsoft asked my-drive to wait.", `provider`, `changes_unreadable`, `listed_too_often` and
+  anything unknown "my-drive checks again by itself.", none for the rest. Everything can still be
+  chosen: a choice names folders, not a moment.
+- **Busy** (2026-12-22; the daemon answers `Busy`): the window asks again every second and shows
+  what it showed. Only after 10 seconds the row or card reads "my-drive is busy with your files.
+  Trying again…".
+- **my-drive's record can't be read** (2026-12-22; `database`, `database_newer`): the card shows
+  §5.6's title and detail, with **Try again** for the first; Apply is disabled.
+- **Changed while the page is open** (2026-12-22). A folder that was renamed or moved shows its new
+  place and keeps its choice; one that was deleted leaves. When the choice was changed elsewhere (the
+  command line), the line "The folders were changed somewhere else." with **Show them** stands
+  above the card, and **Apply** replaces that choice with this one. When Apply answers
+  `UnknownFolder`, nothing was changed: the tree is read again and the line reads "A folder you
+  changed isn't on OneDrive any more. Look at the list again, then apply."
 - **Leaving with changes** (Back, Esc, Cancel): a dialog **Discard your folder changes?** — "The
   folders you checked or unchecked stay as they were." — **Keep editing**, **Discard**.
 
@@ -1717,17 +2073,34 @@ checked}, {n} subfolders". The summary area is a polite live region.
 
 ### 8.8 What the daemon provides
 
-| Kind | Name | Caller | Carries |
-| --- | --- | --- | --- |
-| method | `ListRemoteFolders(account, folder_id?)` | own | children `{id, name, size?, has_subfolders}`; empty `folder_id` means the top level; errors `Offline`, `Throttled{retry_after}`, `Provider{…}` |
-| method | `RootFilesSummary(account)` | own | `{count, size}` of files outside folders |
-| property | `Selection(account)` | any | the excluded folder ids |
-| method | `PreviewSelection(account, excluded)` | own | `{download_bytes, remove_folders, remove_bytes, unuploaded: [{folder, count}], local_only: [{folder, count}], free_bytes, disk_bytes, fits, tight}` |
-| method | `SetSelection(account, excluded, grace)` | own | a pending change id (§4.5); `excluded` at most 10,000 ids, each checked against the account's drive |
-| signal | `SelectionChanged(account)` | | |
+Rewritten 2026-12-22 to what `crates/ipc` has since M2 (signatures in its `src/lib.rs`, records in
+`types.rs`). All answers are `a{sv}`; an absent key means "not known".
 
-Sizes come from the provider's folder sizes (recursive on OneDrive), so no listing of every file is
-needed before the tree shows.
+| Kind | Name and signature | Caller | What the page takes from it |
+| --- | --- | --- | --- |
+| method | `FolderTreeStatus(s account) → a{sv}` | any | `complete`, `up_to_date`, `reading`, `checked_at`, `problem` with `retry_at` (§8.5, §5.6), `notice` with `notice_at` (§5.6), `revision` |
+| method | `FolderTreeSummary(s account) → a{sv}` | own | `folders`, `kept_folders` ("{kept} of {total} folders"), `files`, `kept_files`, `bytes`, `kept_bytes`, `unusable`, `revision`; the error `Busy` while the figures are of an earlier choice |
+| method | `ListRemoteFolders(s account, s folder, s after_name, s after_id, u limit) → a{sv}` | own | `folder` empty for the top level; `id`, `path`, `excluded`, `files` and `file_bytes` (at the top level: the row "Files outside folders"), `contents{folders, files, bytes}`, `subfolders[{id, name, has_subfolders, excluded, contents}]`, `more`. At most 500 at a time, after the name and id of the last one |
+| method | `FindRemoteFolder(s account, as path) → a{sv}` | own | not used by the window (the command line's paths) |
+| method | `ListUnusableItems(s account, s after_id, u limit) → a{sv}` | own | for §10.6 |
+| method | `Selection(s account) → a{sv}` | own (not "any", as planned: the ids say which private folders are left out) | `excluded`, the ids |
+| method | `SetSelection(s account, as excluded) → ()` | own | replaces the choice whole, at once: for an account without a folder; at most 10,000 ids; `UnknownFolder` refuses all of it |
+| method | `DismissTreeNotice(s account) → ()` | own | §5.6, "Setting up again" |
+| signal | `FolderTreeChanged(s account)` | to all | the tree, its status **or the choice** changed (there is no signal of its own for the choice); at most about once a second. The page reads the status first and the open folders again only when `revision` moved |
+| errors | `TreeNotReady`, `Busy`, `UnknownFolder` | | §8.5 |
+
+**Still to come, with M5** (names indicative):
+
+| Kind | Name and signature | Caller | Carries |
+| --- | --- | --- | --- |
+| method | `PreviewSelection(s account, as excluded) → a{sv}` | own | `{download_bytes?, remove_folders, remove_bytes?, unuploaded: [{folder, count}], local_only: [{folder, count}], free_bytes, disk_bytes, fits?, tight?}`; the page asks 300 ms after the last click and drops an older answer |
+| method | `ApplySelection(s account, as excluded, u grace) → s change` | own | for an account with a folder: a pending change (§4.5). A new member, since `SetSelection` keeps its signature |
+| keys | in each of `subfolders` | own | `partly`: a folder below it is excluded (the dash). The window can't work it out: the ids in `Selection` don't say where those folders are |
+| keys | in `ListRemoteFolders` | own | `others: [{id, name, kind: shared_folder\|notebook\|unknown}]` with its own paging: what §8.1 shows without a check box |
+
+Sizes are my-drive's own sums of the files it lists (2026-12-22; earlier planned from the folder sizes
+OneDrive states). They are absent until the drive was listed whole once and leave out what can't be
+synced, so they may differ a little from what OneDrive's website shows; the page doesn't explain it.
 
 ## 9. Settings
 
@@ -1756,6 +2129,23 @@ first one shown. M1 shows **Accounts · About** (§15.6).
 If the desktop refuses start at login (Background portal), the switch goes back off and a line
 under it reads "Your desktop didn't allow my-drive to start at login. You can allow it in your
 desktop's settings for background apps."
+
+**Every answer of the desktop** (2026-12-22, M6; `AutostartError` in `crates/desktop`). The line
+stands under the switch (`caption`; `warning` icon where it says so) and stays until the switch is
+used again or the state changes. my-drive syncs the same while it runs, whatever the answer.
+
+| Answer | Switch | Line |
+| --- | --- | --- |
+| Asked, no answer yet | where it was, busy | after 2 seconds: "Waiting for your desktop's answer. It may be asking you in a window of its own." |
+| `Denied` | off | the sentence above, `warning` |
+| `Unanswered` (5 minutes) | where it was | Your desktop didn't answer. If it still asks, answer there and this changes by itself; otherwise try again. |
+| `NotTurnedOff` | on | my-drive couldn't turn this off, because your desktop doesn't let it run in the background. Turn it off in your desktop's settings for background apps. |
+| `OnForEveryone` | on, disabled | Turned on for every user of this computer by its administrator. |
+| `Masked` | off, disabled | The service my-drived is blocked (masked) on this computer, so it can't start by itself. |
+| `Systemd` unavailable | off, disabled | This system has no systemd for your user, which my-drive needs to start at login. Open my-drive after you log in, or start my-drived from your desktop's autostart settings. |
+| `NotInstalled` | off, disabled | This is a development build. Start at login works once my-drive is installed. |
+| `NoEffect`, `Portal`, anything unknown | where it was | This couldn't be changed. **Show details** · **Try again** |
+| `Untold` (the desktop doesn't say) | what was last set | none |
 
 There is no notification setting: GNOME and Plasma both let the user silence an app's
 notifications in their own settings.
@@ -1824,6 +2214,7 @@ One card per account, in sidebar order. Card header: avatar, name (`heading`), "
 | Folder | the path, then secondary **Open** and **Move…** | |
 | Folders on this computer | "{kept} of {total} folders", secondary **Choose folders…** | opens §8 |
 | Storage | "{used} of {total} used" with a progress bar | |
+| In the trash (2026-12-22, M3; shown from 1 MB) | "About {size}", secondary **Open trash** where the desktop can show it | "Older versions and removed files my-drive put there. my-drive never empties the trash; emptying it frees the space." |
 | Advanced (expander) → Client ID | "Built-in" or this account's own ID, secondary **Change…** | per account |
 | | danger quiet button **Sign out** at the card's foot | |
 
@@ -1999,7 +2390,7 @@ where the Qt version has one, otherwise check box. The tab row has role `PageTab
 | --- | --- | --- | --- |
 | property | `Settings` | any | `{start_at_login, show_tray, appearance, conflict_device_name, pause_on_metered, download_limit?, upload_limit?, safety_percent, safety_files, ignore_patterns}`, with change signals |
 | method | `SetConflictDeviceName(name)` | own | 1–64 characters, trimmed, no `/`, control or text-direction characters (the errors of the account name field), and none of the characters OneDrive forbids in names (`" * : < > ? \ \|`), no trailing space or dot; the host-name default is cleaned the same way |
-| method | `SetStartAtLogin(bool)` | any | `Ok \| RefusedByDesktop` |
+| method | `SetStartAtLogin(bool)` | any | `Ok` or one of §9.2's answers by its code (2026-12-22; before, only `RefusedByDesktop`), with `details`; a later answer arrives as a change of `Settings` |
 | method | `SetShowTray`, `SetAppearance`, `SetPauseOnMetered`, `SetDownloadLimit(kbps?)`, `SetUploadLimit(kbps?)` | any | range-checked in the daemon |
 | method | `SetSafetyLimits(percent, files)`, `RestoreSafetyDefaults(grace)` | own | 1–90 %, 1–10,000; the second returns a pending change id |
 | method | `ValidateIgnorePattern(text)` | any | `Ok \| Invalid{reason} \| TooLong \| HasLineBreak \| ListFull` (at most 1,024 bytes, 1,000 patterns) |
@@ -2036,9 +2427,9 @@ One card per conflict, newest first:
 │ │ Recipes.md                         │  │ Recipes (conflict, laptop,            │ │
 │ │ Changed 15 Dec 2026, 10:24 by Alex │  │   2026-12-15).md                      │ │
 │ │ 12 KB                              │  │ Changed 15 Dec 2026, 10:21 on this    │ │
-│ │ [Open]  Keep only this             │  │   computer                            │ │
+│ │ [Show in folder]  Keep only this   │  │   computer                            │ │
 │ └────────────────────────────────────┘  │ 14 KB                                 │ │
-│                                          │ [Open]  Keep only this                │ │
+│                                          │ [Show in folder]  Keep only this      │ │
 │                                          └───────────────────────────────────────┘ │
 │                                                                   [Keep both]      │
 └────────────────────────────────────────────────────────────────────────────────────┘
@@ -2049,17 +2440,15 @@ One card per conflict, newest first:
   padding `space3`: label (`caption` 600, `muted`) **OneDrive version** / **This computer's
   version**; the name the copy has now (`body`, middle-elided); "Changed {date, time} by {person}"
   for OneDrive (person from the provider, plain text; "by someone else" when unknown) and
-  "Changed {date, time} on this computer" for the local copy; size. Buttons: secondary **Open**
-  (opens the file in its default app), quiet **Keep only this**.
-- **Programs are never opened.** For a file that is an executable, a script, a `.desktop` entry, an
-  AppImage, a `.flatpakref` or `.flatpakrepo`, or has an exec bit, **Open** becomes **Show in
-  folder**, with the caption "my-drive doesn't open programs. Show it in its folder instead." The
-  daemon decides this from the file's content type and mode, not from its name alone.
+  "Changed {date, time} on this computer" for the local copy; size. Buttons: secondary **Show in
+  folder** (selects the file in the file manager), quiet **Keep only this**.
+- **my-drive opens no file, only its folder** (2026-12-22; before, an **Open** button for files that
+  are not programs): the user opens it from there, with the program and the warnings of their
+  desktop.
 - Card foot: secondary **Keep both** (marks this one reviewed; the card leaves the list).
 
-Below the conflicts, a second section **Files that can't sync** (only when there are some):
-`rowHeight` rows: name, "in {folder}", the reason (`caption`), and **Show in folder** where the file
-is on this computer.
+**Files that can't sync** have a page of their own since 2026-12-22 (§10.6; before, a second section
+of this one). The table gives the wording of each reason.
 
 | Reason | Wording (then the fix as a second sentence) |
 | --- | --- |
@@ -2110,26 +2499,93 @@ is on this computer.
 
 ### 10.4 Keyboard and accessibility
 
-Each card is a group (accessible name "Conflict: {name} in {folder}"); Tab moves through Open, Keep
-only this (OneDrive), Open, Keep only this (this computer), Keep both, then the next card. Up and
-Down move between cards. The buttons' accessible names carry the side: "Open the OneDrive version",
+Each card is a group (accessible name "Conflict: {name} in {folder}"); Tab moves through Show in
+folder, Keep only this (OneDrive), Show in folder, Keep only this (this computer), Keep both, then
+the next card. Up and Down move between cards. The buttons' accessible names carry the side: "Show
+the OneDrive version in its folder",
 "Keep only the OneDrive version", and so on. Ctrl+Z undoes while the toast shows.
 
 ### 10.5 What the daemon provides
 
 | Kind | Name | Caller | Carries |
 | --- | --- | --- | --- |
-| property | `Conflicts(account)` | own | `[{id, generation, original_name, folder, remote: {name, size, modified, modified_by?}, local: {name, size, modified, openable}}]` (own: `modified_by` comes from OneDrive) |
+| property | `Conflicts(account)` | own | `[{id, generation, original_name, folder, remote: {name, size, modified, modified_by?}, local: {name, size, modified}}]` (own: `modified_by` comes from OneDrive) |
 | method | `ResolveConflict(id, generation, KeepBoth)`, `MarkAllReviewed(account, grace)` | any | KeepBoth moves nothing; the second returns a pending change id |
 | method | `ResolveConflict(id, generation, KeepRemote \| KeepLocal, grace)` | own | a pending change id; `Changed` when the generation differs, now or when the grace ends; `TrashRefused` |
-| property | `Unsyncable(account)` | own | `[{name, folder, reason, detail?, local: bool}]` (own: it names files that exist only on OneDrive) |
-| method | `OpenFile(account, relative_path)` | own | the daemon resolves the path inside the folder (no links followed), refuses programs (`NotOpenable`), and calls the OpenURI portal's `OpenFile` with the file's fd; without the portal, single files are not opened (`NoPortal`, and the window offers Show in folder) |
-| method | `ShowInFolder(account, relative_path)` | any | the same resolution, then the portal's `OpenDirectory` with the file's fd; without the portal, `org.freedesktop.FileManager1.ShowItems` |
-| signal | `ConflictsChanged(account)`, `UnsyncableChanged(account)` | | |
+| method | `SyncIssues(account)` (2026-12-22, replaces `Unsyncable`) | any | `{groups: [{group, class: fix\|waiting\|info, count, oldest_at?, retry_at?}]}`: counts only, no names |
+| method | `SyncIssueItems(account, group, after?, limit ≤ 500)` | own | `{items: [{id, name, folder, reason, detail?, local: bool, since, retry_at?}], more}` (own: it names files that exist only on OneDrive); includes what `ListUnusableItems` lists |
+| method | `RetrySyncIssues(account, group)` | any | tries the group's files in the next cycle; never sooner than Microsoft allows |
+| method | `DismissSyncIssues(account, group)` | own | for "Only on this computer" and the Live Photos banner; back when a new file joins |
+| method | `ShowInFolder(account, relative_path, activation_token)` | any | the daemon resolves the path inside the folder (no links followed), then the portal's `OpenDirectory` with the file's fd; without the portal, `org.freedesktop.FileManager1.ShowItems`; the result as §5.8 |
+| signal | `ConflictsChanged(account)`, `SyncIssuesChanged(account)` | | |
 
 Names from the provider (files, folders, people) arrive as raw strings; the window's Rust side makes
 the display string (§14: the escaped set, isolates inside sentences) and QML draws it as plain
 text.
+
+### 10.6 The page "Files that can't sync" (2026-12-22)
+
+A sub-page of the account, opened from the banner, "2 files wait", the notification or the activity
+list. Top: **Back**, caption "{Account}", title **Files that can't sync**, body "Everything else
+syncs. my-drive doesn't delete any of these files." Then up to three sections with a `heading`:
+**To fix**, **Waiting**, **Good to know**; an empty one isn't shown.
+
+Each section is a card of groups. A group is an expander: its title with the count (`body` 600), one
+sentence saying what happens to the files and what to do (`caption`), its button at the right.
+Opened, it lists the files in `rowHeight` rows: name, "in {folder}", the reason of the file where
+the group has several (§10.1's wording, `caption`), and **Show in folder** when the file is on this
+computer. It shows 50 and then **Show more**. The only group in "To fix" is open from the start.
+
+**To fix**
+
+| Group | Title | Sentence | Reasons (§10.1's rows and the core's) |
+| --- | --- | --- | --- |
+| `rename_here` | {n} names to change on this computer | OneDrive can't take these names, so the files are only on this computer. Rename them, and they sync. | character, forbidden name, outer space, only capitals, not valid text, longer than 255 characters, path longer than 400, name taken on OneDrive |
+| `rename_there` | {n} names to change on OneDrive | This computer can't take these names, so the files are only on OneDrive. Rename them there, and they sync. | too long for Linux, path too long, not allowed here, reserved by my-drive, two items with one name in a folder (`SameName`: "Another item in this folder has the same name. Rename one of them on OneDrive."), `name` of `ListUnusableItems` |
+| `name_taken_here` | {n} files are in the way | Something that doesn't sync, such as a link, has the name of a file on OneDrive. Move it away, and the file comes. | `TakenHere` |
+| `like_unsynced` | {n} folders share a name with a folder you don't sync | They are only on this computer. Rename them, or check the folder in Choose folders. | `LikeExcluded` |
+| `only_here` | {n} files are only on this computer | They are in folders you chose not to sync. Move them elsewhere to sync them. Button **Leave them here**: the group goes until another file joins it. | `InExcluded` |
+| `unreadable` | {n} files or folders can't be read | You don't have permission to read them, or the disk reported an error. Nothing in them counts as deleted. | `Unreadable` |
+| `too_large` | {n} files are too large | OneDrive takes files up to 250 GB. They stay on this computer only. | `TooLarge` |
+| `no_permission` | {n} changes OneDrive doesn't allow | You can't change these files on OneDrive. Your versions stay on this computer. | `NoPermission` |
+| `refused` | {n} files OneDrive refused | {OneDrive says these files hold malware. \| OneDrive didn't accept these files.} **Show details**. **Try again** | `Malware`, `Rejected`, `TooManyItems` |
+| `not_as_listed` | {n} files don't arrive complete | What OneDrive sends isn't the file it lists, so my-drive didn't keep it. The files are on OneDrive; open them there. my-drive tries again when they change. | `ContentDiffers` without `try_later` |
+| `still_here` | {n} files couldn't be removed or replaced | {They couldn't be moved to the trash. \| Their folder holds files that don't sync.} They were left in place; delete them yourself if you don't need them. | `Trash refused`, `HoldsUnsynced` |
+
+**Waiting** (my-drive tries again by itself; no banner, no dot, no notification)
+
+| Group | Title | Sentence |
+| --- | --- | --- |
+| `in_use` | {n} files are open in another program | They sync once they are saved and closed. |
+| `changing` | {n} files keep changing | They sync once they haven't changed for a moment. |
+| `locked` | {n} files are locked on OneDrive | Someone has them open or checked out. Your changes stay on this computer until then. |
+| `try_later` | {n} files aren't ready on OneDrive | OneDrive is still working on them. my-drive tries again {in about an hour \| at {time}}. |
+| `quota` | {n} files wait for space on OneDrive | They're safe on this computer. (The banner of §5.3 is louder than the group.) |
+
+A file that has waited 24 hours moves to **To fix** in a group with the same title, and its sentence
+begins "For more than a day now." with **Try again**. `quota` doesn't move; its banner is there from
+the start.
+
+**Good to know** (nothing to do; never a banner, except Live Photos once)
+
+| Group | Title | Sentence |
+| --- | --- | --- |
+| `live_photo` | {n} Live Photos have only the still picture here | OneDrive sends only that part. The moving part is on OneDrive only, so don't delete the photos there if you want to keep it. |
+| `as_served` | {n} files differ from what OneDrive stores | OneDrive changes some files as it sends them, protected Office files for example. They open as usual. If you edit one here, my-drive keeps your version as a second copy and leaves the one on OneDrive alone. |
+| `not_supported` | {n} shared folders and notebooks aren't synced | my-drive doesn't sync these yet. They stay on OneDrive as they are. |
+| `no_place` | {n} items have no place in your OneDrive | OneDrive lists them without saying where they belong, so my-drive leaves them alone. **Show details** (`folder`, `folder_missing`, `loop`, `too_deep`, `other_drive`) |
+| `links` | {n} links aren't synced | The files they point to aren't affected. |
+| `special` | {n} system files aren't synced | Sockets, pipes, and folders such as lost+found. |
+| `other_disk` | {n} folders are on another disk | Another disk or a Btrfs subvolume begins there. my-drive syncs only the disk your folder is on. |
+
+- A file is in one group: the first that fits, in the order of these tables.
+- **States.** Loading: a spinner. Empty: `cloud-check`, **Everything syncs**, "Files that need your
+  attention are listed here." Error: "Couldn't read the list." with **Try again**.
+- **Changes while open.** A group whose last file was fixed leaves; the focus goes to the next group
+  (polite: "{title}: done"). Opened groups and the scroll position stay.
+- **Keyboard.** Tab goes through the groups and, in an open one, its rows' buttons; Space or Enter
+  opens and closes a group; Up and Down move between rows. A group's accessible name is its title,
+  its description the sentence, with the state `expanded`.
 
 ## 11. Notifications and the tray
 
@@ -2163,12 +2619,17 @@ page.
 | OneDrive replaced (2026-12-15) | Your OneDrive was replaced | Syncing stopped for {account}. Nothing was deleted. | Review |
 | Password store problem (2026-12-15: not running, not answering, can't encrypt, no default keyring) | my-drive can't reach your password store | {account} can't sync until it can. | Open my-drive |
 | Folder missing | Your OneDrive folder is missing | {path} isn't there. Nothing was deleted on OneDrive. | Open my-drive |
-| Disk full | The disk is full | {account} can't download more until there is space. | Open my-drive |
-| Files can't sync | {n} files can't sync | Open my-drive to see why and what to do. | Review |
-| Trash refused | A file couldn't be moved to the trash | {name} was left in place. | Show |
-| Watch limit | my-drive is checking for changes more slowly | Your system's limit on watched folders is reached. | Open my-drive |
+| Disk full (reworded 2026-12-22) | Not enough disk space | {account} waits until there is more space. Nothing was deleted. | Open my-drive |
+| Files can't sync (2026-12-22: only "To fix" of §10.6, once the count has stood still for a minute; at most one a day, and only when files were added) | {n} files can't sync | Open my-drive to see why and what to do. | Review |
+| No usable trash (2026-12-22, replaces one notification per refused file) | my-drive can't use the trash | Changes that replace or remove files wait. Nothing was deleted. | Open my-drive |
+| OneDrive full (2026-12-22) | Your OneDrive is full | {n} files wait to be uploaded. They're safe on this computer. | Open my-drive |
+| The folder: replaced, from another time, emptied, unmarked, others can write to it, unreadable, read-only (2026-12-22) | the page's title (§5.6) | Syncing stopped for {account}. Nothing was deleted. | Open my-drive |
+| OneDrive not found, the record unusable, a newer my-drive needed, folders to check (2026-12-22) | the page's title (§5.6) | Syncing stopped for {account}. Your files are safe. | Open my-drive |
+| Nothing synced for 24 hours though the computer was online, for a reason of Microsoft's or my-drive's (2026-12-22; once until it syncs again) | {account} hasn't synced since yesterday | my-drive keeps trying. Your files are safe. | Open my-drive |
 
-No notification for: a finished sync, downloads and uploads, a successful sign-in, going offline.
+No notification for: a finished sync, downloads and uploads, a successful sign-in, going offline;
+and (2026-12-22) a disk that isn't connected, files that wait, everything under "Good to know", and
+the watch limit, which slows my-drive down but needs nobody (its banner stays, §5.3).
 
 ### 11.2 The tray
 
@@ -2392,16 +2853,16 @@ tooltip.
 
 | Account state | Dot | Second line |
 | --- | --- | --- |
-| Setup not finished | `muted` | **M1 only**: "OneDrive · not syncing yet" |
+| Setup not finished | `muted` | **M1 only**: "Not syncing yet" |
 | Signed out, every reason (2026-12-15: ended, another account's sign-in, sign-in missing, the organisation must approve, blocked by policy, permissions withdrawn, client ID refused, a reason the window doesn't know) | `warning` | "Needs attention" |
-| Keyring locked (also a store that shows no keyring at all, and a renewed sign-in waiting to be saved, §5.2) | `muted` | "OneDrive · waiting for keyring" |
+| Keyring locked (also a store that shows no keyring at all, and a renewed sign-in waiting to be saved, §5.2) | `muted` | "Waiting for keyring" |
 | Password store missing, not answering, can't encrypt (2026-12-15) | `warning` | "Needs attention" |
 | No default keyring (2026-12-15) | `warning` | "Needs attention" |
 
 M1 never shows "OneDrive replaced": its accounts have no folder, so they take a replaced drive
 without asking (§5.2).
 
-Accessible name of a row: "{name}, OneDrive, {second line}", for example "Personal, OneDrive, not
+Accessible name of a row: "{name}, OneDrive, {second line}", for example "Personal, OneDrive, Not
 syncing yet". The selected row follows the page.
 
 ### 15.5 The account page
@@ -2581,6 +3042,81 @@ taken, §2); and (2026-12-15) why it is signed out with that error's details tex
 | "Already added" with **Show account** | M3 | §7.3's rows with their paths and **Continue setup** |
 | The flow ending at sign-in | M3 (Folder), M5 (Choose folders) | §7.4, §7.5, with the step label |
 
+§17 has the whole list for M3, M4 and M5 (2026-12-22). In M3 the welcome page's line reads "This early
+version only downloads: your files come to this computer, but changes you make here aren't uploaded
+yet."
+
+### 15.11 Decided while building (2026-12-22)
+
+Where this is more exact than the sections above, it is what was built.
+
+**Sidebar.** The second line has no "OneDrive · " in M1: in the 236 px sidebar "OneDrive · waiting
+for keyring" was cut at "waiting f…", which lost the part that matters, and OneDrive is the only
+provider. The accessible name still says OneDrive. Home and End go to the first and last account.
+
+**The sign-in.**
+
+- **Open it again**, a quiet button beside **Copy sign-in address**, opens the same address again:
+  a closed tab is the usual reason to be stuck. The window asks the daemon for the address
+  (`SignInAddress`), checks it and opens it through the portal.
+- While the password store is checked, the page keeps its words with its button busy; the dialog
+  of an existing account says "Getting ready to sign in".
+- On the two pages an organisation causes, **Advanced** is open already, and **Try again** uses the
+  client ID typed there. A dialog has no Advanced, so its sentence names Settings › Accounts.
+- In the client ID dialog an error has **Back**, which returns to the field with what was typed.
+- A daemon that fails to begin a sign-in shows "Sign-in couldn't start"; a code the window doesn't
+  know, "Sign-in didn't work". "Already added" without a known account has no button.
+- **No account is added in silence.** A sign-in the user cancelled or left, or that the window lost
+  sight of when a call went unanswered, is cancelled at the daemon and followed to its end. If it
+  succeeds all the same (the browser was quicker), the window shows that account and says "Signed in
+  as {email}"; only a sign-in or a question on screen keeps its page. The toast comes once a page can
+  show it, also after the daemon was lost meanwhile.
+- A wait that ends later than tomorrow has its date: "Try again after 24 Dec at 10:24."
+- The administrator's request names the client ID the sign-in used, and always the one in its link.
+
+**The account page.** Below 760 px of window width the header's buttons stand under its text. A
+state the window doesn't know shows "my-drive can't show this account's state". A call without an
+answer for 10 seconds (30 for one that changes something) shows "my-drive isn't answering".
+
+**Settings.** Esc in a changed Name field restores the name; without a change it goes back. A
+program outside the folders packages use reads "A development build".
+
+**A name being typed** is saved when its field leaves the screen, also when the window closes, which
+waits up to 2 seconds for the daemon to take it; a text that can't be a name is dropped. Names of one
+account are sent one at a time, and only the last of those typed meanwhile. A name the daemon was not
+there for is sent once when it is back. Esc gives back the name entered last, even while the daemon is
+still taking it.
+
+**Dialogs and focus.**
+
+- A page whose state changes under a dialog says so and takes the focus only once the dialog has
+  closed. Holding Esc closes a dialog, not the page behind it too.
+- A toast's 8 seconds start once the window is active and no dialog is open. Toasts show one after
+  the other, in order, each until it has had its time, also when the page was replaced meanwhile;
+  while another one waits, a toast shows for 3 seconds. A toast that came while the window was not
+  active is announced again once it is.
+- A dialog's buttons come before its text in the tab order. Text longer than the dialog scrolls
+  with Up, Down, Page Up and Page Down. Page Up and Page Down scroll a page, too.
+- What removes something is never the filled button: **Sign out** and **Remove anyway** have
+  `danger` text.
+- A busy button keeps the focus and ignores presses instead of being disabled, so the focus does
+  not jump. When a control disappears with the focus, the page's first control gets it.
+- Reaching a text field with Tab selects its text. Details longer than 12 lines scroll and are
+  then a stop for the keyboard. Toasts without an action take no focus.
+
+**Copying and opening.** The sign-in address is marked as a secret for clipboard managers. An
+account's address has direction isolates (§14) only when it holds a non-ASCII character, so an
+ordinary one is copied clean. Copied details are the text shown. The project's own links are fixed
+in the program; they open through the portal, or `xdg-open` where there is none.
+
+**Times** use the 12 or 24 hour clock of the system's locale.
+
+**How it is built.** The account screens are one pure state machine
+(`app/src/accounts/machine.rs`): inputs in, effects out, every word in `words.rs`; QML draws its
+view. An answer that is late, for another account or from an earlier daemon is dropped.
+`QtQuick.Effects` draws the shadows; Debian packages it separately
+(`qml6-module-qtquick-effects`).
+
 ## 16. Open points
 
 - **A session bus that accepts but never answers**: Qt's own Wayland platform plugin waits on the
@@ -2609,3 +3145,85 @@ taken, §2); and (2026-12-15) why it is signed out with that error's details tex
   organisation's figure; the wording without a number is the fallback.
 - **The 10 MB metered threshold** (§9.3) is a design default; `sync-engine` confirms it is a
   sensible cut for "large".
+- **The new thresholds** (2026-12-22: 24 hours until a waiting file or account is news, 10 minutes
+  for a failing provider, 1 and 3 seconds before the page changes, 100 MB in the trash) are design
+  defaults, to be checked in the runs against the test accounts.
+- **Opening the trash** (§9.4, 2026-12-22): there is no portal for it; whether file managers take
+  `trash:///` through `org.freedesktop.FileManager1` has to be tried on GNOME and Plasma. Until it
+  has, the row has no button.
+
+## 17. What M3, M4 and M5 each show (2026-12-22)
+
+As §15 for M1: what is built when. A part not named waits for the milestone that has its function; a
+button without a function is not shown. No release comes out between these milestones, so their
+interim wording is for the owner's own trials.
+
+### 17.1 M3, one-way sync
+
+| Part | In M3 | Defined in |
+| --- | --- | --- |
+| Add an account | Provider-less sign-in, then **Folder** as the last step, button **Start syncing**; the step label counts two steps | §7.4 |
+| Merge line, while nothing is uploaded | "This folder already holds {n} files. They stay as they are: files that differ are both kept, and nothing is overwritten. This early version doesn't upload, so they are only on this computer for now." | §7.4 |
+| Account page | header, Folder card, Storage card, Transfers (downloads only), Recent activity | §5.1, §5.7 |
+| One more line in the Folder card (`caption`, `muted`) | "This early version only downloads. What you change here stays here." | here |
+| States | all of §5.6 except `others_can_write`'s words "and what they put there would be uploaded as yours" (then: "so my-drive doesn't sync into it"); Offline, Signed out, keyring and password store, OneDrive replaced, Setup not finished | §5.2, §5.6 |
+| Setting up again | the Folder step only | §5.6 |
+| Safety stop | the remote side, with **Keep them here** | §6 |
+| Banners | no usable trash, little space, files that can't sync, Live Photos | §5.3 |
+| Files that can't sync | `rename_there`, `name_taken_here`, `unreadable`, `not_as_listed`, `still_here`, `try_later`, `in_use`, and "Good to know" without `links` and `special` | §10.6 |
+| A file changed on both sides | both copies are kept here; an activity row "Conflict · both kept", no page yet | §5.1 |
+| Settings | Accounts gains Folder (**Open** only) and In the trash | §9.4 |
+
+### 17.2 M4, two-way sync
+
+| Part | New in M4 | Defined in |
+| --- | --- | --- |
+| Wording | the interim lines of 17.1 and the welcome page's line leave; the merge line of §7.4 is true | §7.2, §7.4 |
+| Transfers, activity | uploads | §5.7 |
+| Safety stop | both sides, all choices, the link to Settings › Sync | §6 |
+| Banners | OneDrive full, conflicts, watch limit | §5.3 |
+| Pages | **Conflicts**; every group of §10.6 except `like_unsynced` and `only_here` | §10 |
+| Settings | the Sync tab with Safety and Skipped files; the computer's name for conflict copies; **Move…** | §9.2–§9.4 |
+| Signing out | the count of changes not uploaded yet | §9.4 |
+
+### 17.3 M5, selective sync
+
+| Part | New in M5 | Defined in |
+| --- | --- | --- |
+| Add an account | the step **Choose folders** after Folder | §7.5 |
+| **Choose folders…** | on the Folder card, in `disk_full`, in Settings › Accounts | §5.1, §8 |
+| Setting up again | the second step | §5.6 |
+| Groups | `like_unsynced`, `only_here` | §10.6 |
+
+**With M6**: Pause and Metered, every notification of §11.1, start at login, the tray, the Network
+settings, diagnostics. Until then the states are on the page and in the sidebar only.
+
+**Icons to bundle** (Lucide, as §15's; each in the milestone that first shows it): M3 `folder`,
+`folder-x`, `hard-drive`, `refresh-cw`, `arrow-down`, `trash-2`, `file`; M4 `arrow-up`, `files`; M5
+`users`, `notebook`; M6 `pause`.
+
+### 17.4 What the core still has to provide
+
+The daemon's interface has the folder tree (§8.8) and nothing of syncing yet. By milestone; names
+are indicative where no section defines them.
+
+| For | Needed | Used in |
+| --- | --- | --- |
+| M3 | `ProposedSyncRoot`, `CheckSyncRoot` with counts, space, trash and the new reasons, `FinishSetup`, `LocateFolder`, `DownloadAgain`, and `ContinueWithFolder(account)` (`mark_again`) | §5.2, §5.6, §7.8 |
+| M3 | `AccountState` values `up_to_date`, `getting_ready` (with which phase), `syncing`, `offline`, `folder_problem{reason}`, `disk_full`, `setup_again`, `waiting` (from the tree's problem, with `retry_at`), `database`, `database_newer`, `safety_stop` | §5.6, §5.7 |
+| M3 | The disk's absence told apart from a deleted folder: whether the file system recorded for the folder is mounted anywhere. Today both are `Missing` or `Replaced`; until then the window uses those rows | §5.6 |
+| M3 | A folder emptied told apart from one that lost only its marker: today both are `Unmarked` | §5.6 |
+| M3 | A folder on a read-only file system told apart from other failures when the root is opened | §5.6 |
+| M3 | Transfers, counts, bytes left, last sync, activity with grouping | §5.4, §5.7 |
+| M3 | `SyncIssues` and its three other members; each file's group, `since` and `retry_at` kept over restarts | §10.5, §10.6 |
+| M3 | Files kept as OneDrive sends them, marked as such, and Live Photos told apart from the others | §10.6 |
+| M3 | The bytes my-drive put in the trash, per disk, less what is no longer there | §5.6, §9.4 |
+| M3 | `TrashProblem` per account, with the count of changes waiting and the command | §5.3, §7.4 |
+| M3 | Nothing synced after a `TreeNotice` until the user finished the steps, and whether the account had a folder | §5.6 |
+| M3 | The members of the safety stop, with "keep them here" while only downloading, and the count still being confirmed | §6 |
+| M3 | `OpenSyncRoot` and `ShowInFolder` with `NotShown`'s results | §5.8 |
+| M3 to M5 | The `Page` values of the new pages for `ReportView`: `safety_stop`, `files`, `activity` (M3), `conflicts` (M4), `choose_folders` (M5); `AccountDetails` with the folder's fields | §4.5, §9.7 |
+| M3 | Shared folders and notebooks from the listing, which leaves them out today | §8.1, §10.6 |
+| M4 | `quota_full` with its count, the watcher's mode and `WatchLimitCommand`, `Conflicts` and `ResolveConflict`, pending changes (§4.5), the settings of §9.3 | §5.3, §9, §10 |
+| M5 | `PreviewSelection`, `ApplySelection`, `partly`, folders waiting to be removed, and which folders are not on this computer when setting up again | §8.3, §8.8, §5.6 |
+| M6 | `SetStartAtLogin` with every answer, and the time of the last sync for the 24-hour notification | §9.2, §11.1 |

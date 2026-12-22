@@ -1300,6 +1300,7 @@ dependencies = [
  "cxx-qt-build",
  "cxx-qt-lib",
  "futures-util",
+ "my-drive-desktop",
  "my-drive-ipc",
  "my-drive-log",
  "my-drive-test-bus",
@@ -1379,6 +1380,32 @@ dependencies = [
  "tokio",
  "tracing",
  "zbus",
+]
+
+[[package]]
+name = "my-drive-engine"
+version = "0.1.0-dev"
+dependencies = [
+ "base64 0.23.1",
+ "form_urlencoded",
+ "futures-util",
+ "jiff",
+ "my-drive-local",
+ "my-drive-onedrive",
+ "my-drive-state",
+ "my-drive-sync",
+ "my-drive-watch",
+ "proptest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "wiremock",
 ]
 
 [[package]]
@@ -1464,6 +1491,7 @@ dependencies = [
  "cxx-qt-build",
  "cxx-qt-lib",
  "my-drive",
+ "my-drive-ipc",
  "my-drive-log",
  "my-drive-test-bus",
  "tempfile",
@@ -1509,6 +1537,15 @@ dependencies = [
  "tokio",
  "tracing",
  "wiremock",
+]
+
+[[package]]
+name = "my-drive-sync"
+version = "0.1.0-dev"
+dependencies = [
+ "my-drive-sync",
+ "proptest",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

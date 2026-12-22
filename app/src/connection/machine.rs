@@ -351,6 +351,10 @@ pub enum Input {
         /// read.
         result: Result<String, ReadFailure>,
     },
+    /// A call of the account screens got no answer from a daemon that runs, or an answer that
+    /// shows the bus failed it. Nothing but such a failure comes here: an error the daemon sent
+    /// back is the account screens' own.
+    CallFailed(Problem),
     /// The daemon's name got an owner, or another one.
     OwnerAppeared,
     /// The daemon's name lost its owner.
@@ -467,6 +471,12 @@ impl Machine {
             Input::StartRequested => self.start_requested(),
             Input::Activated { request, result } => self.activated(request, result),
             Input::VersionRead { request, result } => self.version_read(request, result),
+            Input::CallFailed(problem) => {
+                if self.status.phase == Phase::Running {
+                    self.show(Phase::NotAnswering, None, Some(problem));
+                }
+                Vec::new()
+            }
             Input::OwnerAppeared => {
                 self.owned = Some(true);
                 match self.status.phase {
@@ -1119,6 +1129,23 @@ mod tests {
         assert_eq!(machine.status().phase, Phase::Running);
     }
 
+    /// A call of the account screens went unanswered: only a running daemon can fail to answer,
+    /// and **Try again** asks it again without starting anything.
+    #[test]
+    fn a_call_without_an_answer_is_not_answering_while_the_daemon_runs() {
+        let mut machine = running("1.0");
+        assert_eq!(machine.handle(Input::CallFailed(Problem::NoAnswer)), []);
+        assert_eq!(machine.status().phase, Phase::NotAnswering);
+        assert_eq!(machine.status().problem, Some(Problem::NoAnswer));
+        let read = read_request(&machine.handle(Input::StartRequested));
+        answer(&mut machine, read, "1.0");
+        assert_eq!(machine.status().phase, Phase::Running);
+
+        machine.handle(Input::OwnerVanished);
+        machine.handle(Input::CallFailed(Problem::NoAnswer));
+        assert_eq!(machine.status().phase, Phase::Stopped, "told too late");
+    }
+
     #[test]
     fn not_answering_is_left_when_the_name_changes_owner() {
         let mut machine = running("1.0");
@@ -1447,6 +1474,7 @@ mod tests {
                 request,
                 result: Err(ReadFailure::NotOurs(distrust)),
             }),
+            any_problem().prop_map(Input::CallFailed),
             Just(Input::OwnerAppeared),
             Just(Input::OwnerVanished),
         ]

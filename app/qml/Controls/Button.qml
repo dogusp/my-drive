@@ -17,10 +17,18 @@ T.Button {
     property int variant: Button.Secondary
     // Work started by this button is under way: a spinner shows beside the text.
     property bool busy: false
+    // What it does removes something: `danger` text (DESIGN §12.3).
+    property bool danger: false
+    // Keys do not press it for now (DESIGN §12.14).
+    property bool keysHeld: false
 
-    readonly property color textColour: variant === Button.Primary
-        ? Theme.textOnAccent
-        : (variant === Button.Quiet ? Theme.textSoft : Theme.text)
+    readonly property color textColour: {
+        if (danger)
+            return Theme.danger
+        if (variant === Button.Primary)
+            return Theme.textOnAccent
+        return variant === Button.Quiet ? Theme.textSoft : Theme.text
+    }
     readonly property color fillColour: {
         if (variant === Button.Primary)
             return control.down ? Theme.accentPressed
@@ -43,30 +51,58 @@ T.Button {
     focusPolicy: Qt.StrongFocus
     opacity: enabled ? 1 : Theme.disabledOpacity
 
-    Keys.onReturnPressed: event => control.activate(event)
-    Keys.onEnterPressed: event => control.activate(event)
-
-    function activate(event) {
-        event.accepted = true
-        clicked()
+    Keys.onPressed: event => {
+        const enter = event.key === Qt.Key_Return || event.key === Qt.Key_Enter
+        if (!enter && event.key !== Qt.Key_Space) {
+            event.accepted = false
+        } else if (control.keysHeld) {
+            event.accepted = true
+        } else if (enter) {
+            event.accepted = true
+            if (!event.isAutoRepeat)
+                clicked()
+        } else {
+            // T.Button presses on Space itself.
+            event.accepted = false
+        }
     }
 
-    contentItem: Row {
-        spacing: control.spacing
+    contentItem: Item {
+        // From the text's own width, never from the one it was given: that one follows the
+        // button's width, which follows this.
+        implicitWidth: label.implicitWidth
+                       + (control.busy ? spinner.implicitWidth + control.spacing : 0)
+        implicitHeight: row.implicitHeight
 
-        Spinner {
-            anchors.verticalCenter: parent.verticalCenter
-            size: Theme.spinnerSmall
-            color: control.textColour
-            visible: control.busy
-        }
+        Row {
+            id: row
 
-        Label {
-            anchors.verticalCenter: parent.verticalCenter
-            text: control.text
-            textStyle: Theme.Body
-            strong: true
-            color: control.textColour
+            anchors.centerIn: parent
+            spacing: control.spacing
+
+            Spinner {
+                id: spinner
+
+                anchors.verticalCenter: parent.verticalCenter
+                size: Theme.spinnerSmall
+                color: control.textColour
+                visible: control.busy
+            }
+
+            Label {
+                id: label
+
+                anchors.verticalCenter: parent.verticalCenter
+                // Long words on a narrow pane wrap rather than leave the button.
+                width: Math.min(implicitWidth, control.availableWidth
+                                - (spinner.visible ? spinner.width + control.spacing : 0))
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignHCenter
+                text: control.text
+                textStyle: Theme.Body
+                strong: true
+                color: control.textColour
+            }
         }
     }
 

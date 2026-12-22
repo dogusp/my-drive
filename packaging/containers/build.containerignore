@@ -1,0 +1,3 @@
+# The archives and the sources of the other systems: no image needs them.
+*.tar.xz
+flatpak

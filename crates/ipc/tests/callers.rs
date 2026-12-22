@@ -15,16 +15,18 @@ use std::io::Write as _;
 use futures_util::StreamExt;
 use my_drive_ipc::{
     BUS_NAME, DaemonInterface, DaemonProxy, Event, NOT_ALLOWED, emit, serve,
-    testing::{FakeAccount, FakeBackend, FakeState, FakeTree},
+    testing::{FakeAccount, FakeBackend, FakeState, FakeSyncing, FakeTree},
     types::{
         AccountDetails, AccountKind, AccountProblem, AccountState, AccountStatus, AccountStorage,
-        AccountSummary, RemoteFolderPage, RemoteSubfolder, SignInStep, SignOutResult, SignOutStep,
-        StorageLevel,
+        AccountSummary, DriveAdoption, FolderCheck, FolderRefusal, RemoteFolderPage,
+        RemoteSubfolder, SafetyStop, SignInStep, SignOutResult, SignOutStep, StopAnswer,
+        StopChoice, StopReason, StopSide, StorageLevel,
     },
 };
 use my_drive_test_bus::TestBus;
 
 const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
+const STOP: &str = "000000000000000000000000000000d1";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 fn account() -> FakeAccount {
@@ -38,11 +40,7 @@ fn account() -> FakeAccount {
             state: AccountState::SetupNotFinished,
             setup_finished: false,
         },
-        status: AccountStatus {
-            state: AccountState::SetupNotFinished,
-            reason: None,
-            email: "ada@example.com".to_owned(),
-        },
+        status: AccountStatus::new(AccountState::SetupNotFinished, "ada@example.com".to_owned()),
         storage: AccountStorage {
             used: Some(1),
             total: Some(10),
@@ -54,7 +52,23 @@ fn account() -> FakeAccount {
         details: AccountDetails {
             client_id: "ad35f57e-0000-0000-0000-000000000000".to_owned(),
             builtin_client_id: true,
+            path: None,
         },
+    }
+}
+
+fn stop() -> SafetyStop {
+    SafetyStop {
+        id: STOP.to_owned(),
+        side: StopSide::Remote,
+        reason: StopReason::Limit,
+        count: 1,
+        percent: 100,
+        main_folder: None,
+        limit_percent: 10,
+        limit_files: 50,
+        retention_days: None,
+        choices: vec![StopChoice::KeepHere, StopChoice::ApplyDeletions],
     }
 }
 
@@ -77,6 +91,15 @@ async fn daemon() -> (TestBus, zbus::Connection, Arc<FakeBackend>) {
                 ..RemoteFolderPage::default()
             }],
             ..FakeTree::default()
+        },
+        syncing: FakeSyncing {
+            adoption: Some(DriveAdoption {
+                files: 1,
+                excluded_folders: 0,
+                drive_token: FakeSyncing::TOKEN.to_owned(),
+            }),
+            stops: vec![(stop(), Vec::new())],
+            ..FakeSyncing::default()
         },
         ..FakeState::default()
     }));
@@ -108,6 +131,8 @@ type Called = (&'static str, bool, String);
 async fn call_every_method(proxy: &DaemonProxy<'_>) -> Vec<Called> {
     let mut called = call_account_methods(proxy).await;
     called.extend(call_folder_methods(proxy).await);
+    called.extend(call_setup_methods(proxy).await);
+    called.extend(call_syncing_methods(proxy).await);
     called
 }
 
@@ -232,6 +257,133 @@ async fn call_folder_methods(proxy: &DaemonProxy<'_>) -> Vec<Called> {
             "DismissTreeNotice",
             true,
             outcome(proxy.dismiss_tree_notice(ACCOUNT).await),
+        ),
+    ]
+}
+
+/// Setting the sync folder up.
+async fn call_setup_methods(proxy: &DaemonProxy<'_>) -> Vec<Called> {
+    vec![
+        (
+            "ProposedSyncRoot",
+            true,
+            outcome(proxy.proposed_sync_root(ACCOUNT).await),
+        ),
+        (
+            "CheckSyncRoot",
+            true,
+            outcome(proxy.check_sync_root(ACCOUNT, "~/OneDrive").await),
+        ),
+        (
+            "FinishSetup",
+            true,
+            outcome(proxy.finish_setup(ACCOUNT, FakeSyncing::TOKEN, &[]).await),
+        ),
+        (
+            "LocateSyncRoot",
+            true,
+            outcome(proxy.locate_sync_root(ACCOUNT, "~/OneDrive").await),
+        ),
+        (
+            "UseSyncRoot",
+            true,
+            outcome(proxy.use_sync_root(ACCOUNT, FakeSyncing::TOKEN).await),
+        ),
+        (
+            "DownloadAgain",
+            true,
+            outcome(proxy.download_again(ACCOUNT).await),
+        ),
+        (
+            "ContinueWithFolder",
+            true,
+            outcome(proxy.continue_with_folder(ACCOUNT).await),
+        ),
+        (
+            "PrepareAdoptDrive",
+            true,
+            outcome(proxy.prepare_adopt_drive(ACCOUNT).await),
+        ),
+        (
+            "AdoptReplacedDrive",
+            true,
+            outcome(
+                proxy
+                    .adopt_replaced_drive(ACCOUNT, FakeSyncing::TOKEN)
+                    .await,
+            ),
+        ),
+    ]
+}
+
+/// What syncs, and what does not.
+async fn call_syncing_methods(proxy: &DaemonProxy<'_>) -> Vec<Called> {
+    vec![
+        (
+            "SyncRootStatus",
+            false,
+            outcome(proxy.sync_root_status(ACCOUNT).await),
+        ),
+        (
+            "SyncProgress",
+            false,
+            outcome(proxy.sync_progress(ACCOUNT).await),
+        ),
+        (
+            "Activity",
+            false,
+            outcome(proxy.activity(ACCOUNT, 0, 1).await),
+        ),
+        (
+            "SyncIssues",
+            false,
+            outcome(proxy.sync_issues(ACCOUNT).await),
+        ),
+        (
+            "SyncIssueItems",
+            true,
+            outcome(
+                proxy
+                    .sync_issue_items(ACCOUNT, "in_use", "waiting", "", 1)
+                    .await,
+            ),
+        ),
+        (
+            "RetrySyncIssues",
+            false,
+            outcome(proxy.retry_sync_issues(ACCOUNT, "in_use").await),
+        ),
+        (
+            "DismissSyncIssues",
+            true,
+            outcome(proxy.dismiss_sync_issues(ACCOUNT, "in_use").await),
+        ),
+        (
+            "SafetyStops",
+            false,
+            outcome(proxy.safety_stops(ACCOUNT).await),
+        ),
+        (
+            "SafetyStopFiles",
+            true,
+            outcome(proxy.safety_stop_files(ACCOUNT, STOP, 0, 1, "name").await),
+        ),
+        (
+            "ResolveSafetyStop",
+            true,
+            outcome(proxy.resolve_safety_stop(ACCOUNT, STOP, "keep_here").await),
+        ),
+        ("Pause", false, outcome(proxy.pause(ACCOUNT).await)),
+        ("Resume", false, outcome(proxy.resume(ACCOUNT).await)),
+        (
+            "OpenSyncRoot",
+            false,
+            outcome(proxy.open_sync_root(ACCOUNT, "").await),
+        ),
+        (
+            "ShowInFolder",
+            false,
+            outcome(proxy.show_in_folder(ACCOUNT, "a/b", "").await),
         ),
     ]
 }
@@ -367,8 +519,14 @@ async fn our_own_program_may_make_every_call() {
         [("onedrive".to_owned(), "OneDrive".to_owned())]
     );
 
+    let mut syncing = call_setup_methods(&proxy).await;
+    syncing.extend(call_syncing_methods(&proxy).await);
+    for (method, _, outcome) in &syncing {
+        assert_eq!(outcome, "ok", "{method}");
+    }
+
     let state = fake.state();
-    assert_eq!(state.calls.len(), 25, "{:?}", state.calls);
+    assert_eq!(state.calls.len(), 25 + syncing.len(), "{:?}", state.calls);
     // The name was trimmed before the core saw it, and every own call names its caller.
     assert!(
         state
@@ -471,7 +629,7 @@ async fn another_program_of_the_user_may_only_read_and_ask_for_checks() {
         }
     }
     // Only the "any" calls reached the core.
-    assert_eq!(fake.state().calls.len(), 8, "{:?}", fake.state().calls);
+    assert_eq!(fake.state().calls.len(), 18, "{:?}", fake.state().calls);
 }
 
 #[tokio::test]
@@ -493,7 +651,7 @@ async fn a_caller_whose_process_cannot_be_read_may_not_call_at_all() {
 }
 
 /// The methods only our own window and CLI may call.
-const OWN_ONLY: [&str; 17] = [
+const OWN_ONLY: [&str; 30] = [
     "AccountProblem",
     "BeginSignIn",
     "CancelSignIn",
@@ -511,6 +669,19 @@ const OWN_ONLY: [&str; 17] = [
     "Selection",
     "SetSelection",
     "DismissTreeNotice",
+    "ProposedSyncRoot",
+    "CheckSyncRoot",
+    "FinishSetup",
+    "LocateSyncRoot",
+    "UseSyncRoot",
+    "DownloadAgain",
+    "ContinueWithFolder",
+    "PrepareAdoptDrive",
+    "AdoptReplacedDrive",
+    "SyncIssueItems",
+    "DismissSyncIssues",
+    "SafetyStopFiles",
+    "ResolveSafetyStop",
 ];
 
 #[tokio::test]
@@ -582,6 +753,7 @@ async fn arguments_are_checked_before_the_core_sees_them() {
     let call = proxy.set_selection(ACCOUNT, &["A!1", "a\nb"]);
     assert_eq!(name(call.await), unknown_folder);
     assert_eq!(name(proxy.dismiss_tree_notice("x").await), unknown_account);
+    arguments_of_syncing_are_checked(&proxy).await;
     let refused = proxy
         .rename_account(ACCOUNT, &"x".repeat(100_000))
         .await
@@ -593,6 +765,174 @@ async fn arguments_are_checked_before_the_core_sees_them() {
         my_drive_ipc::types::RenameResult::ForbiddenCharacter
     );
     assert!(fake.state().calls.is_empty(), "{:?}", fake.state().calls);
+}
+
+/// The part of `arguments_are_checked_before_the_core_sees_them` about syncing.
+async fn arguments_of_syncing_are_checked(proxy: &DaemonProxy<'_>) {
+    let name = |outcome: String| {
+        let rest = outcome.strip_prefix("io.github.dogusp.MyDrive.Error.");
+        rest.unwrap_or(&outcome)
+            .split(':')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let token = FakeSyncing::TOKEN;
+    let long = "a".repeat(20_000);
+    for (called, expected) in [
+        (outcome(proxy.pause("x").await), "UnknownAccount"),
+        (
+            outcome(proxy.finish_setup(ACCOUNT, "x", &[]).await),
+            "UnknownCheck",
+        ),
+        (
+            outcome(proxy.finish_setup(ACCOUNT, token, &["a b"]).await),
+            "UnknownFolder",
+        ),
+        (
+            outcome(proxy.use_sync_root(ACCOUNT, "").await),
+            "UnknownCheck",
+        ),
+        (
+            outcome(proxy.adopt_replaced_drive(ACCOUNT, "../x").await),
+            "UnknownCheck",
+        ),
+        (
+            outcome(proxy.activity(ACCOUNT, 0, 0).await),
+            "InvalidArgument",
+        ),
+        (
+            outcome(
+                proxy
+                    .sync_issue_items(ACCOUNT, "unknown", "fix", "", 1)
+                    .await,
+            ),
+            "InvalidArgument",
+        ),
+        (
+            outcome(
+                proxy
+                    .sync_issue_items(ACCOUNT, "in_use", "Fix", "", 1)
+                    .await,
+            ),
+            "InvalidArgument",
+        ),
+        (
+            outcome(
+                proxy
+                    .sync_issue_items(ACCOUNT, "in_use", "fix", &long, 1)
+                    .await,
+            ),
+            "InvalidArgument",
+        ),
+        (
+            outcome(
+                proxy
+                    .sync_issue_items(ACCOUNT, "in_use", "fix", "", 501)
+                    .await,
+            ),
+            "InvalidArgument",
+        ),
+        (
+            outcome(proxy.retry_sync_issues(ACCOUNT, "nope").await),
+            "InvalidArgument",
+        ),
+        (
+            outcome(proxy.dismiss_sync_issues(ACCOUNT, "").await),
+            "InvalidArgument",
+        ),
+        (
+            outcome(proxy.safety_stop_files(ACCOUNT, "x", 0, 1, "name").await),
+            "UnknownStop",
+        ),
+        (
+            outcome(proxy.safety_stop_files(ACCOUNT, STOP, 0, 1, "date").await),
+            "InvalidArgument",
+        ),
+        (
+            outcome(proxy.resolve_safety_stop(ACCOUNT, STOP, "delete").await),
+            "InvalidArgument",
+        ),
+        (
+            outcome(proxy.show_in_folder(ACCOUNT, "../.ssh", "").await),
+            "InvalidArgument",
+        ),
+        (
+            outcome(proxy.show_in_folder(ACCOUNT, "/etc", "").await),
+            "InvalidArgument",
+        ),
+    ] {
+        assert_eq!(name(called), expected);
+    }
+    // Answers, as they are what a person sees.
+    let check = proxy.check_sync_root(ACCOUNT, &long).await.unwrap();
+    assert_eq!(check, FolderCheck::refused(FolderRefusal::UnusablePath));
+    let answer = proxy.resolve_safety_stop(ACCOUNT, "x", "keep_here").await;
+    assert_eq!(answer.unwrap(), StopAnswer::Changed);
+}
+
+/// What the core is given for the arguments that are left out or read as something else.
+#[tokio::test]
+async fn optional_arguments_of_syncing_reach_the_core_as_such() {
+    let (bus, _daemon, fake) = daemon().await;
+    let client = bus.connect().await.unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tests the daemon's own interface, on a private bus"
+    )]
+    let proxy = DaemonProxy::new(&client, BUS_NAME).await.unwrap();
+    proxy.activity(ACCOUNT, 0, 5).await.unwrap();
+    proxy.open_sync_root(ACCOUNT, "a\nb").await.unwrap();
+    proxy.show_in_folder(ACCOUNT, "a/b", "token").await.unwrap();
+    let answer = proxy.resolve_safety_stop(ACCOUNT, STOP, "bring_back").await;
+    assert_eq!(answer.unwrap(), StopAnswer::NotOffered);
+    let answer = proxy.resolve_safety_stop(ACCOUNT, STOP, "keep_here").await;
+    assert_eq!(answer.unwrap(), StopAnswer::Ok);
+    assert_eq!(proxy.safety_stops(ACCOUNT).await.unwrap(), Vec::new());
+    assert_eq!(
+        fake.state().calls,
+        [
+            format!("Activity({ACCOUNT}, 0, 5)"),
+            format!("OpenSyncRoot({ACCOUNT}, )"),
+            format!("ShowInFolder({ACCOUNT}, a/b, token)"),
+            format!("ResolveSafetyStop({ACCOUNT}, {STOP}, BringBack)"),
+            format!("ResolveSafetyStop({ACCOUNT}, {STOP}, KeepHere)"),
+            format!("SafetyStops({ACCOUNT})"),
+        ]
+    );
+}
+
+/// The signals about syncing name the account and nothing else, to everyone.
+#[tokio::test]
+async fn changes_of_syncing_are_told_to_everyone() {
+    let (bus, daemon, _fake) = daemon().await;
+    let other = bus.connect().await.unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tests the daemon's own interface, on a private bus"
+    )]
+    let proxy = DaemonProxy::new(&other, BUS_NAME).await.unwrap();
+    let mut signals = proxy.inner().receive_all_signals().await.unwrap();
+    for event in [
+        Event::SyncProgressChanged(ACCOUNT.to_owned()),
+        Event::ActivityChanged(ACCOUNT.to_owned()),
+        Event::SyncIssuesChanged(ACCOUNT.to_owned()),
+    ] {
+        emit(&daemon, event).await.unwrap();
+    }
+    for expected in [
+        "SyncProgressChanged",
+        "ActivityChanged",
+        "SyncIssuesChanged",
+    ] {
+        let signal = tokio::time::timeout(TIMEOUT, signals.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(signal.header().member().unwrap().as_str(), expected);
+        let account: String = signal.body().deserialize().unwrap();
+        assert_eq!(account, ACCOUNT);
+    }
 }
 
 #[tokio::test]

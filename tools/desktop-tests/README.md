@@ -21,7 +21,9 @@ change your appearance settings, stop your own daemon and, as root, rewrite `/ru
 ## Running it
 
 ```bash
+cargo build -p my-drive --example fake_daemon --locked
 cargo build -p my-drive -p my-drived --features my-drive/dev-unchecked-daemon --locked
+cargo build -p my-drive-cli --locked              # for the systemd target
 tools/desktop-tests/run.sh                        # all four; prints where the output went
 tools/desktop-tests/run.sh --desktop gnome        # one of gnome, kde, x11, systemd
 tools/desktop-tests/run.sh --out /some/folder     # a chosen output folder
@@ -30,7 +32,9 @@ tools/desktop-tests/run.sh --desktop gnome -- --schemes light --qt-logging 'qt.q
 ```
 
 Options after `--` go to `drive.py` on GNOME and KDE; `--schemes` takes `light,dark` (the
-default), `dark,light`, `light` or `dark`. The X11 and systemd checks take no options and refuse
+default), `dark,light`, `light` or `dark`. `--only` runs one scenario alone, while working on it (a
+milestone needs every one): `accounts`, the account screens, or `default_decoration`, GNOME's check
+of the frame Qt picks; with `--decoration bradient` as well, that check must fail. The X11 and systemd checks take no options and refuse
 any (exit status 2).
 
 ### The images
@@ -164,6 +168,16 @@ change signal. The window reads both through the Settings portal, as on a real d
     GNOME's maximising of a window that large). The file is removed
     afterwards, so every other check opens the window at its default size.
 
+11. **The account screens** (DESIGN §15), at 820×600 and at 640×480, with the keyboard only,
+    against `fake_daemon` (`app/examples/fake_daemon.rs`): the real D-Bus interface over made-up
+    accounts, which `drive.py` tells line by line what to answer and asks what the window called.
+    A first account: welcome, the sign-in waiting, the keyring, Esc, three errors, signed in; the
+    account signed out, its keyring locked, signing in again in the dialog, a full OneDrive, F5,
+    the shortcuts dialog; Settings, About, signing out refused by the password store and then done;
+    accounts that cannot be loaded. The keys are checked by the calls that reach the daemon, and
+    every screen is a screenshot to look at. The window's log must hold no sign-in address and no
+    account address.
+
 These containers have no systemd: their session bus is the reference `dbus-daemon`, which starts
 `Exec=` itself. So the window's owner check (ARCHITECTURE §4) refuses every owner here (a
 session without a systemd user manager fails closed), and every window except the one of step 8
@@ -218,9 +232,11 @@ Xvfb on `:1` (1280×800) with Openbox, a session bus from `dbus-run-session`, th
 4. The owner check (DESIGN §4.1): the same `my-drive` holding the application id from another user
    namespace (`unshare --user`, as from a container) is sent nothing; the start logs why and opens
    its own window.
+5. The account screens, shorter than on GNOME and KDE, with keys sent through XTEST: a sign-in
+   that fails and one that works, Settings, signing out.
 
 The output folder has each window's log, the Xvfb and Openbox logs, `startup-messages.txt`
-(every startup message and `_NET_STARTUP_ID` seen) and two screenshots as binary PPM files.
+(every startup message and `_NET_STARTUP_ID` seen) and the screenshots as binary PPM files.
 
 ### The systemd checks (`--desktop systemd`)
 
@@ -240,6 +256,9 @@ administrator would. Both are folders the owner check trusts.
    reaches the Secret Service for `CheckSecretStore` (GNOME Keyring, started by the bus: a state
    other than `missing`), and refuses `BeginSignIn` from `busctl` with "accepts this only from
    the my-drive window and my-drive-cli", having told `busctl` from the window through `/proc`.
+   Then `my-drive-cli` against the unit, with a signed-out account in the account file: it accepts
+   the unit and lists the account, the core makes the account's state database inside the
+   sandbox, a drive never read gives exit status 5, and `busctl` is refused the folder names.
    The window does the same, its owner check passes (`verification="SystemdUnit"` in its log), and
    it shows the running page; closing the window leaves the unit running.
 3. A daemon that exits 1 at start (a drop-in with a wrapper): the window shows "my-drive stopped"

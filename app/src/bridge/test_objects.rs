@@ -26,11 +26,19 @@ pub(crate) mod ffi {
         /// A new `DaemonStatus`, with no parent.
         fn new_daemon_status() -> UniquePtr<DaemonStatus>;
 
+        /// The bridge's `Accounts`.
+        #[namespace = ""]
+        type Accounts = crate::bridge::accounts::qobject::Accounts;
+
+        /// A new `Accounts`, with no parent.
+        fn new_accounts() -> UniquePtr<Accounts>;
+
         /// Delivers the events posted to the current thread.
         fn process_events();
     }
-    // `DaemonStatus` comes from another bridge: owning one from Rust needs this.
+    // They come from other bridges: owning one from Rust needs these.
     impl UniquePtr<DaemonStatus> {}
+    impl UniquePtr<Accounts> {}
 }
 
 /// A job for the Qt thread, which sends back its result or its panic.

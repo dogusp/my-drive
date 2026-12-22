@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: CC0-1.0 -->
+<!-- What software centres show. It says only what the app does today: change the description in
+     the same change as the feature. The releases must be CHANGELOG.md's versions and dates
+     (packaging/package.py check); packaging/package.py bump writes them. -->
+<component type="desktop-application">
+  <id>io.github.dogusp.MyDrive</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>my-drive</name>
+  <summary>OneDrive client in early development</summary>
+  <description>
+    <p>
+      my-drive is a free cloud drive client for Linux, the same on every distribution and desktop.
+      It starts with OneDrive: personal, work and school accounts.
+    </p>
+    <p>
+      This is an early development version. It does not sync files yet: it runs its background
+      service and can sign in to OneDrive.
+    </p>
+    <ul>
+      <li>It talks to your cloud provider directly: no server of ours, no tracking, no ads</li>
+      <li>Your sign-in is kept in your desktop's keyring and nowhere else</li>
+    </ul>
+    <p>my-drive is not made by or connected with Microsoft. OneDrive is a trademark of Microsoft.</p>
+  </description>
+  <developer id="io.github.dogusp">
+    <name>The my-drive contributors</name>
+  </developer>
+  <launchable type="desktop-id">io.github.dogusp.MyDrive.desktop</launchable>
+  <url type="homepage">https://github.com/dogusp/my-drive</url>
+  <url type="bugtracker">https://github.com/dogusp/my-drive/issues</url>
+  <url type="vcs-browser">https://github.com/dogusp/my-drive</url>
+  <provides>
+    <binary>my-drive</binary>
+  </provides>
+  <requires>
+    <display_length compare="ge">480</display_length>
+  </requires>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </supports>
+  <content_rating type="oars-1.1"/>
+  <releases/>
+</component>

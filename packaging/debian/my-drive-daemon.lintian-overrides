@@ -1,0 +1,4 @@
+# The postinst restarts the users' running daemons, as debhelper does not for a user unit that is
+# not enabled for everybody. deb-systemd-invoke cannot do it: it has no try-restart for users, and
+# its restart would also start the daemon of users who have it stopped.
+my-drive-daemon: maintainer-script-calls-systemctl [postinst:*]

@@ -70,6 +70,12 @@ QtObject {
     readonly property color pressedOverlay: Qt.rgba(text.r, text.g, text.b, 0.12)
     readonly property color scrim: Qt.rgba(0, 0, 0, dark ? 0.5 : 0.32)
     readonly property color shadow: Qt.rgba(0, 0, 0, dark ? 0.5 : 0.28)
+    // The neutral avatar (DESIGN §4.2).
+    readonly property color avatarFill: dark ? lineStrong : muted
+    readonly property color textOnAvatar: dark && !highContrast ? text : surface
+    // How far down a shadow falls and how far it spreads (DESIGN §3.1, `shadow`).
+    readonly property int shadowOffset: 12
+    readonly property int shadowBlur: 40
     // Nothing drawn: the fill of shapes that are only stroked.
     readonly property color none: "transparent"
 
@@ -78,7 +84,18 @@ QtObject {
         Accent,
         Success,
         Warning,
-        Danger
+        Danger,
+        Muted
+    }
+
+    // The tone the Rust side names (`Tone` in app/src/accounts/view.rs).
+    function toneNamed(name) {
+        switch (name) {
+        case "accent": return Theme.Accent
+        case "warning": return Theme.Warning
+        case "danger": return Theme.Danger
+        default: return Theme.Muted
+        }
     }
 
     function toneColour(tone) {
@@ -86,6 +103,7 @@ QtObject {
         case Theme.Success: return success
         case Theme.Warning: return warning
         case Theme.Danger: return danger
+        case Theme.Muted: return muted
         default: return accent
         }
     }
@@ -95,6 +113,7 @@ QtObject {
         case Theme.Success: return successTint
         case Theme.Warning: return warningTint
         case Theme.Danger: return dangerTint
+        case Theme.Muted: return subtle
         default: return accentTint
         }
     }
@@ -104,6 +123,7 @@ QtObject {
         case Theme.Success: return successLine
         case Theme.Warning: return warningLine
         case Theme.Danger: return dangerLine
+        case Theme.Muted: return line
         default: return accentLine
         }
     }
@@ -181,8 +201,29 @@ QtObject {
     readonly property int paragraphWidth: 560
     readonly property int controlHeight: 38
     readonly property int statusCircle: 52
+    readonly property int flowWidth: 480
+    readonly property int flowTopOffset: 64
+    readonly property int sidebarWidth: 236
+    readonly property int rowHeight: 48
+    readonly property int rowHeightCompact: 40
+    readonly property int settingsRowMin: 56
+    readonly property int avatar: 32
+    readonly property int statusDot: 8
+    readonly property int appIconLarge: 64
+    readonly property int progressHeight: 6
+    readonly property int dialogWidth: 440
+    readonly property int dialogWidthWide: 480
+    readonly property int toastMaxWidth: 480
+    readonly property int tabUnderline: 2
+    // The lines a box of details shows before it scrolls (DESIGN §5.2).
+    readonly property int detailsLines: 12
+    readonly property int scrollBarWidth: 6
+    // The dash and the gap of a dashed border, in line widths.
+    readonly property list<real> dashes: [4, 3]
     readonly property int radiusControl: 8
     readonly property int radiusCard: 10
+    readonly property int radiusDialog: 12
+    readonly property int radiusProgress: 3
     readonly property int focusRingWidth: highContrast ? 3 : 2
     readonly property int focusRingGap: 2
     readonly property int iconSmall: 16
@@ -191,9 +232,6 @@ QtObject {
     readonly property int iconStroke: 2
     // Lucide's grid: every icon's outline is drawn on 24×24.
     readonly property int iconGrid: 24
-    // The widest a version is shown before it elides; a valid version has at most 64
-    // characters, and is rarely longer than a dozen.
-    readonly property int versionWidth: 240
     readonly property int spinnerSmall: 16
     readonly property int spinnerLarge: 24
     readonly property int spinnerStroke: 2
@@ -209,6 +247,8 @@ QtObject {
     readonly property int windowHeight: 600
     readonly property int windowMinWidth: 640
     readonly property int windowMinHeight: 480
+    // Narrower than this, cards stack and a page header's buttons move under its text.
+    readonly property int wideLayout: 760
 
     // ---- Motion (DESIGN §13) --------------------------------------------------------------
 
@@ -218,5 +258,18 @@ QtObject {
     readonly property int spinnerTurn: 1000
     readonly property int easeIn: Easing.InCubic
     readonly property int easeOut: Easing.OutCubic
+    readonly property real dialogScaleFrom: reducedMotion ? 1 : 0.98
+    // The angle an expander's chevron turns to when it is open.
+    readonly property int chevronOpen: 90
     readonly property int slideDistance: reducedMotion ? 0 : 8
+
+    // ---- Other timings (DESIGN §3.5) ------------------------------------------------------
+
+    // How long a toast shows.
+    readonly property int undoGrace: 8000
+    // How long it shows at least while another one waits.
+    readonly property int toastTurn: 3000
+    readonly property int toolTipDelay: 600
+    // Dialogs take no key for this long after the window was activated (DESIGN §12.14).
+    readonly property int keyGuard: 500
 }

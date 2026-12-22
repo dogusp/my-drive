@@ -53,6 +53,7 @@ UID = 1000
 HOME = Path(f"/home/{USER}")
 RUNTIME = Path(f"/run/user/{UID}")
 DAEMON = "/opt/my-drive/bin/my-drived"
+CLI = "/opt/my-drive/bin/my-drive-cli"
 WINDOW = "/opt/my-drive/bin/my-drive"
 UNIT = "my-drived.service"
 NAME = "io.github.dogusp.MyDrive.Daemon"
@@ -456,6 +457,62 @@ def activation() -> None:
           systemctl("is-active", UNIT).stdout.strip() == "active")
 
 
+def folder_tree() -> None:
+    """The core's database under the unit's sandbox, and the command line against the real unit."""
+    reset()
+    account = "0123456789abcdef0123456789abcdef"
+    accounts = HOME / ".local/state/my-drive/accounts.json"
+    saved = accounts.read_bytes() if accounts.exists() else None
+    signed_out = {
+        "version": 3,
+        "accounts": [{
+            "id": account, "provider": "onedrive", "name": "Personal",
+            "identity": {"kind": "personal", "user_id": "0a1b2c3d4e5f6a7b",
+                         "drive_id": "0a1b2c3d4e5f6a7b", "drive_type": "personal",
+                         "email": "person@example.com"},
+            "client_id": "ad35f57e-d23f-4a68-a1fb-42d6b1c559c8",
+            "signed_out": {"reason": "ended"},
+        }],
+        "pending_key_deletions": [],
+    }
+    try:
+        install(accounts, json.dumps(signed_out))
+        accounts.chmod(0o600)
+        listed = as_user(CLI, "accounts")
+        check("the command line starts the unit, accepts it and lists the account",
+              listed.returncode == 0 and "Personal" in listed.stdout
+              and "signed out" in listed.stdout and not listed.stderr,
+              f"exit {listed.returncode}: {(listed.stdout + listed.stderr).strip()}")
+
+        def made() -> bool:
+            record = json.loads(accounts.read_text())["accounts"][0]
+            return "database_id" in record
+        wait_for(made, "the core to make the account's database")
+        databases = [str(p) for p in accounts.parent.rglob(f"{account}.sqlite3")]
+        check("the sandboxed core makes the account's database", len(databases) == 1,
+              ", ".join(databases))
+        status = as_user("busctl", "--user", "--no-pager", "call", NAME, OBJECT, INTERFACE,
+                         "FolderTreeStatus", "s", account)
+        check("the folder tree has no trouble with its database (signed out only)",
+              status.returncode == 0 and '"needs_sign_in"' in status.stdout,
+              (status.stdout or status.stderr).strip())
+        folders = as_user(CLI, "folders")
+        check("folders of a drive never read: exit 5, with the reason",
+              folders.returncode == 5 and "signed out" in folders.stderr,
+              f"exit {folders.returncode}: {(folders.stdout + folders.stderr).strip()}")
+        refused = as_user("busctl", "--user", "--no-pager", "call", NAME, OBJECT, INTERFACE,
+                          "ListRemoteFolders", "ssssu", account, "", "", "", "10")
+        check("folder names are refused to busctl",
+              refused.returncode != 0 and "only from the my-drive window" in refused.stderr,
+              (refused.stderr or refused.stdout).strip())
+    finally:
+        reset()
+        if saved is None:
+            accounts.unlink(missing_ok=True)
+        else:
+            accounts.write_bytes(saved)
+
+
 def start_fails() -> None:
     reset()
     wrapper = Path("/tmp/my-drived-exits-1")
@@ -753,7 +810,7 @@ def main() -> int:
     status = 0
     try:
         start_session()
-        for scenario in (unit_loads, activation, start_fails, not_installed, development_file,
+        for scenario in (unit_loads, activation, folder_tree, start_fails, not_installed, development_file,
                          owner_check, restarts):
             try:
                 scenario()

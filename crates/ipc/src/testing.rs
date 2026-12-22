@@ -2,17 +2,23 @@
 //! clients (the window, the CLI). Only with the `test-support` feature, which only
 //! dev-dependencies enable.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 use zbus::names::OwnedUniqueName;
 
 use crate::{
     About, Backend, BoxFuture, CallerPolicy, DaemonError, DaemonInterface,
     types::{
-        AccountDetails, AccountProblem, AccountStatus, AccountStorage, AccountSummary, FindResult,
-        FolderTreeStatus, FolderTreeSummary, FoundFolder, Page, RemoteFolderPage, RenameResult,
-        SecretStoreAvailability, SecretStoreState, Selection, UnusableItem, UnusableItemPage,
-        WhenStoreUnreachable,
+        AccountDetails, AccountProblem, AccountStatus, AccountStorage, AccountSummary,
+        ActivityEntry, ActivityPage, AdoptResult, DriveAdoption, FindResult, FolderCheck,
+        FolderCheckResult, FolderTreeStatus, FolderTreeSummary, FoundFolder, IssueGroup, IssueItem,
+        IssuePage, IssueSection, Page, RemoteFolderPage, RenameResult, SafetyStop,
+        SecretStoreAvailability, SecretStoreState, Selection, SetupAnswer, SetupResult, ShowResult,
+        StopAnswer, StopChoice, StopFile, StopFilePage, StopSort, SyncIssues, SyncProgress,
+        SyncRootStatus, UnusableItem, UnusableItemPage, WhenStoreUnreachable,
     },
 };
 
@@ -53,6 +59,63 @@ pub struct FakeState {
     pub not_started: bool,
     /// Every account's folder tree.
     pub tree: FakeTree,
+    /// Every account's syncing.
+    pub syncing: FakeSyncing,
+}
+
+/// What the fake answers about syncing.
+#[derive(Debug, Clone)]
+pub struct FakeSyncing {
+    /// The path `ProposedSyncRoot` gives.
+    pub proposed: String,
+    /// What `CheckSyncRoot` and `LocateSyncRoot` answer, by path as given; for others a new folder
+    /// that can be used, under [`FakeSyncing::TOKEN`].
+    pub checks: HashMap<String, FolderCheck>,
+    /// What `FinishSetup`, `UseSyncRoot`, `DownloadAgain` and `ContinueWithFolder` answer.
+    pub setup: SetupAnswer,
+    /// What `PrepareAdoptDrive` answers; absent: `NotReplaced`.
+    pub adoption: Option<DriveAdoption>,
+    /// What `SyncRootStatus` answers.
+    pub root: SyncRootStatus,
+    /// What `SyncProgress` answers.
+    pub progress: SyncProgress,
+    /// What was done, the newest first; `Activity` cuts the pages.
+    pub activity: Vec<ActivityEntry>,
+    /// What `SyncIssues` answers.
+    pub issues: SyncIssues,
+    /// The files of each group and section, by id; `SyncIssueItems` cuts the pages.
+    pub issue_items: HashMap<(IssueGroup, IssueSection), Vec<IssueItem>>,
+    /// The safety stops with their files, in the order as sorted by every choice.
+    pub stops: Vec<(SafetyStop, Vec<StopFile>)>,
+    /// What `OpenSyncRoot` and `ShowInFolder` answer.
+    pub shown: ShowResult,
+}
+
+impl FakeSyncing {
+    /// The token of every check that gives none of its own.
+    pub const TOKEN: &'static str = "000000000000000000000000000000c1";
+}
+
+impl Default for FakeSyncing {
+    fn default() -> Self {
+        Self {
+            proposed: "/home/ada/OneDrive".to_owned(),
+            checks: HashMap::new(),
+            setup: SetupAnswer {
+                result: SetupResult::Ok,
+                check: None,
+                details: None,
+            },
+            adoption: None,
+            root: SyncRootStatus::default(),
+            progress: SyncProgress::default(),
+            activity: Vec::new(),
+            issues: SyncIssues::default(),
+            issue_items: HashMap::new(),
+            stops: Vec::new(),
+            shown: ShowResult::Shown,
+        }
+    }
 }
 
 /// The folder tree the fake answers from.
@@ -90,6 +153,7 @@ impl Default for FakeState {
             hold: None,
             not_started: false,
             tree: FakeTree::default(),
+            syncing: FakeSyncing::default(),
         }
     }
 }
@@ -151,6 +215,31 @@ impl FakeBackend {
             .find(|known| known.summary.id == account)
             .map(pick)
             .ok_or_else(|| DaemonError::UnknownAccount("no account has this id".to_owned()))
+    }
+
+    /// Records `call` and answers `pick` of the syncing, for an account the fake knows.
+    fn syncing<T>(
+        &self,
+        caller: Option<&OwnedUniqueName>,
+        account: &str,
+        call: String,
+        pick: impl FnOnce(&mut FakeSyncing) -> Result<T, DaemonError>,
+    ) -> Result<T, DaemonError> {
+        self.record(caller, call);
+        self.account(account, |_| ())?;
+        pick(&mut self.state().syncing)
+    }
+
+    fn checked(syncing: &FakeSyncing, path: &str) -> FolderCheck {
+        syncing
+            .checks
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| FolderCheck {
+                path: Some(path.to_owned()),
+                check_token: Some(FakeSyncing::TOKEN.to_owned()),
+                ..FolderCheck::new(FolderCheckResult::New)
+            })
     }
 }
 
@@ -500,6 +589,286 @@ impl Backend for FakeBackend {
             state.tree.status.notice_at = None;
         }
         ready(known)
+    }
+
+    fn proposed_sync_root(&self, account: String) -> BoxFuture<'_, Result<String, DaemonError>> {
+        let call = format!("ProposedSyncRoot({account})");
+        ready(self.syncing(None, &account, call, |syncing| Ok(syncing.proposed.clone())))
+    }
+
+    fn check_sync_root(
+        &self,
+        caller: OwnedUniqueName,
+        account: String,
+        path: String,
+    ) -> BoxFuture<'_, Result<FolderCheck, DaemonError>> {
+        let call = format!("CheckSyncRoot({account}, {path})");
+        ready(self.syncing(Some(&caller), &account, call, |syncing| {
+            Ok(Self::checked(syncing, &path))
+        }))
+    }
+
+    fn locate_sync_root(
+        &self,
+        caller: OwnedUniqueName,
+        account: String,
+        path: String,
+    ) -> BoxFuture<'_, Result<FolderCheck, DaemonError>> {
+        let call = format!("LocateSyncRoot({account}, {path})");
+        ready(self.syncing(Some(&caller), &account, call, |syncing| {
+            Ok(Self::checked(syncing, &path))
+        }))
+    }
+
+    fn finish_setup(
+        &self,
+        caller: OwnedUniqueName,
+        account: String,
+        check_token: String,
+        excluded: Vec<String>,
+    ) -> BoxFuture<'_, Result<SetupAnswer, DaemonError>> {
+        let call = format!(
+            "FinishSetup({account}, {check_token}, {})",
+            excluded.join(" ")
+        );
+        ready(self.syncing(Some(&caller), &account, call, |syncing| {
+            Ok(syncing.setup.clone())
+        }))
+    }
+
+    fn use_sync_root(
+        &self,
+        caller: OwnedUniqueName,
+        account: String,
+        check_token: String,
+    ) -> BoxFuture<'_, Result<SetupAnswer, DaemonError>> {
+        let call = format!("UseSyncRoot({account}, {check_token})");
+        ready(self.syncing(Some(&caller), &account, call, |syncing| {
+            Ok(syncing.setup.clone())
+        }))
+    }
+
+    fn download_again(&self, account: String) -> BoxFuture<'_, Result<SetupAnswer, DaemonError>> {
+        let call = format!("DownloadAgain({account})");
+        ready(self.syncing(None, &account, call, |syncing| Ok(syncing.setup.clone())))
+    }
+
+    fn continue_with_folder(
+        &self,
+        account: String,
+    ) -> BoxFuture<'_, Result<SetupAnswer, DaemonError>> {
+        let call = format!("ContinueWithFolder({account})");
+        ready(self.syncing(None, &account, call, |syncing| Ok(syncing.setup.clone())))
+    }
+
+    fn prepare_adopt_drive(
+        &self,
+        caller: OwnedUniqueName,
+        account: String,
+    ) -> BoxFuture<'_, Result<DriveAdoption, DaemonError>> {
+        let call = format!("PrepareAdoptDrive({account})");
+        ready(self.syncing(Some(&caller), &account, call, |syncing| {
+            syncing
+                .adoption
+                .clone()
+                .ok_or_else(|| DaemonError::NotReplaced("the drive was not replaced".to_owned()))
+        }))
+    }
+
+    fn adopt_replaced_drive(
+        &self,
+        caller: OwnedUniqueName,
+        account: String,
+        drive_token: String,
+    ) -> BoxFuture<'_, Result<AdoptResult, DaemonError>> {
+        let call = format!("AdoptReplacedDrive({account}, {drive_token})");
+        ready(self.syncing(
+            Some(&caller),
+            &account,
+            call,
+            |syncing| match &syncing.adoption {
+                None => Err(DaemonError::NotReplaced(
+                    "the drive was not replaced".to_owned(),
+                )),
+                Some(adoption) if adoption.drive_token == drive_token => Ok(AdoptResult::Ok),
+                Some(_) => Ok(AdoptResult::Changed),
+            },
+        ))
+    }
+
+    fn sync_root_status(
+        &self,
+        account: String,
+    ) -> BoxFuture<'_, Result<SyncRootStatus, DaemonError>> {
+        let call = format!("SyncRootStatus({account})");
+        ready(self.syncing(None, &account, call, |syncing| Ok(syncing.root.clone())))
+    }
+
+    fn sync_progress(&self, account: String) -> BoxFuture<'_, Result<SyncProgress, DaemonError>> {
+        let call = format!("SyncProgress({account})");
+        ready(self.syncing(None, &account, call, |syncing| Ok(syncing.progress.clone())))
+    }
+
+    fn activity(
+        &self,
+        account: String,
+        before: Option<u64>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<ActivityPage, DaemonError>> {
+        let call = format!(
+            "Activity({account}, {}, {limit})",
+            before.unwrap_or_default()
+        );
+        ready(self.syncing(None, &account, call, |syncing| {
+            let mut entries = syncing.activity.clone();
+            entries.retain(|entry| before.is_none_or(|before| entry.id < before));
+            let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+            let more = entries.len() > limit;
+            entries.truncate(limit);
+            Ok(ActivityPage { entries, more })
+        }))
+    }
+
+    fn sync_issues(&self, account: String) -> BoxFuture<'_, Result<SyncIssues, DaemonError>> {
+        let call = format!("SyncIssues({account})");
+        ready(self.syncing(None, &account, call, |syncing| Ok(syncing.issues.clone())))
+    }
+
+    fn sync_issue_items(
+        &self,
+        account: String,
+        group: IssueGroup,
+        section: IssueSection,
+        after_id: Option<String>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<IssuePage, DaemonError>> {
+        let call = format!(
+            "SyncIssueItems({account}, {group:?}, {section:?}, {}, {limit})",
+            after_id.as_deref().unwrap_or_default()
+        );
+        ready(self.syncing(None, &account, call, |syncing| {
+            let mut items = syncing
+                .issue_items
+                .get(&(group, section))
+                .cloned()
+                .unwrap_or_default();
+            items.retain(|item| after_id.as_ref().is_none_or(|after| item.id > *after));
+            let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+            let more = items.len() > limit;
+            items.truncate(limit);
+            Ok(IssuePage { items, more })
+        }))
+    }
+
+    fn retry_sync_issues(
+        &self,
+        account: String,
+        group: IssueGroup,
+    ) -> BoxFuture<'_, Result<(), DaemonError>> {
+        let call = format!("RetrySyncIssues({account}, {group:?})");
+        ready(self.syncing(None, &account, call, |_| Ok(())))
+    }
+
+    fn dismiss_sync_issues(
+        &self,
+        account: String,
+        group: IssueGroup,
+    ) -> BoxFuture<'_, Result<(), DaemonError>> {
+        let call = format!("DismissSyncIssues({account}, {group:?})");
+        ready(self.syncing(None, &account, call, |syncing| {
+            for known in &mut syncing.issues.groups {
+                known.news &= known.group != group;
+            }
+            Ok(())
+        }))
+    }
+
+    fn safety_stops(&self, account: String) -> BoxFuture<'_, Result<Vec<SafetyStop>, DaemonError>> {
+        let call = format!("SafetyStops({account})");
+        ready(self.syncing(None, &account, call, |syncing| {
+            Ok(syncing.stops.iter().map(|(stop, _)| stop.clone()).collect())
+        }))
+    }
+
+    fn safety_stop_files(
+        &self,
+        account: String,
+        stop: String,
+        offset: u32,
+        limit: u32,
+        sort: StopSort,
+    ) -> BoxFuture<'_, Result<StopFilePage, DaemonError>> {
+        let call = format!("SafetyStopFiles({account}, {stop}, {offset}, {limit}, {sort:?})");
+        ready(self.syncing(None, &account, call, |syncing| {
+            let (_, files) = syncing
+                .stops
+                .iter()
+                .find(|(known, _)| known.id == stop)
+                .ok_or_else(|| DaemonError::UnknownStop("no safety stop has this id".to_owned()))?;
+            let mut files: Vec<StopFile> = files
+                .iter()
+                .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+                .cloned()
+                .collect();
+            let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+            let more = files.len() > limit;
+            files.truncate(limit);
+            Ok(StopFilePage { files, more })
+        }))
+    }
+
+    fn resolve_safety_stop(
+        &self,
+        account: String,
+        stop: String,
+        choice: StopChoice,
+    ) -> BoxFuture<'_, Result<StopAnswer, DaemonError>> {
+        let call = format!("ResolveSafetyStop({account}, {stop}, {choice:?})");
+        ready(self.syncing(None, &account, call, |syncing| {
+            let Some(at) = syncing.stops.iter().position(|(known, _)| known.id == stop) else {
+                return Ok(StopAnswer::Changed);
+            };
+            if !syncing.stops[at].0.choices.contains(&choice) {
+                return Ok(StopAnswer::NotOffered);
+            }
+            syncing.stops.remove(at);
+            Ok(StopAnswer::Ok)
+        }))
+    }
+
+    fn pause(&self, account: String) -> BoxFuture<'_, Result<(), DaemonError>> {
+        let call = format!("Pause({account})");
+        ready(self.syncing(None, &account, call, |_| Ok(())))
+    }
+
+    fn resume(&self, account: String) -> BoxFuture<'_, Result<(), DaemonError>> {
+        let call = format!("Resume({account})");
+        ready(self.syncing(None, &account, call, |_| Ok(())))
+    }
+
+    fn open_sync_root(
+        &self,
+        account: String,
+        activation_token: Option<String>,
+    ) -> BoxFuture<'_, Result<ShowResult, DaemonError>> {
+        let call = format!(
+            "OpenSyncRoot({account}, {})",
+            activation_token.unwrap_or_default()
+        );
+        ready(self.syncing(None, &account, call, |syncing| Ok(syncing.shown)))
+    }
+
+    fn show_in_folder(
+        &self,
+        account: String,
+        path: String,
+        activation_token: Option<String>,
+    ) -> BoxFuture<'_, Result<ShowResult, DaemonError>> {
+        let call = format!(
+            "ShowInFolder({account}, {path}, {})",
+            activation_token.unwrap_or_default()
+        );
+        ready(self.syncing(None, &account, call, |syncing| Ok(syncing.shown)))
     }
 }
 

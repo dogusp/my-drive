@@ -11,6 +11,7 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use crate::guid::TenantId;
+use crate::sharepoint::{PERMISSION, UploadProblem};
 
 /// What can go wrong while signing in or talking to Microsoft Graph.
 ///
@@ -30,6 +31,7 @@ use crate::guid::TenantId;
 /// | [`Provider`](Self::Provider) | `provider_error` | Any other |
 /// | [`InvalidResponse`](Self::InvalidResponse) | `invalid_response` | Unreadable answer |
 /// | [`PermissionsNotGranted`](Self::PermissionsNotGranted) | `permissions_not_granted` | Permissions missing |
+/// | [`UploadPermission`](Self::UploadPermission) | `upload_consent_missing`, `upload_admin_approval_required`, `upload_permission_not_registered`, `upload_blocked_by_policy` | none: only from an upload; the sign-in and everything else go on |
 /// | [`Local`](Self::Local) | `local_failure` | Couldn't start (a failure on this computer) |
 ///
 /// [`details_text`](Self::details_text) gives the text behind "Show details" for every
@@ -143,6 +145,18 @@ pub enum Error {
         /// The missing scopes.
         missing: Vec<&'static str>,
     },
+    /// This upload needs `SharePoint`'s own permission, which this account does not have. Only an
+    /// upload gives this, only for a file too large for [`Graph::upload_small`](crate::Graph::upload_small),
+    /// and only where `SharePoint` does not open its upload addresses by themselves
+    /// (ARCHITECTURE §5). It never ends the sign-in: everything else goes on. The answer is kept for
+    /// an hour, or until [`Session::refresh_now`](crate::Session::refresh_now).
+    #[error("this upload needs a permission for SharePoint: {problem}")]
+    UploadPermission {
+        /// What is in the way, and so who can change it.
+        problem: UploadProblem,
+        /// Microsoft's answer, when it was a refusal.
+        details: Option<Box<ProviderDetails>>,
+    },
     /// Something on this computer failed (the loopback listener, the random number generator,
     /// the TLS set-up).
     #[error("{context}")]
@@ -176,6 +190,7 @@ impl Error {
             Self::Provider { .. } => "provider_error",
             Self::InvalidResponse { .. } => "invalid_response",
             Self::PermissionsNotGranted { .. } => "permissions_not_granted",
+            Self::UploadPermission { problem, .. } => problem.code(),
             Self::Local { .. } => "local_failure",
         }
     }
@@ -197,6 +212,9 @@ impl Error {
             }
             Self::PermissionsNotGranted { missing } => {
                 let _ = writeln!(text, "Missing permissions: {}", missing.join(", "));
+            }
+            Self::UploadPermission { problem, .. } => {
+                let _ = writeln!(text, "Permission: SharePoint {PERMISSION}, {problem}");
             }
             Self::Local { context, source } => {
                 let _ = writeln!(text, "What failed: {context}");
@@ -272,6 +290,10 @@ impl Error {
             Self::PermissionsNotGranted { missing } => Self::PermissionsNotGranted {
                 missing: missing.clone(),
             },
+            Self::UploadPermission { problem, details } => Self::UploadPermission {
+                problem: *problem,
+                details: details.clone(),
+            },
             Self::Offline { .. } | Self::Local { .. } => return None,
         })
     }
@@ -284,7 +306,9 @@ impl Error {
             | Self::BlockedByPolicy { details }
             | Self::NoDrive { details, .. }
             | Self::Provider { details } => Some(details),
-            Self::CancelledByUser { details } | Self::SignInAgain { details } => details.as_deref(),
+            Self::CancelledByUser { details }
+            | Self::SignInAgain { details }
+            | Self::UploadPermission { details, .. } => details.as_deref(),
             _ => None,
         }
     }
@@ -384,7 +408,7 @@ impl ProviderDetails {
         text
     }
 
-    fn has_code(&self, codes: &[u32]) -> bool {
+    pub(crate) fn has_code(&self, codes: &[u32]) -> bool {
         self.error_codes.iter().any(|code| codes.contains(code))
     }
 }
@@ -576,17 +600,17 @@ pub(crate) enum OAuthStage {
 /// consent required with the request workflow, 900941 admin consent required (the app asks
 /// for permissions that need it). 65001 ("not consented") is not among them: a user who may
 /// consent sees the consent page again by signing in, so at refresh it means "sign in again".
-const ADMIN_CONSENT_CODES: &[u32] = &[90094, 90095, 900_941];
+pub(crate) const ADMIN_CONSENT_CODES: &[u32] = &[90094, 90095, 900_941];
 
 /// "The user or administrator has not consented": at refresh, consent was withdrawn.
-const CONSENT_MISSING: u32 = 65001;
+pub(crate) const CONSENT_MISSING: u32 = 65001;
 
 /// Microsoft Entra errors meaning a policy of the organisation refused the sign-in: 50097
 /// device authentication required, 50105 user not assigned to the app, 53000 device not
 /// compliant, 53001 device not domain joined, 53002 app not approved, 53003 blocked by
 /// conditional access, 53004 proof-up blocked, 530003 managed device required, 530032 blocked
 /// by a security policy.
-const POLICY_CODES: &[u32] = &[
+pub(crate) const POLICY_CODES: &[u32] = &[
     50097, 50105, 53000, 53001, 53002, 53003, 53004, 530_003, 530_032,
 ];
 

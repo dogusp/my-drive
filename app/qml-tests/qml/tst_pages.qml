@@ -22,16 +22,6 @@ TestCase {
     }
 
     Component {
-        id: runningComponent
-
-        RunningPage {
-            anchors.fill: parent
-            appVersion: "1.2.3"
-            daemonVersion: "1.2.4"
-        }
-    }
-
-    Component {
         id: noBusComponent
 
         NoBusPage {
@@ -63,6 +53,36 @@ TestCase {
         ConnectingPage {
             anchors.fill: parent
         }
+    }
+
+    Component {
+        id: aboutComponent
+
+        AboutTab {
+            anchors.fill: parent
+        }
+    }
+
+    // What the About tab reads of `Accounts`. It outlives the pages made with it.
+    component Versions: QtObject {
+        property string version: "0.1.0-dev"
+        property string service: ""
+        property string installed: "A development build"
+        property string sourceAddress: "https://example.com/source"
+        property string issuesAddress: "https://example.com/issues"
+
+        function act(name) {}
+    }
+
+    Versions {
+        id: versions
+    }
+
+    Versions {
+        id: longVersions
+
+        version: "1.0.0-" + "x".repeat(120)
+        service: "The background service is version " + version
     }
 
     SignalSpy {
@@ -119,14 +139,6 @@ TestCase {
         verify(button.busy)
     }
 
-    function test_the_running_page_shows_both_versions() {
-        const page = createTemporaryObject(runningComponent, testCase)
-        compare(findChild(page, "appVersion").text, "1.2.3")
-        compare(findChild(page, "daemonVersion").text, "1.2.4")
-        compare(findChild(page, "daemonVersion").Accessible.name, "Background service version 1.2.4")
-        compare(page.Accessible.name, "my-drive is running")
-    }
-
     function test_without_a_bus_try_again_is_offered() {
         const page = createTemporaryObject(noBusComponent, testCase)
         page.forceActiveFocus()
@@ -148,7 +160,6 @@ TestCase {
     function test_pages_fit_the_smallest_window_data() {
         return [
             { tag: "stopped", component: stoppedComponent, text: "my-drive stopped" },
-            { tag: "running", component: runningComponent, text: "my-drive is running" },
             { tag: "no bus", component: noBusComponent, text: "my-drive can't be reached" },
             { tag: "not answering", component: notAnsweringComponent,
               text: "my-drive isn't answering" },
@@ -363,25 +374,32 @@ TestCase {
     // A version reads as text ("0.1.0-dev"), not as figures in a column: tabular figures
     // (Inter's `tnum`) also widen its hyphen and dots, which then stand apart.
     function test_a_version_is_set_as_plain_text() {
-        const page = createTemporaryObject(runningComponent, testCase,
-                                           { daemonVersion: "0.1.0-dev" })
-        const label = findChild(page, "daemonVersion")
+        const page = createTemporaryObject(aboutComponent, testCase, {
+            accounts: versions
+        })
+        const label = findChild(page, "version")
+        compare(label.text, "my-drive 0.1.0-dev")
         verify(!("tnum" in label.font.features), JSON.stringify(label.font.features))
         const plain = createTemporaryObject(plainLabelComponent, testCase, { text: "0.1.0-dev" })
-        compare(label.implicitWidth, plain.implicitWidth)
         const tabular = createTemporaryObject(plainLabelComponent, testCase,
                                               { text: "0.1.0-dev", tabular: true })
         verify(tabular.implicitWidth > plain.implicitWidth,
                tabular.implicitWidth + " vs " + plain.implicitWidth)
     }
 
-    function test_a_long_version_is_elided() {
-        const page = createTemporaryObject(runningComponent, testCase,
-                                           { daemonVersion: "1.0.0-" + "x".repeat(58) })
+    // The daemon's own version, when it differs, however long: it wraps inside the page.
+    function test_a_long_version_stays_inside_the_page() {
+        const page = createTemporaryObject(aboutComponent, testCase, {
+            accounts: longVersions
+        })
         waitForRendering(page)
-        const label = findChild(page, "daemonVersion")
-        verify(label.width <= Theme.versionWidth, label.width)
-        verify(label.truncated)
+        for (const name of ["version", "service"]) {
+            const label = findChild(page, name)
+            verify(label.visible)
+            verify(label.lineCount > 1, name)
+            verify(label.contentWidth <= label.width, name + " " + label.contentWidth)
+            verify(label.mapToItem(page, label.width, 0).x <= page.width, name)
+        }
     }
 
     // At twice the text size in the smallest window, the page scrolls, and its action is

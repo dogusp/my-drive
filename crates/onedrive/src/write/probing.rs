@@ -50,6 +50,22 @@ pub async fn graph(
     answer(request).await
 }
 
+/// Gets a token for uploads to `address`, as an upload does, and says for which host; `None` when
+/// the address is not one of `SharePoint`'s.
+///
+/// # Errors
+///
+/// [`Error::UploadPermission`] says what is missing; and the errors of a refresh.
+pub async fn sharepoint_token(graph: &Graph, address: &UploadUrl) -> Result<Option<String>, Error> {
+    let endpoints = graph.endpoints();
+    let url = address.checked(endpoints).ok_or(NO_ADDRESS)?;
+    let Some(host) = crate::sharepoint::token_host(&url, endpoints) else {
+        return Ok(None);
+    };
+    graph.session().sharepoint_token(&host).await?;
+    Ok(Some(host))
+}
+
 /// Sends a whole file as the one part of a session, or, without content, the empty request that
 /// commits it.
 ///

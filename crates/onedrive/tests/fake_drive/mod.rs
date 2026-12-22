@@ -3,7 +3,8 @@
 //! or after the work was done, which `wiremock` cannot: a real connection is closed on the client.
 //!
 //! It panics (and the test fails) on requests that break Graph's rules or ours: a token sent to a
-//! session's address, a part of the wrong length, a permanent delete.
+//! session's address (but SharePoint's own to SharePoint's), a part of the wrong length, a
+//! permanent delete.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -20,6 +21,8 @@ pub const DRIVE: &str = "0a1b2c3d4e5f6a7b";
 /// A work drive: its id is not a personal one, and its sessions may be committed.
 pub const WORK_DRIVE: &str = "b!fakeWorkDriveId-0123456789";
 pub const ROOT: &str = "R!1";
+/// The host the second address of [`FakeDrive::start_sharepoint`] stands for.
+pub const SHAREPOINT_HOST: &str = "contoso-my.sharepoint.com";
 const UNIT: usize = 320 * 1024;
 
 /// What happens to one request instead of an answer.
@@ -123,6 +126,21 @@ pub struct State {
     pub takes: Option<usize>,
     /// Where sessions are said to be, instead of here.
     pub session_host: Option<String>,
+    /// What follows a session's address, `?tempauth=…` before 1 April 2027.
+    pub session_query: String,
+    /// `SharePoint` takes `tempauth` for what it was: a session opens by itself.
+    pub honours_tempauth: bool,
+    /// The `Authorization` of every request to `SharePoint`.
+    pub authorized: Vec<Option<String>>,
+    /// The tokens `SharePoint` takes: every one it gave, unless a test takes some away.
+    pub good_tokens: Vec<String>,
+    /// The scope and the refresh token of every request for tokens, of a drive with `SharePoint`.
+    pub tokens_asked: Vec<(String, String)>,
+    /// How the next requests for a `SharePoint` token are refused, and all for Graph.
+    pub sharepoint_refusals: VecDeque<Answer>,
+    pub graph_refusal: Option<Answer>,
+    /// The refresh tokens the session handed over.
+    pub rotated: Vec<String>,
 }
 
 pub struct FakeDrive {
@@ -131,7 +149,7 @@ pub struct FakeDrive {
     pub crashed: Arc<Notify>,
 }
 
-type Answer = (u16, Value);
+pub type Answer = (u16, Value);
 
 fn error(status: u16, code: &str) -> Answer {
     (
@@ -409,7 +427,7 @@ impl State {
         );
         let base = self.session_host.as_deref().unwrap_or(base);
         let answer = json!({
-            "uploadUrl": format!("{base}/up/{key}"),
+            "uploadUrl": format!("{base}/up/{key}{}", self.session_query),
             "expirationDateTime": "2026-12-29T09:21:55.523Z",
         });
         (200, answer)
@@ -423,12 +441,51 @@ impl State {
         self.uploads.len()
     }
 
+    /// The answer to a request for tokens of a drive with `SharePoint`.
+    fn tokens(&mut self, request: &Request, graph: &str) -> Answer {
+        let form: BTreeMap<String, String> = url::form_urlencoded::parse(&request.body)
+            .into_owned()
+            .collect();
+        assert_eq!(form["grant_type"], "refresh_token");
+        assert!(!form.contains_key("client_secret"));
+        let number = self.tokens_asked.len() + 1;
+        let scope = form["scope"].clone();
+        let used = form["refresh_token"].clone();
+        self.tokens_asked.push((scope.clone(), used));
+        let mut answer: Value = serde_json::from_str(graph).unwrap();
+        answer["refresh_token"] = json!(format!("fake-refresh-token-{number}"));
+        if !scope.contains("sharepoint.com") {
+            return self.graph_refusal.clone().unwrap_or((200, answer));
+        }
+        if let Some(refusal) = self.sharepoint_refusals.pop_front() {
+            return refusal;
+        }
+        let token = format!("fake-sharepoint-token-{number}");
+        self.good_tokens.push(token.clone());
+        answer["access_token"] = json!(token);
+        answer["scope"] = json!(format!("https://{SHAREPOINT_HOST}/MyFiles.Write"));
+        (200, answer)
+    }
+
+    fn sharepoint(&mut self, request: &Request) -> Answer {
+        let authorization = request.header("authorization");
+        self.authorized.push(authorization.clone());
+        let itself = self.honours_tempauth && request.query.contains("tempauth=");
+        let opens = match authorization {
+            // Graph's page: a token to an address that opens by itself may be a `401`.
+            Some(token) => {
+                !itself && (self.good_tokens.iter()).any(|good| token == format!("Bearer {good}"))
+            }
+            None => itself,
+        };
+        if opens {
+            self.session(request)
+        } else {
+            error(401, "unauthenticated")
+        }
+    }
+
     fn session(&mut self, request: &Request) -> Answer {
-        assert_eq!(
-            request.header("authorization"),
-            None,
-            "a token to a session"
-        );
         let key = request.path.strip_prefix("/up/").unwrap().to_owned();
         if self.closed_sessions {
             return error(401, "unauthenticated");
@@ -604,7 +661,18 @@ impl FakeDrive {
         Self::start_with(DRIVE).await
     }
 
+    /// A work drive whose sessions are on `SharePoint`, with addresses that do not open by
+    /// themselves.
+    #[allow(dead_code, reason = "not every test program has SharePoint")]
+    pub async fn start_sharepoint() -> Self {
+        Self::start_as(WORK_DRIVE, Account::Work, true).await
+    }
+
     pub async fn start_with(drive: &str) -> Self {
+        Self::start_as(drive, Account::Personal, false).await
+    }
+
+    pub async fn start_as(drive: &str, account: Account, with_sharepoint: bool) -> Self {
         let mut state = State {
             drive: drive.to_owned(),
             checks_at_the_end: true,
@@ -619,23 +687,41 @@ impl FakeDrive {
             login: format!("{base}/"),
             graph: format!("{base}/"),
         };
-        let oauth =
-            OAuthClient::for_tests(my_drive_onedrive::BUILTIN_CLIENT_ID, endpoints).unwrap();
-        let tokens = token_fixture("token-refreshed.json", oauth.client_id(), Account::Personal);
-        let server = (Arc::clone(&state), Arc::clone(&crashed));
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let (state, crashed) = (Arc::clone(&server.0), Arc::clone(&server.1));
-                tokio::spawn(serve(stream, state, crashed, base.clone(), tokens.clone()));
-            }
-        });
+        let client = my_drive_onedrive::BUILTIN_CLIENT_ID;
+        let sharepoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let oauth = if with_sharepoint {
+            let address = format!("http://{}", sharepoint.local_addr().unwrap());
+            state.lock().unwrap().session_host = Some(address.clone());
+            let address = format!("{address}/");
+            OAuthClient::for_tests_with_sharepoint(client, endpoints, &address, SHAREPOINT_HOST)
+        } else {
+            OAuthClient::for_tests(client, endpoints)
+        }
+        .unwrap();
+        let tokens = token_fixture("token-refreshed.json", oauth.client_id(), account);
+        for (listener, place) in [(listener, Place::Graph), (sharepoint, Place::SharePoint)] {
+            let server = (Arc::clone(&state), Arc::clone(&crashed));
+            let (base, tokens) = (base.clone(), tokens.clone());
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let (state, crashed) = (Arc::clone(&server.0), Arc::clone(&server.1));
+                    let (base, tokens) = (base.clone(), tokens.clone());
+                    tokio::spawn(serve(stream, state, crashed, base, tokens, place));
+                }
+            });
+        }
         let client_id = *oauth.client_id();
+        let rotated = Arc::clone(&state);
+        let on_rotate = move |token: &RefreshToken| {
+            let token = token.expose_secret().to_owned();
+            rotated.lock().unwrap().rotated.push(token);
+        };
         let session = Session::from_refresh_token(
             oauth,
             &client_id,
             RefreshToken::new("fake-refresh-token".to_owned()),
-            &Account::Personal.identity(),
-            |_| {},
+            &account.identity(),
+            on_rotate,
         )
         .unwrap();
         Self {
@@ -650,18 +736,31 @@ impl FakeDrive {
     }
 }
 
+/// Which of the two addresses a request came to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Graph,
+    SharePoint,
+}
+
 async fn serve(
     mut stream: TcpStream,
     state: Arc<Mutex<State>>,
     crashed: Arc<Notify>,
     base: String,
     tokens: String,
+    place: Place,
 ) {
     let Some(request) = Request::read(&mut stream).await else {
         return;
     };
     if request.path == TOKEN_PATH {
-        respond(&mut stream, 200, &tokens).await;
+        assert!(place == Place::Graph, "a refresh token to SharePoint");
+        let answer = {
+            let mut state = state.lock().unwrap();
+            state.tokens(&request, &tokens)
+        };
+        respond(&mut stream, answer.0, &answer.1.to_string()).await;
         return;
     }
     while request.method == "PATCH" || request.method == "PUT" && request.path.starts_with("/up/") {
@@ -697,7 +796,14 @@ async fn serve(
             upload.total = Some(upload.received.len());
         }
         let mut handle = || {
-            if request.path.starts_with("/up/") {
+            if place == Place::SharePoint {
+                state.sharepoint(&request)
+            } else if request.path.starts_with("/up/") {
+                assert_eq!(
+                    request.header("authorization"),
+                    None,
+                    "a token to a session"
+                );
                 state.session(&request)
             } else {
                 state.graph(&request, &base)
@@ -738,6 +844,9 @@ async fn serve(
 async fn respond(stream: &mut TcpStream, status: u16, body: &str) {
     let retry = if status == 429 || status == 503 {
         "Retry-After: 0\r\n"
+    } else if status == 307 {
+        // Nothing here answers to it: whoever follows makes the fake panic.
+        "Location: /elsewhere\r\n"
     } else {
         ""
     };

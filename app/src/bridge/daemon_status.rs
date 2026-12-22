@@ -13,7 +13,7 @@ use cxx_qt::{CxxQtType as _, Threading as _};
 use cxx_qt_lib::QString;
 
 use crate::{
-    connection::{Bus, Link, Phase, Problem, Status},
+    connection::{Bus, Link, Phase, Problem, Status, Timeouts},
     text::escape_for_display,
 };
 
@@ -117,11 +117,19 @@ impl qobject::DaemonStatus {
         match runtime {
             Ok(runtime) => {
                 let check = crate::connection::owner_check();
-                let link = Link::spawn(&runtime, Bus::Session, check, move |status| {
-                    // Fails only when the QObject is gone, as the window closes: nothing is
-                    // left to show the status then.
-                    let _ = thread.queue(move |object| object.apply(&status));
-                });
+                let sessions = crate::connection::window_sessions().clone();
+                let link = Link::spawn_publishing(
+                    &runtime,
+                    Bus::Session,
+                    check,
+                    Timeouts::default(),
+                    sessions,
+                    move |status| {
+                        // Fails only when the QObject is gone, as the window closes: nothing is
+                        // left to show the status then.
+                        let _ = thread.queue(move |object| object.apply(&status));
+                    },
+                );
                 self.as_mut().rust_mut().link = Some(link);
             }
             Err(error) => {

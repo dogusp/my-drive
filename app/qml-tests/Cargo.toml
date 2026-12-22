@@ -25,7 +25,9 @@ harness = false
 cxx.workspace = true
 cxx-qt.workspace = true
 cxx-qt-lib.workspace = true
-my-drive.workspace = true
+# The window accepts the fake daemon of the tests' private bus, which no systemd vouches for.
+my-drive = { workspace = true, features = ["dev-unchecked-daemon"] }
+my-drive-ipc = { workspace = true, features = ["test-support"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time"] }
 zbus.workspace = true

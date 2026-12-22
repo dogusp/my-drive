@@ -10,6 +10,7 @@
 #
 # Expects, mounted read-only by run.sh:
 #   /opt/my-drive/bin/my-drive, /opt/my-drive/bin/my-drived   the binaries under test
+#   /opt/my-drive/bin/fake_daemon                             the daemon with made-up accounts
 #   /opt/my-drive/share/io.github.dogusp.MyDrive.Daemon.service  the packaged activation file
 #   /opt/my-drive/share/desktop/, /opt/my-drive/share/icons/    the packaged desktop entry and icons
 #   /opt/desktop-tests/                                         this folder

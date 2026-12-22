@@ -22,8 +22,11 @@ use crate::{
     error::{SERVICE_ANSWERS, error_name},
     types::{
         AccountDetails, AccountProblem, AccountStatus, AccountStorage, AccountSummary,
-        FolderTreeStatus, FolderTreeSummary, FoundFolder, Page, RemoteFolderPage, RenameResult,
-        SecretStoreState, Selection, SignOutData, StepData, UnusableItemPage, WhenStoreUnreachable,
+        ActivityPage, AdoptResult, DriveAdoption, FolderCheck, FolderTreeStatus, FolderTreeSummary,
+        FoundFolder, IssueGroup, IssuePage, IssueSection, Page, RemoteFolderPage, RenameResult,
+        SafetyStop, SecretStoreState, Selection, SetupAnswer, ShowResult, SignOutData, StepData,
+        StopAnswer, StopChoice, StopFilePage, StopSort, SyncIssues, SyncProgress, SyncRootStatus,
+        UnusableItemPage, WhenStoreUnreachable,
     },
 };
 
@@ -165,6 +168,139 @@ pub trait Daemon {
     #[zbus(no_autostart)]
     fn dismiss_tree_notice(&self, account: &str) -> zbus::Result<()>;
 
+    /// The path proposed for the account's sync folder (DESIGN §7.4).
+    #[zbus(no_autostart)]
+    fn proposed_sync_root(&self, account: &str) -> zbus::Result<String>;
+
+    /// Whether the folder at `path` (a full path, or `~/…`) can be the account's sync folder (DESIGN
+    /// §7.4). Changes nothing.
+    #[zbus(no_autostart)]
+    fn check_sync_root(&self, account: &str, path: &str) -> zbus::Result<FolderCheck>;
+
+    /// Makes the folder a check gave `check_token` for the account's sync folder and starts syncing
+    /// (DESIGN §7.8).
+    #[zbus(no_autostart)]
+    fn finish_setup(
+        &self,
+        account: &str,
+        check_token: &str,
+        excluded: &[&str],
+    ) -> zbus::Result<SetupAnswer>;
+
+    /// Whether the folder at `path` is the account's sync folder, moved: then syncing goes on with it;
+    /// or can be used in its place (DESIGN §5.4).
+    #[zbus(no_autostart)]
+    fn locate_sync_root(&self, account: &str, path: &str) -> zbus::Result<FolderCheck>;
+
+    /// Syncs with the folder a check gave `check_token` for in place of the account's own, as a merge:
+    /// nothing is deleted (DESIGN §5.4).
+    #[zbus(no_autostart)]
+    fn use_sync_root(&self, account: &str, check_token: &str) -> zbus::Result<SetupAnswer>;
+
+    /// Downloads everything again into the account's folder, which is gone or was emptied (DESIGN
+    /// §5.4).
+    #[zbus(no_autostart)]
+    fn download_again(&self, account: &str) -> zbus::Result<SetupAnswer>;
+
+    /// Goes on with the account's folder, which lost only my-drive's marker (DESIGN §5.6).
+    #[zbus(no_autostart)]
+    fn continue_with_folder(&self, account: &str) -> zbus::Result<SetupAnswer>;
+
+    /// What syncing with the drive that replaced the account's means (DESIGN §5.4).
+    #[zbus(no_autostart)]
+    fn prepare_adopt_drive(&self, account: &str) -> zbus::Result<DriveAdoption>;
+
+    /// Syncs the account's folder with the drive `drive_token` names, as a merge (DESIGN §5.4).
+    #[zbus(no_autostart)]
+    fn adopt_replaced_drive(&self, account: &str, drive_token: &str) -> zbus::Result<AdoptResult>;
+
+    /// The disk and the trash of the account's folder (DESIGN §5.3).
+    #[zbus(no_autostart)]
+    fn sync_root_status(&self, account: &str) -> zbus::Result<SyncRootStatus>;
+
+    /// What syncs right now (DESIGN §5.7).
+    #[zbus(no_autostart)]
+    fn sync_progress(&self, account: &str) -> zbus::Result<SyncProgress>;
+
+    /// At most `limit` of the things done, the newest first, before the entry `before` (0: from the
+    /// newest) (DESIGN §5.4).
+    #[zbus(no_autostart)]
+    fn activity(&self, account: &str, before: u64, limit: u32) -> zbus::Result<ActivityPage>;
+
+    /// What does not sync, counted by group (DESIGN §10.5).
+    #[zbus(no_autostart)]
+    fn sync_issues(&self, account: &str) -> zbus::Result<SyncIssues>;
+
+    /// At most `limit` files of a group in a section, after the one named (empty: from the first)
+    /// (DESIGN §10.5).
+    #[zbus(no_autostart)]
+    fn sync_issue_items(
+        &self,
+        account: &str,
+        group: &str,
+        section: &str,
+        after_id: &str,
+        limit: u32,
+    ) -> zbus::Result<IssuePage>;
+
+    /// Tries a group's files again in the next sync, never sooner than Microsoft allows (DESIGN
+    /// §10.5).
+    #[zbus(no_autostart)]
+    fn retry_sync_issues(&self, account: &str, group: &str) -> zbus::Result<()>;
+
+    /// The user has seen the news of a group (DESIGN §10.5).
+    #[zbus(no_autostart)]
+    fn dismiss_sync_issues(&self, account: &str, group: &str) -> zbus::Result<()>;
+
+    /// What waits for the user's decision, in the order to look at it; empty when nothing does (DESIGN
+    /// §6).
+    #[zbus(no_autostart)]
+    fn safety_stops(&self, account: &str) -> zbus::Result<Vec<SafetyStop>>;
+
+    /// At most `limit` files of a safety stop after the first `offset`, sorted by `name`, `folder` or
+    /// `size` (DESIGN §6).
+    #[zbus(no_autostart)]
+    fn safety_stop_files(
+        &self,
+        account: &str,
+        stop: &str,
+        offset: u32,
+        limit: u32,
+        sort: &str,
+    ) -> zbus::Result<StopFilePage>;
+
+    /// Answers a safety stop, for exactly its files (DESIGN §6).
+    #[zbus(no_autostart)]
+    fn resolve_safety_stop(
+        &self,
+        account: &str,
+        stop: &str,
+        choice: &str,
+    ) -> zbus::Result<StopAnswer>;
+
+    /// Stops syncing until `Resume`, over restarts too (DESIGN §5.4).
+    #[zbus(no_autostart)]
+    fn pause(&self, account: &str) -> zbus::Result<()>;
+
+    /// Goes on syncing (DESIGN §5.4).
+    #[zbus(no_autostart)]
+    fn resume(&self, account: &str) -> zbus::Result<()>;
+
+    /// Opens the account's folder in the file manager (DESIGN §5.8); `activation_token` may be empty.
+    ///
+    #[zbus(no_autostart)]
+    fn open_sync_root(&self, account: &str, activation_token: &str) -> zbus::Result<ShowResult>;
+
+    /// Shows something in the account's folder, by its path in it, in the file manager; it is never
+    /// opened (DESIGN §5.8).
+    #[zbus(no_autostart)]
+    fn show_in_folder(
+        &self,
+        account: &str,
+        path: &str,
+        activation_token: &str,
+    ) -> zbus::Result<ShowResult>;
+
     /// The list of accounts changed.
     #[zbus(signal)]
     fn accounts_changed(&self) -> zbus::Result<()>;
@@ -176,6 +312,18 @@ pub trait Daemon {
     /// An account's folder tree, its status or its excluded folders changed.
     #[zbus(signal)]
     fn folder_tree_changed(&self, account: String) -> zbus::Result<()>;
+
+    /// What syncs right now changed.
+    #[zbus(signal)]
+    fn sync_progress_changed(&self, account: String) -> zbus::Result<()>;
+
+    /// Something was done.
+    #[zbus(signal)]
+    fn activity_changed(&self, account: String) -> zbus::Result<()>;
+
+    /// The files that do not sync changed.
+    #[zbus(signal)]
+    fn sync_issues_changed(&self, account: String) -> zbus::Result<()>;
 
     /// A step of a sign-in this connection started.
     #[zbus(signal)]
@@ -577,12 +725,6 @@ impl DaemonClient {
         page: Page,
         focused: bool,
     ) -> Result<(), Error> {
-        let page = match page {
-            Page::Welcome => "welcome",
-            Page::AddAccount => "add_account",
-            Page::Account => "account",
-            Page::Settings => "settings",
-        };
         self.call("ReportView", &(account.unwrap_or_default(), page, focused))
             .await
     }
@@ -681,6 +823,289 @@ impl DaemonClient {
     /// As [`DaemonClient::account_problem`].
     pub async fn dismiss_tree_notice(&self, account: &str) -> Result<(), Error> {
         self.call("DismissTreeNotice", &(account,)).await
+    }
+
+    /// The path proposed for the account's sync folder (DESIGN §7.4) (own).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_problem`].
+    pub async fn proposed_sync_root(&self, account: &str) -> Result<String, Error> {
+        self.call("ProposedSyncRoot", &(account,)).await
+    }
+
+    /// Whether the folder at `path` (a full path, or `~/…`) can be the account's sync folder (DESIGN
+    /// §7.4). Changes nothing (own).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_problem`].
+    pub async fn check_sync_root(&self, account: &str, path: &str) -> Result<FolderCheck, Error> {
+        self.call("CheckSyncRoot", &(account, path)).await
+    }
+
+    /// Makes the folder a check gave `check_token` for the account's sync folder and starts syncing
+    /// (DESIGN §7.8) (own).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_problem`]; `HasSyncRoot`, `UnknownCheck`; `InvalidArgument` for excluded folders while
+    /// nothing follows them yet (before M5).
+    pub async fn finish_setup(
+        &self,
+        account: &str,
+        check_token: &str,
+        excluded: &[&str],
+    ) -> Result<SetupAnswer, Error> {
+        self.call("FinishSetup", &(account, check_token, excluded))
+            .await
+    }
+
+    /// Whether the folder at `path` is the account's sync folder, moved: then syncing goes on with it;
+    /// or can be used in its place (DESIGN §5.4) (own).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_problem`]; `NoSyncRoot`.
+    pub async fn locate_sync_root(&self, account: &str, path: &str) -> Result<FolderCheck, Error> {
+        self.call("LocateSyncRoot", &(account, path)).await
+    }
+
+    /// Syncs with the folder a check gave `check_token` for in place of the account's own, as a merge:
+    /// nothing is deleted (DESIGN §5.4) (own).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_problem`]; `NoSyncRoot`, `UnknownCheck`.
+    pub async fn use_sync_root(
+        &self,
+        account: &str,
+        check_token: &str,
+    ) -> Result<SetupAnswer, Error> {
+        self.call("UseSyncRoot", &(account, check_token)).await
+    }
+
+    /// Downloads everything again into the account's folder, which is gone or was emptied (DESIGN
+    /// §5.4) (own).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_problem`]; `NoSyncRoot`.
+    pub async fn download_again(&self, account: &str) -> Result<SetupAnswer, Error> {
+        self.call("DownloadAgain", &(account,)).await
+    }
+
+    /// Goes on with the account's folder, which lost only my-drive's marker (DESIGN §5.6) (own).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_problem`]; `NoSyncRoot`.
+    pub async fn continue_with_folder(&self, account: &str) -> Result<SetupAnswer, Error> {
+        self.call("ContinueWithFolder", &(account,)).await
+    }
+
+    /// What syncing with the drive that replaced the account's means (DESIGN §5.4) (own).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_problem`]; `NotReplaced`.
+    pub async fn prepare_adopt_drive(&self, account: &str) -> Result<DriveAdoption, Error> {
+        self.call("PrepareAdoptDrive", &(account,)).await
+    }
+
+    /// Syncs the account's folder with the drive `drive_token` names, as a merge (DESIGN §5.4) (own).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_problem`]; `NotReplaced`, `UnknownCheck`.
+    pub async fn adopt_replaced_drive(
+        &self,
+        account: &str,
+        drive_token: &str,
+    ) -> Result<AdoptResult, Error> {
+        self.call("AdoptReplacedDrive", &(account, drive_token))
+            .await
+    }
+
+    /// The disk and the trash of the account's folder (DESIGN §5.3).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_status`]; `NoSyncRoot`.
+    pub async fn sync_root_status(&self, account: &str) -> Result<SyncRootStatus, Error> {
+        self.call("SyncRootStatus", &(account,)).await
+    }
+
+    /// What syncs right now (DESIGN §5.7).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_status`]; `NoSyncRoot`.
+    pub async fn sync_progress(&self, account: &str) -> Result<SyncProgress, Error> {
+        self.call("SyncProgress", &(account,)).await
+    }
+
+    /// At most `limit` of the things done, the newest first, before the entry `before` (0: from the
+    /// newest) (DESIGN §5.4).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_status`]; `NoSyncRoot`.
+    pub async fn activity(
+        &self,
+        account: &str,
+        before: Option<u64>,
+        limit: u32,
+    ) -> Result<ActivityPage, Error> {
+        self.call("Activity", &(account, before.unwrap_or_default(), limit))
+            .await
+    }
+
+    /// What does not sync, counted by group (DESIGN §10.5).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_status`]; `NoSyncRoot`.
+    pub async fn sync_issues(&self, account: &str) -> Result<SyncIssues, Error> {
+        self.call("SyncIssues", &(account,)).await
+    }
+
+    /// At most `limit` files of a group in a section, after the one named (empty: from the first)
+    /// (DESIGN §10.5) (own).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_problem`]; `NoSyncRoot`.
+    pub async fn sync_issue_items(
+        &self,
+        account: &str,
+        group: IssueGroup,
+        section: IssueSection,
+        after_id: Option<&str>,
+        limit: u32,
+    ) -> Result<IssuePage, Error> {
+        self.call(
+            "SyncIssueItems",
+            &(account, group, section, after_id.unwrap_or_default(), limit),
+        )
+        .await
+    }
+
+    /// Tries a group's files again in the next sync, never sooner than Microsoft allows (DESIGN
+    /// §10.5).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_status`]; `NoSyncRoot`.
+    pub async fn retry_sync_issues(&self, account: &str, group: IssueGroup) -> Result<(), Error> {
+        self.call("RetrySyncIssues", &(account, group)).await
+    }
+
+    /// The user has seen the news of a group (DESIGN §10.5) (own).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_problem`]; `NoSyncRoot`.
+    pub async fn dismiss_sync_issues(&self, account: &str, group: IssueGroup) -> Result<(), Error> {
+        self.call("DismissSyncIssues", &(account, group)).await
+    }
+
+    /// What waits for the user's decision, in the order to look at it; empty when nothing does (DESIGN
+    /// §6).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_status`]; `NoSyncRoot`.
+    pub async fn safety_stops(&self, account: &str) -> Result<Vec<SafetyStop>, Error> {
+        self.call("SafetyStops", &(account,)).await
+    }
+
+    /// At most `limit` files of a safety stop after the first `offset`, sorted by `name`, `folder` or
+    /// `size` (DESIGN §6) (own).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_problem`]; `NoSyncRoot`; `UnknownStop` when it is not there any more.
+    pub async fn safety_stop_files(
+        &self,
+        account: &str,
+        stop: &str,
+        offset: u32,
+        limit: u32,
+        sort: StopSort,
+    ) -> Result<StopFilePage, Error> {
+        self.call("SafetyStopFiles", &(account, stop, offset, limit, sort))
+            .await
+    }
+
+    /// Answers a safety stop, for exactly its files (DESIGN §6) (own).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_problem`]; `NoSyncRoot`.
+    pub async fn resolve_safety_stop(
+        &self,
+        account: &str,
+        stop: &str,
+        choice: StopChoice,
+    ) -> Result<StopAnswer, Error> {
+        self.call("ResolveSafetyStop", &(account, stop, choice))
+            .await
+    }
+
+    /// Stops syncing until `Resume`, over restarts too (DESIGN §5.4).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_status`]; `NoSyncRoot`.
+    pub async fn pause(&self, account: &str) -> Result<(), Error> {
+        self.call("Pause", &(account,)).await
+    }
+
+    /// Goes on syncing (DESIGN §5.4).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_status`]; `NoSyncRoot`.
+    pub async fn resume(&self, account: &str) -> Result<(), Error> {
+        self.call("Resume", &(account,)).await
+    }
+
+    /// Opens the account's folder in the file manager (DESIGN §5.8); `activation_token` may be empty.
+    /// .
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_status`]; `NoSyncRoot`.
+    pub async fn open_sync_root(
+        &self,
+        account: &str,
+        activation_token: Option<&str>,
+    ) -> Result<ShowResult, Error> {
+        self.call(
+            "OpenSyncRoot",
+            &(account, activation_token.unwrap_or_default()),
+        )
+        .await
+    }
+
+    /// Shows something in the account's folder, by its path in it, in the file manager; it is never
+    /// opened (DESIGN §5.8).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_status`]; `NoSyncRoot`.
+    pub async fn show_in_folder(
+        &self,
+        account: &str,
+        path: &str,
+        activation_token: Option<&str>,
+    ) -> Result<ShowResult, Error> {
+        self.call(
+            "ShowInFolder",
+            &(account, path, activation_token.unwrap_or_default()),
+        )
+        .await
     }
 
     /// Calls `method` of [`INTERFACE`]; never starts anything.

@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -e
+
+# After an upgrade the daemons that run are started again from the new file; the others stay as
+# they are. Written out here because debhelper does nothing for a user unit that is not enabled for
+# everybody, and deb-systemd-invoke's `restart` would also start the daemon of users who have it
+# stopped. $2 is the version upgraded from.
+# A policy-rc.d that answers 101 forbids it, as for every service (deb-systemd-invoke asks it too).
+policy=0
+if command -v policy-rc.d >/dev/null; then
+    policy-rc.d my-drived.service restart || policy=$?
+fi
+if [ "$1" = configure ] && [ -n "$2" ] && [ -d /run/systemd/system ] && [ "$policy" != 101 ]; then
+    managers="$(systemctl --no-legend --plain list-units 'user@*.service' \
+        | sed -n 's/^ *user@\([0-9][0-9]*\)\.service.*/\1/p')"
+    for uid in $managers; do
+        systemctl --quiet --user --machine="$uid@" daemon-reload || true
+        systemctl --quiet --user --machine="$uid@" try-restart my-drived.service || true
+    done
+fi
+
+#DEBHELPER#

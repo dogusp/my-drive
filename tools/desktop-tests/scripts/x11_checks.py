@@ -25,7 +25,9 @@ window (`QT_QPA_PLATFORM=xcb`) and checks, over the X protocol:
    un-maximised. On X11 Qt can report the maximised size before the state, the order the
    window's tracker has to see through;
 4. the owner check: the same program holding the name from another user namespace, as from a
-   container, is sent nothing, and the start opens its own window.
+   container, is sent nothing, and the start opens its own window;
+5. the account screens (DESIGN §15) with key events sent through XTEST, against the daemon with
+   made-up accounts: a failed and a good sign-in, Settings, and signing out.
 
 Exit status: 0 every check passed, 1 a check failed, 2 the harness itself could not run.
 """
@@ -44,11 +46,15 @@ import time
 import traceback
 from pathlib import Path
 
-from Xlib import X, Xatom, display, error, protocol
+from Xlib import X, XK, Xatom, display, error, protocol
+from Xlib.ext import xtest
 
 DISPLAY = ":1"
 SCREEN = (1280, 800)
 WINDOW = "/opt/my-drive/bin/my-drive"
+FAKE_DAEMON = "/opt/my-drive/bin/fake_daemon"
+# A debug build accepts a daemon systemd does not vouch for with this set to 1.
+DEVELOPMENT_VARIABLE = "MY_DRIVE_DEV_UNCHECKED_DAEMON"
 OUT = Path("/out/x11")
 STATE = Path.home() / ".local/state"
 TIMEOUT = 30.0
@@ -551,6 +557,90 @@ def size_memory(session: Session) -> None:
           text.strip().replace("\n", "; "))
 
 
+def press(session: Session, *chords: str) -> None:
+    """Types chords ("tab", "ctrl+comma") through XTEST, as a keyboard would."""
+    names = {"tab": XK.XK_Tab, "enter": XK.XK_Return, "escape": XK.XK_Escape,
+             "ctrl": XK.XK_Control_L, "comma": XK.XK_comma, "f6": XK.XK_F6}
+    for chord in chords:
+        codes = [session.x.keysym_to_keycode(names[name]) for name in chord.split("+")]
+        for code in codes:
+            xtest.fake_input(session.x, X.KeyPress, code)
+        for code in reversed(codes):
+            xtest.fake_input(session.x, X.KeyRelease, code)
+        session.x.sync()
+        time.sleep(0.2)
+
+
+def accounts(session: Session) -> None:
+    """DESIGN §15 on X11, with the keyboard only and the fake daemon: an account added, an error,
+    signed out."""
+    # The real daemon, started by the windows before, holds the name.
+    subprocess.run(["pkill", "-x", "my-drived"], check=False)
+    # Without the zombies: nobody in this container waits for a process whose parent has left.
+    wait_for(lambda: subprocess.run(["pgrep", "-x", "-r", "D,R,S,T", "my-drived"], check=False,
+                                    stdout=subprocess.DEVNULL).returncode != 0,
+             "the real daemon to stop")
+    os.environ[DEVELOPMENT_VARIABLE] = "1"
+    fake = subprocess.Popen([FAKE_DAEMON, WINDOW], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True)
+
+    def ask(line: str) -> str:
+        fake.stdin.write(line + "\n")
+        fake.stdin.flush()
+        return fake.stdout.readline().strip()
+
+    def view(page: str) -> None:
+        wait_for(lambda: f", {page}," in ask("view"), f"the window to show {page}", timeout=10)
+
+    def called(what: str, call: str, *chords: str) -> None:
+        before = ask("calls").count(call)
+        press(session, *chords)
+        try:
+            wait_for(lambda: ask("calls").count(call) > before, call, timeout=10)
+        except CheckFailed:
+            pass
+        check(what, ask("calls").count(call) > before, call)
+
+    (STATE / "my-drive" / "window.toml").unlink(missing_ok=True)
+    try:
+        check("the fake daemon runs", fake.stdout.readline().strip() == "ready")
+        window, managed = started(session)
+        view("Welcome")
+        wait_for(lambda: session.active() == managed.id, "the window to be active")
+        time.sleep(1)
+        session.screenshot(managed, "accounts-welcome.ppm")
+        press(session, "enter")
+        view("AddAccount")
+        time.sleep(0.5)
+        ask("sign-in offline")
+        called("Enter starts a sign-in", "BeginSignIn(onedrive", "enter")
+        time.sleep(1)
+        session.screenshot(managed, "accounts-sign-in-offline.ppm")
+        ask("sign-in ok")
+        called("Enter tries again", "BeginSignIn(onedrive", "enter")
+        view("Account")
+        time.sleep(1)
+        session.screenshot(managed, "accounts-account.ppm")
+        press(session, "ctrl+comma")
+        view("Settings")
+        time.sleep(0.5)
+        press(session, "tab", "tab", "tab", "enter")
+        time.sleep(1)
+        session.screenshot(managed, "accounts-sign-out.ppm")
+        called("Tab and Enter sign out", "SignOut(", "tab", "enter")
+        view("Welcome")
+        check("the last account signed out shows the welcome page", True, ask("view"))
+        closed(session, window, managed)
+        window.stop()
+    finally:
+        del os.environ[DEVELOPMENT_VARIABLE]
+        fake.stdin.close()
+        try:
+            fake.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            fake.kill()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.parse_args()  # takes no options: anything else is a wrong command line (exit 2)
@@ -575,7 +665,8 @@ def main() -> int:
         messages = StartupMessages()
         for scenario in (lambda: startup_and_single_instance(session, messages),
                          lambda: size_memory(session),
-                         lambda: owner_in_a_container(session)):
+                         lambda: owner_in_a_container(session),
+                         lambda: accounts(session)):
             try:
                 scenario()
             except CheckFailed as failure:

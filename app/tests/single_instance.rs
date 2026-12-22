@@ -3,7 +3,9 @@
 //! `org.freedesktop.Application`; a second start hands its launch ids over and exits 0, and
 //! several at once leave exactly one window; an owner of the name that is not this program gets
 //! nothing, and one that does not answer does not keep a start from opening its own window; a
-//! signal closes the window the normal way, and a start while it closes ends with a window. Also:
+//! signal closes the window the normal way, or ends it when its Qt thread hangs; a start while
+//! it closes ends with a window that holds the application id, and so do several; and a program
+//! that floods the window with requests shows it a few times a second at most. Also:
 //! the size the window opens with is the remembered one, fitted to the screen. What a start
 //! passes on and what an owner that is closing answers are tested in-process
 //! (`single_instance`'s unit tests), where the owner can be made to misbehave.
@@ -14,9 +16,13 @@
     reason = "integration tests: a panic is how a test fails"
 )]
 
+#[path = "support/stall.rs"]
+mod stall;
+
 use std::{
     collections::HashMap,
     io::{BufRead as _, BufReader},
+    os::unix::process::ExitStatusExt as _,
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, mpsc},
@@ -27,13 +33,25 @@ use futures_util::StreamExt as _;
 use my_drive::{
     APP_ID,
     launch::{ACTIVATION_TOKEN_KEY, LIMIT, STARTUP_ID_KEY},
-    single_instance::{INTERFACE, OBJECT_PATH},
+    signals::PATIENCE,
+    single_instance::{INTERFACE, LOG_SPACING, OBJECT_PATH, SHOW_BURST, SHOW_SPACING},
 };
 use my_drive_test_bus::{TestBus, wait_for_owner};
 use zbus::{Connection, OwnedVariant, Variant, fdo, interface};
 
 /// How long a window may take to start or to say something.
 const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The windows of this test program that run now, for [`give_up`].
+static RUNNING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Fails the test that waited in vain, saying `why`, after saving what every running window and
+/// this program itself were doing ([`stall`]).
+fn give_up(why: &str) -> ! {
+    let mut pids = RUNNING.lock().unwrap().clone();
+    pids.push(std::process::id());
+    panic!("{}", stall::save(why, &pids));
+}
 
 /// A window program, its log read line by line.
 struct Window {
@@ -60,7 +78,13 @@ impl Window {
         for (name, value) in environment {
             command.env(name, value);
         }
+        Self::run(command)
+    }
+
+    /// Starts `command` and reads its log.
+    fn run(mut command: Command) -> Self {
         let mut child = command.spawn().unwrap();
+        RUNNING.lock().unwrap().push(child.id());
         let stderr = child.stderr.take().unwrap();
         let (sender, lines) = mpsc::channel();
         std::thread::spawn(move || {
@@ -92,7 +116,10 @@ impl Window {
                         return line;
                     }
                 }
-                Err(error) => panic!("no line with {text:?} ({error}): {:#?}", self.seen),
+                Err(error) => give_up(&format!(
+                    "no line with {text:?} ({error}): {:#?}",
+                    self.seen
+                )),
             }
         }
     }
@@ -107,11 +134,9 @@ impl Window {
                 }
                 return status;
             }
-            assert!(
-                Instant::now() < deadline,
-                "the program did not exit: {:#?}",
-                self.seen
-            );
+            if Instant::now() >= deadline {
+                give_up(&format!("the program did not exit: {:#?}", self.seen));
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -149,6 +174,10 @@ impl Drop for Window {
     fn drop(&mut self) {
         let _ = rustix::process::kill_process(self.pid(), rustix::process::Signal::CONT);
         let _ = self.child.kill();
+        RUNNING
+            .lock()
+            .unwrap()
+            .retain(|pid| *pid != self.child.id());
         let _ = self.child.wait();
     }
 }
@@ -371,7 +400,9 @@ async fn several_starts_at_once_leave_one_window() {
     let mut exited = 0;
     let mut primary = None;
     while exited + usize::from(primary.is_some()) < STARTS {
-        assert!(Instant::now() < deadline, "the starts did not settle");
+        if Instant::now() >= deadline {
+            give_up("the starts did not settle");
+        }
         for (index, start) in starts.iter_mut().enumerate() {
             start.drain(Duration::from_millis(20));
             if start.said("the window holds its application id") && primary.is_none() {
@@ -561,11 +592,33 @@ async fn refusals_of_a_closing_window() -> usize {
     results.len() - accepted
 }
 
+/// How many times the tests of starts while a window closes go through their delays: once, or
+/// `MY_DRIVE_CLOSING_ROUNDS` times, to measure how often a race is lost.
+fn closing_rounds() -> usize {
+    std::env::var("MY_DRIVE_CLOSING_ROUNDS").map_or(1, |rounds| rounds.parse().unwrap())
+}
+
+/// How long after the signal that closes a window the next starts come, in milliseconds.
+const CLOSING_DELAYS: [u64; 6] = [0, 1, 2, 5, 10, 20];
+
+/// The process that holds the application id.
+async fn holder(client: &Connection) -> u32 {
+    let owner = wait_for_owner(client, APP_ID, TIMEOUT).await.unwrap();
+    fdo::DBusProxy::new(client)
+        .await
+        .unwrap()
+        .get_connection_unix_process_id(owner.into())
+        .await
+        .unwrap()
+}
+
 /// A start while the window closes ends with a window: either the closing window showed itself
-/// for it before the quit (it asked first), or it opens its own.
+/// for it before the quit (it asked first), or it opens its own, and that one holds the
+/// application id: a window without it would let every later start open yet another.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_while_the_window_closes_ends_with_a_window() {
-    for delay in [0_u64, 1, 2, 5, 10, 20] {
+    let (mut opened, mut handed_over, mut nameless) = (0, 0, Vec::new());
+    for delay in CLOSING_DELAYS.repeat(closing_rounds()) {
         let bus = TestBus::builder().start_or_fail();
         let state = tempfile::tempdir().unwrap();
         let mut first = Window::start(&bus, state.path(), &[]);
@@ -578,6 +631,13 @@ async fn a_start_while_the_window_closes_ends_with_a_window() {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             if second.said("window started") {
+                opened += 1;
+                if second.said("the window holds its application id") {
+                    let client = bus.connect().await.unwrap();
+                    assert_eq!(holder(&client).await, second.child.id());
+                } else {
+                    nameless.push((delay, std::mem::take(&mut second.seen)));
+                }
                 break;
             }
             if let Some(status) = second.child.try_wait().unwrap() {
@@ -593,12 +653,239 @@ async fn a_start_while_the_window_closes_ends_with_a_window() {
                     "{delay} ms: handed over to a window that never showed: {:#?}",
                     first.seen
                 );
+                handed_over += 1;
                 break;
             }
-            assert!(Instant::now() < deadline, "{:#?}", second.seen);
+            if Instant::now() >= deadline {
+                give_up(&format!(
+                    "{delay} ms: the second start neither opened nor exited: {:#?}",
+                    second.seen
+                ));
+            }
             second.drain(Duration::from_millis(50));
         }
     }
+    println!(
+        "{opened} opened a window, {} of them without the application id; {handed_over} handed over",
+        nameless.len()
+    );
+    assert!(nameless.is_empty(), "{nameless:#?}");
+}
+
+/// Several starts while the window closes: all of them wait for the application id, one gets
+/// it, and the others hand over to that one. Exactly one window is left.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_starts_while_the_window_closes_leave_one_window() {
+    const STARTS: usize = 3;
+    for delay in CLOSING_DELAYS.repeat(closing_rounds()) {
+        let bus = TestBus::builder().start_or_fail();
+        let state = tempfile::tempdir().unwrap();
+        let mut first = Window::start(&bus, state.path(), &[]);
+        first.until("window started");
+        first.signal(rustix::process::Signal::TERM);
+        std::thread::sleep(Duration::from_millis(delay));
+        let mut starts: Vec<Window> = (0..STARTS)
+            .map(|_| Window::start(&bus, state.path(), &[]))
+            .collect();
+        assert!(first.exit().success());
+        let deadline = Instant::now() + TIMEOUT;
+        let running = loop {
+            let mut running = Vec::new();
+            let mut settled = true;
+            for (index, start) in starts.iter_mut().enumerate() {
+                start.drain(Duration::from_millis(20));
+                if let Some(status) = start.child.try_wait().unwrap() {
+                    assert!(status.success(), "{status:?}");
+                } else {
+                    running.push(index);
+                    settled &= start.said("window started");
+                }
+            }
+            if settled {
+                break running;
+            }
+            if Instant::now() >= deadline {
+                give_up(&format!("{delay} ms: the starts did not settle"));
+            }
+        };
+        let logs: Vec<_> = starts.iter().map(|start| &start.seen).collect();
+        // None at all only when every start asked before the quit, and was shown.
+        if running.is_empty() {
+            assert!(
+                first.said("shown for another start"),
+                "{delay} ms: {logs:#?}"
+            );
+            continue;
+        }
+        assert_eq!(running.len(), 1, "{delay} ms: {logs:#?}");
+        let client = bus.connect().await.unwrap();
+        assert_eq!(
+            holder(&client).await,
+            starts[running[0]].child.id(),
+            "{delay} ms: {logs:#?}"
+        );
+    }
+}
+
+/// `Activate` on the window with `token`.
+async fn activate(client: &Connection, token: &str) {
+    let mut data: HashMap<&str, Variant<'_>> = HashMap::new();
+    data.insert(ACTIVATION_TOKEN_KEY, Variant::from(token));
+    client
+        .call_method(
+            Some(APP_ID),
+            OBJECT_PATH,
+            Some(INTERFACE),
+            "Activate",
+            &(data,),
+        )
+        .await
+        .unwrap();
+}
+
+/// A program that asks the window to show itself in a loop, each time with another made-up
+/// token, shows it a few times and then at the limit's pace; one that sends ids that are not
+/// even usable writes one warning, not one per request. The window's own lines about both are
+/// spaced out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flood_of_made_up_ids_neither_raises_the_window_nor_fills_the_log() {
+    let bus = TestBus::builder().start_or_fail();
+    let state = tempfile::tempdir().unwrap();
+    let mut window = Window::start(&bus, state.path(), &[]);
+    window.until("window started");
+    let client = bus.connect().await.unwrap();
+    wait_for_owner(&client, APP_ID, TIMEOUT).await.unwrap();
+    let times = |length: Duration, each: Duration| {
+        usize::try_from(length.as_millis() / each.as_millis()).unwrap()
+    };
+
+    let started = Instant::now();
+    let mut asked = 0;
+    while started.elapsed() < Duration::from_secs(3) {
+        activate(&client, &format!("junk{asked}")).await;
+        asked += 1;
+    }
+    let took = started.elapsed();
+    window.drain(Duration::from_millis(300));
+    let shown = window.count("shown for another start");
+    let most = usize::try_from(SHOW_BURST).unwrap() + times(took, SHOW_SPACING) + 1;
+    assert!(shown <= most, "shown {shown} times in {took:?}");
+    assert!(shown > usize::try_from(SHOW_BURST).unwrap(), "{shown}");
+
+    for _ in 0..500 {
+        activate(&client, "caf\u{e9}").await;
+    }
+    window.drain(Duration::from_millis(500));
+    let most = 1 + times(started.elapsed(), LOG_SPACING);
+    let at = |level: &str, text: &str| {
+        window
+            .seen
+            .iter()
+            .filter(|line| line.contains(&format!("{level} ")) && line.contains(text))
+            .count()
+    };
+    assert_eq!(window.count("dropped a launch id"), 500);
+    assert!(at("WARN", "dropped a launch id") <= most);
+    assert!(at("INFO", "shown for another start") <= most);
+    assert!(at("INFO", "another start asked") <= most);
+}
+
+/// Stops the main thread of `window`, the Qt thread, and only that one, as a hang does; it
+/// stays stopped as long as the calling thread lives.
+#[allow(
+    unsafe_code,
+    reason = "stopping one thread of another process takes ptrace, which no crate here wraps"
+)]
+fn hang_qt_thread(window: &Window) {
+    const SEIZE: std::ffi::c_uint = 0x4206;
+    const INTERRUPT: std::ffi::c_uint = 0x4207;
+    unsafe extern "C" {
+        fn ptrace(request: std::ffi::c_uint, ...) -> std::ffi::c_long;
+    }
+    let pid = window.pid();
+    for request in [SEIZE, INTERRUPT] {
+        let none = std::ptr::null_mut::<std::ffi::c_void>();
+        // SAFETY: C's `ptrace` with its four arguments; neither request reads or writes memory
+        // of this process or the window's.
+        let result = unsafe { ptrace(request, pid.as_raw_nonzero().get(), none, none) };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    }
+    // The stop is reported once; taken here, or the next wait would read it as the exit.
+    let (_, status) = rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty())
+        .unwrap()
+        .unwrap();
+    assert!(status.stopped(), "{status:?}");
+}
+
+/// A window whose Qt thread hangs cannot close: signals leave it its time, and one after that
+/// ends it, as the signal does by default. The thread is stopped wherever it is, at times while
+/// it writes a line and so holds the log: what the log says about the signals is not asserted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_that_hangs_is_ended_by_a_later_signal() {
+    let bus = TestBus::builder().start_or_fail();
+    for signal in [rustix::process::Signal::TERM, rustix::process::Signal::INT] {
+        let state = tempfile::tempdir().unwrap();
+        let mut window = Window::start(&bus, state.path(), &[]);
+        // `main` catches the signals before it says so.
+        window.until("window started");
+        hang_qt_thread(&window);
+        let first = Instant::now();
+        let deadline = first + TIMEOUT;
+        let status = loop {
+            window.signal(signal);
+            window.drain(Duration::from_millis(300));
+            if let Some(status) = window.child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                give_up(&format!(
+                    "{signal:?} never ended the window: {:#?}",
+                    window.seen
+                ));
+            }
+        };
+        assert!(first.elapsed() >= PATIENCE, "{:?}", first.elapsed());
+        assert_eq!(status.signal(), Some(signal.as_raw()), "{status:?}");
+    }
+}
+
+/// What a test saves before it gives up on a program: every thread's name, state and wait, and
+/// the machine's pressure, in the text and in the file it names.
+#[test]
+fn giving_up_on_a_program_saves_what_its_threads_wait_for() {
+    let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+    let pid = child.id();
+    // Until the child runs `sleep`, its thread still has this test's name.
+    let deadline = Instant::now() + TIMEOUT;
+    while std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .unwrap()
+        .trim()
+        != "sleep"
+    {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let text = stall::save("a test of the saving itself", &[pid]);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(text.starts_with("a test of the saving itself"), "{text}");
+    for reading in ["== at once", "== a second later"] {
+        assert!(text.contains(reading), "{text}");
+    }
+    assert_eq!(
+        text.matches(&format!("/proc/{pid}/task/{pid}: sleep"))
+            .count(),
+        2,
+        "{text}"
+    );
+    for name in ["wchan", "stat", "syscall"] {
+        assert_eq!(text.matches(&format!("  {name}: ")).count(), 2, "{text}");
+    }
+    assert!(text.contains("/proc/pressure"), "{text}");
+    let file = text.lines().last().unwrap().strip_prefix("== saved to ");
+    let saved = std::fs::read_to_string(file.unwrap()).unwrap();
+    assert!(text.starts_with(&saved));
+    std::fs::remove_file(file.unwrap()).unwrap();
 }
 
 /// Without a session bus the window opens anyway (its link then shows the No session bus page).
@@ -619,21 +906,7 @@ fn without_a_bus_the_window_opens_alone() {
         .env_remove("JOURNAL_STREAM")
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let (sender, lines) = mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if sender.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    let mut window = Window {
-        child,
-        lines,
-        seen: Vec::new(),
-    };
+    let mut window = Window::run(command);
     let alone = window.until("opening a window of this start's own");
     assert!(alone.contains("cannot be reached"), "{alone}");
     window.until("window started");

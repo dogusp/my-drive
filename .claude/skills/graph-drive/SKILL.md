@@ -92,7 +92,11 @@ caller as `Throttled`, never slept on.
   address. `Later` (locked, full): keep it. Every non-empty file; `upload_small` (up to 250 MB) only for
   empty files and after `NoSession`. A part answered `416` ends the session; never go on from where
   such a server says it stands. No `Authorization` to the address, which is a secret and goes to
-  Microsoft's hosts only. SharePoint's addresses need a token of their own from 2027-04-01 (ROADMAP).
+  Microsoft's hosts only. The one exception: a work drive's `*.sharepoint.com` address without
+  `tempauth`, or after its `401`, gets that host's own token (`src/sharepoint.rs`, `Graph::session_key`;
+  `MyFiles.Write`, from the same refresh token, in memory only). Never Graph's token, never another host.
+  `Error::UploadPermission` never ends the session. Every request to a session goes through
+  `ask_session`, but the one that makes the file. Tests: `tests/sharepoint.rs`.
 - The request that makes a file goes out through `http::send_once`, right after a look at the item and
   with the queue's permit held since before it. Never put a wait or a retry between the two. A rename's
   `PATCH` (`write_once`) follows the same rule after its look at the name. Work

@@ -29,20 +29,52 @@ const URI: &str = "io.github.dogusp.MyDrive";
 const QML: &[&str] = &[
     "qml/App.qml",
     "qml/Main.qml",
+    "qml/Controls/ActionButton.qml",
+    "qml/Controls/Avatar.qml",
     "qml/Controls/Button.qml",
     "qml/Controls/Card.qml",
+    "qml/Controls/DetailsBox.qml",
+    "qml/Controls/Dialog.qml",
+    "qml/Controls/Expander.qml",
     "qml/Controls/FocusRing.qml",
     "qml/Controls/Icon.qml",
+    "qml/Controls/IconButton.qml",
     "qml/Controls/Label.qml",
+    "qml/Controls/LinkButton.qml",
+    "qml/Controls/ProgressBar.qml",
+    "qml/Controls/ScrollArea.qml",
+    "qml/Controls/ScrollBar.qml",
+    "qml/Controls/Shadow.qml",
+    "qml/Controls/SidebarAction.qml",
+    "qml/Controls/SidebarRow.qml",
     "qml/Controls/Spinner.qml",
     "qml/Controls/StatusCircle.qml",
+    "qml/Controls/TabBar.qml",
+    "qml/Controls/TextField.qml",
+    "qml/Controls/Toast.qml",
+    "qml/Controls/ToolTip.qml",
+    "qml/Pages/AboutTab.qml",
+    "qml/Pages/AccountCard.qml",
+    "qml/Pages/AccountCards.qml",
+    "qml/Pages/AccountDialog.qml",
+    "qml/Pages/AccountPage.qml",
+    "qml/Pages/AccountsUnavailablePage.qml",
     "qml/Pages/ConnectingPage.qml",
+    "qml/Pages/DetailsSection.qml",
+    "qml/Pages/EntraSettings.qml",
     "qml/Pages/NoBusPage.qml",
     "qml/Pages/NotAnsweringPage.qml",
     "qml/Pages/NotOurServicePage.qml",
-    "qml/Pages/RunningPage.qml",
+    "qml/Pages/SettingsPage.qml",
+    "qml/Pages/ShortcutList.qml",
+    "qml/Pages/Sidebar.qml",
+    "qml/Pages/SignInContent.qml",
+    "qml/Pages/SignInPage.qml",
     "qml/Pages/StatusPage.qml",
     "qml/Pages/StoppedPage.qml",
+    "qml/Pages/StorageContent.qml",
+    "qml/Pages/WelcomePage.qml",
+    "qml/Pages/Workspace.qml",
 ];
 
 /// Singletons of the module.
@@ -53,12 +85,15 @@ const RESOURCES: &[&str] = &[
     "resources/fonts/Inter-Regular.ttf",
     "resources/fonts/Inter-SemiBold.ttf",
     "resources/fonts/Inter-Bold.ttf",
+    "resources/images/app-icon.png",
 ];
 
 /// The Rust files that hold cxx-qt or cxx bridges.
 const BRIDGES: &[&str] = &[
+    "src/bridge/accounts.rs",
     "src/bridge/appearance.rs",
     "src/bridge/daemon_status.rs",
+    "src/bridge/desktop.rs",
     "src/bridge/disk_caches.rs",
     "src/bridge/icon_set.rs",
     "src/bridge/network_guard.rs",
@@ -69,9 +104,11 @@ const BRIDGES: &[&str] = &[
 ];
 
 /// Hand-written C++: the network guard (ARCHITECTURE §10), Qt's messages in the log
-/// (ARCHITECTURE §12), Qt's disk caches turned off, the window system's part of single instance
-/// and of the remembered size (DESIGN §4.1), and the unit tests' maker of `QObject`s.
+/// (ARCHITECTURE §12), Qt's disk caches turned off, the clipboard and the clock, the window
+/// system's part of single instance and of the remembered size (DESIGN §4.1), and the unit tests'
+/// maker of `QObject`s.
 const CPP: &[&str] = &[
+    "cpp/desktop.cpp",
     "cpp/disk_caches.cpp",
     "cpp/network_guard.cpp",
     "cpp/qt_messages.cpp",
@@ -183,6 +220,7 @@ fn wayland_protocols(out: &Path) {
 }
 
 fn main() {
+    println!("cargo::rerun-if-changed=cpp/desktop.h");
     println!("cargo::rerun-if-changed=cpp/disk_caches.h");
     println!("cargo::rerun-if-changed=cpp/network_guard.h");
     println!("cargo::rerun-if-changed=cpp/qt_messages.h");

@@ -13,6 +13,8 @@
 #              tie them to each other and to the code checked to agree; and shellcheck on every
 #              `run:` script of the workflows (.github/scripts/shellcheck_workflows.py), because
 #              actionlint skips the steps that run under the build jobs' `setpriv` shell.
+# - packages:  the .rpm, .deb and Flatpak packages, built, checked and installed in containers of
+#              their own distributions (packages.yml, packaging/run.sh). Nothing is published.
 # - hooks:     the tests of the Claude Code hooks in .claude/hooks (they run code on the
 #              machine of whoever opens the repository, so they are tested like code).
 #
@@ -22,8 +24,6 @@
 # without it, so both jobs install it; the Secret Service tests (crates/secrets) do the same with
 # GNOME Keyring, so both jobs install `gnome-keyring` too (Debian 13 ships 48.0, Fedora 45 ships
 # 51.1: both sides of the 51.0 fix for dismissed prompts, see crates/secrets/src/store.rs).
-#
-# The Flatpak build joins this workflow together with its manifest (packaging/flatpak, M6/R1).
 #
 # Every third-party action is pinned to a full commit SHA, its version in a comment; Dependabot
 # (.github/dependabot.yml) proposes updates. Tools downloaded by a step are pinned by version and
@@ -92,6 +92,8 @@ jobs:
             libwayland-dev libwayland-bin libxcb1-dev \
             qml6-module-qtquick qml6-module-qtquick-controls \
             qml6-module-qtquick-templates qml6-module-qtquick-window \
+            qml6-module-qtquick-effects qml6-module-qtquick-layouts \
+            qml6-module-qtquick-shapes \
             qml6-module-qtqml-workerscript
           useradd --create-home --user-group ci
 
@@ -421,9 +423,9 @@ jobs:
       # documents; and a real renderer draws each one at the hicolor sizes.
       - name: Icons
         run: |
-          xmllint --noout packaging/icons/*.svg
+          xmllint --noout packaging/icons/*.svg crates/desktop/icons/*.svg
           if grep -n -i -E 'href|<image|data:|<script|<foreignObject|@import|url\([^#]|[[:space:]]on[a-z]+[[:space:]]*=' \
-              packaging/icons/*.svg; then
+              packaging/icons/*.svg crates/desktop/icons/*.svg; then
             echo "::error::an icon references or embeds content, or carries a script"
             exit 1
           fi
@@ -437,9 +439,12 @@ jobs:
           }
           view_box packaging/icons/io.github.dogusp.MyDrive.svg "0 0 128 128"
           view_box packaging/icons/io.github.dogusp.MyDrive-symbolic.svg "0 0 16 16"
+          for icon in crates/desktop/icons/*.svg; do
+            view_box "$icon" "0 0 16 16"
+          done
           out="$(mktemp -d)"
           for size in 16 22 24 32 48 64 128 256; do
-            for icon in packaging/icons/*.svg; do
+            for icon in packaging/icons/*.svg crates/desktop/icons/*.svg; do
               png="$out/$(basename "$icon" .svg)-$size.png"
               rsvg-convert --width "$size" --height "$size" --output "$png" "$icon"
               test -s "$png"
@@ -567,6 +572,13 @@ jobs:
       # fails the step until the checker is taught it.
       - name: Shellcheck every workflow script
         run: python3 -I .github/scripts/shellcheck_workflows.py
+
+      - name: Shellcheck the packaging scripts
+        run: shellcheck packaging/*.sh packaging/containers/*.sh packaging/debian/*.{postinst,prerm,postrm}
+
+  packages:
+    name: Packages
+    uses: ./.github/workflows/packages.yml
 
   hooks:
     name: Claude Code hooks

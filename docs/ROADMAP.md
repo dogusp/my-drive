@@ -177,29 +177,33 @@ review the same day; its findings are fixed, each with a test. **Still to do:** 
 address and its `UploadRecord` in the state database; the base's two contents for a file the service
 altered.
 
-**M4, a job of its own: a SharePoint token for uploads, before 1 April 2027** (recorded 2026-12-22).
-- **What Microsoft demands**
-  ([announcement of 2026-10-08](https://devblogs.microsoft.com/microsoft365dev/pre-authenticated-tempauth-urls-are-retiring-move-to-microsoft-entra-id-tokens-before-april-1-2027/)):
-  from that day SharePoint removes `tempauth` from the addresses Graph returns. `createUploadSession`
-  then gives a plain SharePoint address, and every part needs `Authorization: Bearer` with an Entra
-  token for the address's host (`https://{tenant}.sharepoint.com`), next to the Graph token. The app
-  registration needs the SharePoint permissions equal to its Graph ones. The page names OneDrive and
-  SharePoint Online; whether personal drives change too it does not say.
-- **No way around it through Graph addresses:** a tenant setting will offer those for some calls, but
-  only a SharePoint administrator can switch it on
-  ([Set-SPOTenantPreAuthSettings](https://learn.microsoft.com/powershell/module/microsoft.online.sharepoint.powershell/set-spotenantpreauthsettings)),
-  and the announcement's own example for upload sessions uses the SharePoint token.
-- **The permission:** the delegated SharePoint permission `MyFiles.Write`. Microsoft's
+**M4, a job of its own: a SharePoint token for uploads, before 1 April 2027** (built in
+`crates/onedrive` 2026-12-22, waiting for live tests and for the owner's step below; ARCHITECTURE §5, "A
+token for SharePoint's upload addresses"). Until both are done, an organisation whose addresses carry no
+`tempauth` gets files up to 250 MB only; larger ones are an error that says why.
+- **What the owner does:** in the Entra admin centre, App registrations, my-drive, API permissions, Add a
+  permission, SharePoint, Delegated permissions, `MyFiles.Write`, Add. Note what the column "Admin consent
+  required" says for it. Nothing else, and nobody who is signed in notices: a registration only lists
+  what may be asked for.
+- **What works then without a change in the code:** organisations whose administrator approves
+  my-drive for everyone; its uploads get their token from the sign-in they have.
+- **What then changes in the code:** somebody has to ask the user, which only a page of Microsoft's can. The
+  sign-in gets one more scope, `https://{host}/MyFiles.Write`, for work and school accounts only. A first
+  sign-in knows neither the kind of account nor the host, so it is a second step: after
+  `upload_consent_missing` the core offers it, with the host from the drive's `webUrl`, as a sign-in as the
+  same account (`/authorize` takes scopes of several resources; the code is exchanged for Graph's as
+  now). With it come the texts for the four `upload_…` codes in DESIGN. When the column says "Yes",
+  users cannot agree themselves, and the step is the administrator's approval page instead.
+- **People with a client id of their own** add the same permission to their registration.
+- **Not verified,** no page of Microsoft's says it: that upload sessions accept `MyFiles.Write` (the
   [file picker page](https://learn.microsoft.com/onedrive/developer/controls/file-pickers/) lists it for
-  writing to a user's OneDrive; that upload sessions accept it is **not verified**.
-- **An administrator's approval:** **not verified.** We found no page of Microsoft's that says whether
-  a user may consent to `MyFiles.Write`; an organisation can require approval for any permission.
-- **What the owner has to do:** in the app registration, add API permission, SharePoint, delegated,
-  `MyFiles.Write`. The portal's "Admin consent required" column answers the point above.
-- **For us:** a second access token per account from the same refresh token (not verified that this
-  works without a new sign-in), sent to the session's checked SharePoint host only; the rule "no token
-  to an upload address" then changes for `sharepoint.com` alone. An administrator can already switch
-  the old addresses off, so a tenant can show the new behaviour before the date.
+  writing to a user's OneDrive; sites may want `AllSites.Write`); whether it needs an administrator;
+  whether personal drives change too (the announcement does not name them; they get no token); and, by
+  running it, that one refresh token serves both resources (one page says so, the
+  [code flow's](https://learn.microsoft.com/entra/identity-platform/v2-oauth2-auth-code-flow) table asks for
+  a subset of the first request's scopes). The
+  live test `live_an_upload_address_without_tempauth_opens_with_sharepoints_token` answers the first and the last with
+  today's service, by taking `tempauth` out of an address.
 
 **M3, begun: the user's files** (2026-12-22, waiting for live tests with the engine; ARCHITECTURE §6,
 "The user's files"): `crates/local` checks a sync root, scans it, and writes, moves and trashes in it, each
@@ -210,8 +214,22 @@ moving a sync root, and the Trash portal for the Flatpak.
 
 The watcher for M4 is built (2026-12-22; ARCHITECTURE §6, "Watching the local side"): `crates/watch`
 tells the engine where to look again. Tested with scenarios, property tests on a real folder, a real
-queue overflow, limits and lost permissions simulated, and real mounts in a user namespace. Not
-used by the engine yet; its live tests come with the engine's.
+queue overflow, limits and lost permissions simulated, and real mounts in a user namespace. The
+engine uses it to know when to look; its live tests come with the engine's.
+
+**M3 and M4, begun: the planner** (2026-12-22, waiting for live tests with the engine; ARCHITECTURE §6,
+"The plan"): `crates/sync` compares the three trees and gives the steps, the checks each makes right
+before it acts, the questions, the safety stops and the reports. A table of cases and a simulation with
+crashes and stale observations test it. **Still to do:** the steps
+that change the drive (M4, in the engine); less memory for the trees, 440 to 680 MiB at 500,000 items.
+
+**M3, begun: the engine** (2026-12-22, waiting for live tests; ARCHITECTURE §6, "The engine"):
+`crates/engine` runs the plans of one root, download only: cycles on a thread of its own, recovery,
+resumed downloads, waiting, issues, safety stops, and one value with everything there is to show.
+Tested on a real folder and a real database, with a crash, a failure and a refusal at every step, with
+random courses on both sides, and over HTTP against the fake Graph. **Still to do:** the daemon has to
+host it (`crates/core`: the feed takes `Database::feed_turn`); for M4 the steps that change the drive, a base made while only downloading merged
+afresh, and scans of the reported folders alone.
 
 **Recorded for M3 and M4** (ARCHITECTURE §5 and §6): plan only against a settled tree and act on an
 absence only when `fate` says `Gone`, and look at everything the base has in a folder before it goes
@@ -287,6 +305,16 @@ changed, once"). They are closed together before the first release.
   successor never gives it; answer `TimedOut` when the owner changed (`portal.rs`).
 - **Back-off of the tray and the network** (2026-12-22) is not reset for a new owner of the name, so its
   second try can take up to 5 minutes (`tray/mod.rs`, `network.rs`).
+- **The window's account screens** (2026-12-22, `app/`):
+  - "my-drive" can break at its hyphen in titles and texts ("my-" / "drive's").
+  - In a short window the row that **Advanced** opens in Settings can be below the edge; Tab or
+    scrolling brings it into view, but it does not scroll by itself.
+  - At 640×480 a toast briefly covers part of the Storage card.
+  - An account that is not read yet has no header buttons, so F6 finds nothing on its page.
+  - A storage read without an answer leaves the Storage card out, without a word.
+  - After `AccountStatus` from a daemon of another version (`Unsupported`), the header has no state.
+  - `app/tests/support/late_object_server.rs` repeats code of `crates/ipc/tests/start_race.rs`; move
+    it to `crates/test-bus`.
 
 ## Things the owner has to do by hand
 
@@ -300,3 +328,7 @@ changed, once"). They are closed together before the first release.
   for this project. Until then work and school users need their administrator's consent or their
   own client id (ARCHITECTURE §5).
 - Create OneDrive test accounts (one personal, one work or school) for the integration tests.
+- Before the first release (`packaging/README.md`, "Releasing"): make the GitHub environment
+  `release`, protect the `v*` tags and set the variable `RELEASES_ENABLED`; decide whether .rpm and
+  .deb also come from a repository that updates them (COPR, openSUSE Build Service, a PPA), which
+  needs an account and a signing key in your name; submit the Flatpak to Flathub.

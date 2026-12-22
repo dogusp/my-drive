@@ -140,6 +140,9 @@
 //!   call again is always safe ([`Written`]). Answers are checked (id, folder, name, size,
 //!   hash). Deleting is [`Graph::recycle`], to the recycle bin; there is no other call for it.
 //!   An upload's address ([`UploadUrl`]) is a secret, and only Microsoft's hosts get content.
+//! - **`SharePoint`'s own token** is got only when an upload address of a work or school drive does
+//!   not open by itself, kept in memory for exactly that address's `*.sharepoint.com` host, and sent
+//!   nowhere else. When it is refused ([`Error::UploadPermission`]), everything else goes on.
 //!
 //! # The loopback listener
 //!
@@ -169,6 +172,7 @@ mod quickxor;
 mod quickxor_reference;
 mod secret;
 mod session;
+mod sharepoint;
 mod timestamp;
 mod upload;
 mod write;
@@ -206,6 +210,7 @@ pub use oauth::{
 pub use quickxor::{InvalidQuickXorHash, QuickXorHash, QuickXorHasher};
 pub use secret::{AccessToken, RefreshToken};
 pub use session::Session;
+pub use sharepoint::UploadProblem;
 pub use timestamp::Timestamp;
 pub use upload::{
     Cancelled, LARGEST_FILE, SMALL_UPLOAD_MAX, Upload, UploadEnd, UploadRecord, UploadSession,
@@ -249,7 +254,15 @@ pub mod fuzzing {
 
     /// Runs every JSON parser of Microsoft's answers on `body`.
     pub fn microsoft_json(body: &[u8]) {
-        let _ = crate::oauth::parse_token_response(body, &BUILTIN_CLIENT_ID);
+        for resource in [
+            crate::oauth::Resource::Graph,
+            crate::oauth::Resource::SharePoint("contoso-my.sharepoint.com"),
+        ] {
+            let _ = crate::oauth::parse_token_response(body, &BUILTIN_CLIENT_ID, resource);
+        }
+        if let Some(details) = crate::error::parse_oauth_error(body, Some(400), &[]) {
+            let _ = crate::sharepoint::classify(&details);
+        }
         let _ = crate::oauth::parse_device_code_response(body);
         let _ = crate::error::parse_oauth_error(body, Some(400), &["secret"]);
         let _ = crate::error::GraphErrorBody::parse(body).details(500);

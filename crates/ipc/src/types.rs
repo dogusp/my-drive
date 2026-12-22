@@ -11,6 +11,10 @@
 use serde::{Deserialize, Serialize};
 use zbus::{DeserializeDict, SerializeDict, Type};
 
+mod syncing;
+
+pub use syncing::*;
+
 /// The one provider in phase 1.
 pub const PROVIDER_ONEDRIVE: &str = "onedrive";
 
@@ -46,7 +50,7 @@ pub enum AccountKind {
 }
 
 /// The state an account is in, as the sidebar and the account page show it (DESIGN §5.2,
-/// §15.4, §15.5). When several hold, the daemon sends the one DESIGN §5.2 puts first.
+/// §5.6, §15.4). When several hold, the daemon sends the one DESIGN §5.2 and §5.6 put first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 #[zbus(signature = "s")]
 #[serde(rename_all = "snake_case")]
@@ -64,9 +68,33 @@ pub enum AccountState {
     /// The password store has keyrings but none is the default.
     NoDefaultKeyring,
     /// The same person's OneDrive was replaced by another drive. Only for an account with a
-    /// folder: an account without one takes the new drive without asking (DESIGN §5.2), so M1
-    /// never sends it.
+    /// folder: an account without one takes the new drive without asking (DESIGN §5.2).
     DriveReplaced,
+    /// Nothing syncs before the user has answered what `SafetyStops` lists.
+    SafetyStop,
+    /// A newer my-drive wrote the account's state database.
+    DatabaseNewer,
+    /// The state database cannot be used; `AccountProblem` has the details.
+    Database,
+    /// my-drive's record of the account was lost ([`AccountStatus::notice`]): the user has to finish
+    /// the setup again (`FinishSetup`) before anything syncs.
+    SetupAgain,
+    /// The sync folder cannot be used ([`AccountStatus::folder_problem`]).
+    FolderProblem,
+    /// The disk of the sync folder is full, or nearly so. Looked at again by itself.
+    DiskFull,
+    /// OneDrive cannot be asked now ([`AccountStatus::problem`]).
+    Waiting,
+    /// The user paused syncing (`Pause`).
+    Paused,
+    /// Microsoft cannot be reached.
+    Offline,
+    /// Nothing can be said of the files yet ([`AccountStatus::phase`]).
+    GettingReady,
+    /// Files are on their way (`SyncProgress`).
+    Syncing,
+    /// Both sides are in step, but for what `SyncIssues` counts.
+    UpToDate,
     /// A state this version does not know (sent by a newer daemon).
     #[serde(other)]
     Unknown,
@@ -128,11 +156,13 @@ pub struct AccountSummary {
     pub email: String,
     /// The account's state.
     pub state: AccountState,
-    /// Whether the folder step is done; always false in M1.
+    /// Whether the account has a sync folder. It stays true while the setup has to be done again.
     pub setup_finished: bool,
 }
 
-/// What the account page's status header shows: `AccountStatus`' answer (DESIGN §5.4, §15.8).
+/// What the account page's status header shows: `AccountStatus`' answer (DESIGN §5.4, §5.6). The keys
+/// about syncing are absent where they have nothing to say, and with a daemon older than M3, which a
+/// window updated while it runs may meet.
 #[derive(Debug, Clone, PartialEq, Eq, SerializeDict, DeserializeDict, Type)]
 #[zbus(signature = "a{sv}")]
 pub struct AccountStatus {
@@ -143,6 +173,44 @@ pub struct AccountStatus {
     /// The account's e-mail address, for the detail line ("Microsoft ended the sign-in for
     /// {email}").
     pub email: String,
+    /// For [`AccountState::GettingReady`]: what is being done.
+    pub phase: Option<Phase>,
+    /// For [`AccountState::FolderProblem`]: what is wrong.
+    pub folder_problem: Option<FolderProblem>,
+    /// For [`AccountState::Waiting`]: [`TreeProblem::Throttled`], [`TreeProblem::Provider`],
+    /// [`TreeProblem::DriveNotFound`], [`TreeProblem::ChangesUnreadable`] or
+    /// [`TreeProblem::ListedTooOften`].
+    pub problem: Option<TreeProblem>,
+    /// For [`AccountState::SetupAgain`]: what happened to my-drive's record of the account.
+    pub notice: Option<TreeNotice>,
+    /// When the daemon tries again by itself, in seconds since 1970, for a state that waits.
+    pub retry_at: Option<i64>,
+    /// When both sides were last found in step, in seconds since 1970; kept over restarts.
+    pub last_sync: Option<i64>,
+    /// Files that do not sync before the user does something ([`IssueSection::Fix`]).
+    pub files_to_fix: Option<u64>,
+    /// Files my-drive tries again by itself ([`IssueSection::Waiting`]).
+    pub files_waiting: Option<u64>,
+}
+
+impl AccountStatus {
+    /// The status of an account in `state` of which nothing more is said.
+    #[must_use]
+    pub fn new(state: AccountState, email: String) -> Self {
+        Self {
+            state,
+            reason: None,
+            email,
+            phase: None,
+            folder_problem: None,
+            problem: None,
+            notice: None,
+            retry_at: None,
+            last_sync: None,
+            files_to_fix: None,
+            files_waiting: None,
+        }
+    }
 }
 
 /// How full the account's OneDrive is, decided by the daemon (DESIGN §5.5).
@@ -210,7 +278,7 @@ pub struct AccountStorage {
 }
 
 /// What Settings › Accounts shows besides the name and the storage: `AccountDetails`' answer
-/// (DESIGN §9.7, §15.8). No folder fields in M1.
+/// (DESIGN §9.7, §15.8).
 #[derive(Debug, Clone, PartialEq, Eq, SerializeDict, DeserializeDict, Type)]
 #[zbus(signature = "a{sv}")]
 pub struct AccountDetails {
@@ -218,6 +286,8 @@ pub struct AccountDetails {
     pub client_id: String,
     /// Whether it is my-drive's built-in one; otherwise the user's own.
     pub builtin_client_id: bool,
+    /// The full path of the sync folder; absent while the account has none.
+    pub path: Option<String>,
 }
 
 /// What stands behind a state that comes from an error: `AccountProblem`'s answer, for the
@@ -281,6 +351,16 @@ pub enum Page {
     Account,
     /// Settings.
     Settings,
+    /// An account's safety stop.
+    SafetyStop,
+    /// An account's files that can't sync.
+    Files,
+    /// An account's activity.
+    Activity,
+    /// An account's conflicts.
+    Conflicts,
+    /// An account's folders to choose.
+    ChooseFolders,
 }
 
 /// What `SignOut` does when the password store cannot delete the sign-in (DESIGN §9.4, §9.7).
@@ -1054,12 +1134,42 @@ mod tests {
             let text: String = encoded.deserialize().unwrap().0;
             assert_eq!(text, name);
             let status = AccountStatus {
-                state: AccountState::SignedOut,
                 reason: Some(reason),
-                email: "ada@example.com".to_owned(),
+                ..AccountStatus::new(AccountState::SignedOut, "ada@example.com".to_owned())
             };
             assert_eq!(round_trip(&status), status);
         }
+    }
+
+    #[test]
+    fn a_syncing_status_survives_the_bus_and_an_older_one_is_read() {
+        let status = AccountStatus {
+            phase: Some(Phase::Scanning),
+            folder_problem: Some(FolderProblem::DiskNotConnected),
+            problem: Some(TreeProblem::Throttled),
+            notice: Some(TreeNotice::Lost),
+            retry_at: Some(1),
+            last_sync: Some(2),
+            files_to_fix: Some(3),
+            files_waiting: Some(4),
+            ..AccountStatus::new(AccountState::Waiting, "ada@example.com".to_owned())
+        };
+        assert_eq!(round_trip(&status), status);
+
+        // What a daemon of before sent: only these keys.
+        #[derive(SerializeDict, Type)]
+        #[zbus(signature = "a{sv}")]
+        struct Before {
+            state: AccountState,
+            email: String,
+        }
+        let before = Before {
+            state: AccountState::KeyringLocked,
+            email: "ada@example.com".to_owned(),
+        };
+        let encoded = to_bytes(Context::new(LE, 0), &before).unwrap();
+        let read: AccountStatus = encoded.deserialize().unwrap().0;
+        assert_eq!(read, AccountStatus::new(before.state, before.email));
     }
 
     #[test]

@@ -109,16 +109,10 @@ fn main() -> ExitCode {
     // later starts reach it.
     window_system::attach(engine_ref.as_mut().upcast_pin(), &launch);
 
-    // From now on `SIGTERM` and `SIGINT` close the window the normal way.
-    match runtime::handle() {
-        Ok(runtime) => {
-            if let Err(problem) = signals::quit_on_signals(&runtime, window_system::post_quit) {
-                warn!(error = %problem, "SIGTERM and SIGINT end the window without saving its size");
-            }
-        }
-        Err(problem) => {
-            warn!(error = %my_drive_log::chain(&problem), "SIGTERM and SIGINT end the window without saving its size");
-        }
+    // From now on `SIGTERM` and `SIGINT` close the window the normal way, or end it when it
+    // hangs.
+    if let Err(problem) = signals::quit_on_signals(window_system::post_quit) {
+        warn!(error = %problem, "SIGTERM and SIGINT end the window without saving its size");
     }
     info!(
         version = VERSION,
