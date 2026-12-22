@@ -25,20 +25,37 @@ caller as `Throttled`, never slept on.
   `@odata.nextLink` to the page with `@odata.deltaLink`, store each page with its link; links
   are followed only on `https://graph.microsoft.com/v1.0/` and never logged.
 - Pages are capped (8 MiB, 5,000 items) and taken whole or refused whole (`InvalidResponse`):
-  never drop one item, since an unlisted item looks deleted after a full enumeration. Unknown
-  fields are ignored; malformed optional fields are absent; ids, a present item's name and its
-  parent are required.
+  never drop one item, since an unlisted item looks deleted after a full enumeration. Refused only
+  for an invalid id, a root of another drive, a page that ends with two roots or the root deleted,
+  or bad links; `Store::recover` with `Failure::PageRefused` is the way on. A present item
+  whose name or parent cannot be used, and any item of another drive, is `ItemChange::Unusable`:
+  listed, reported, never synced, and it must not stop the others. A facet counts only when it is
+  an object (`"deleted": false` deletes nothing). Unknown fields are ignored; malformed optional fields and a
+  deleted item's bad parent are absent; the root's name and parent are not checked.
 - Deleted items have the `deleted` facet: work drives leave out the name, personal drives the
   size; both leave out `cTag`, and delta never has `parentReference.path`. Match by item id,
   never by name. The same id can appear twice: the last one counts.
 - An expired cursor is `DeltaAnswer::Resync(ApplyDifferences | UploadDifferences |
   Unspecified)` (`410 Gone` or a resync code anywhere in the `innerError` chain): start a full
-  enumeration and compare it with the base; it never deletes anything locally by itself.
+  enumeration and compare it with the base; it never deletes anything locally by itself. Asked for
+  at `DeltaFrom::Start` it is `Error::Provider`, for later.
+- `DeltaAnswer::LinkRefused` (`400`/`404` to a stored link, a stored link off Graph, a page that
+  names itself as the next). Every failure of the feed goes to `Store::recover` with the cursor
+  that failed; it says where to go on, or to give up for now. Only a `404` to
+  `DeltaFrom::Start` means the drive is gone. `Store::apply_delta_page` stops a sequence that
+  brings nothing new (`Error::Endless`), with the same way out.
+- Error bodies are read to 64 KiB; a larger one counts as empty and the status still counts.
+  No compression and no redirects.
+- Known from public reports, not checked live (ARCHITECTURE §5, "Checked live"): Personal Vault in
+  children but not in delta, added shared folders missing from delta, root ids that change,
+  uploads of names like `v1.0.0` that create something else (check the returned name and parent).
+  Not known at all: whether delta lists a restored folder alone or with what is in it; the state
+  database then asks for a full enumeration (`Applied::relisting`).
 - `remoteItem` items (shared folders added to the drive, shortcuts) are `ItemKind::Shortcut`:
   shown, never entered or synced before phase 4. No `Prefer` headers are sent.
 - Fixtures: `tests/fixtures/delta-*`, `children-*` (`__GRAPH__` is the Graph base); tests in
-  `tests/drive_items.rs`; fuzz target `drive_items`; live tests `live_delta_enumerates_the_whole_drive`
-  and `live_root_children_agree_with_delta`.
+  `tests/drive_items.rs`; fuzz target `drive_items`; live tests `live_delta_enumerates_the_whole_drive`,
+  `live_root_children_agree_with_delta` and `live_added_shared_folders_with_and_without_the_header`.
 
 ## Content
 - Download: `GET /me/drive/items/{id}/content` (follows a redirect to a pre-authenticated URL);

@@ -694,7 +694,10 @@ URLs live on other hosts). The only plain HTTP is the loopback sign-in listener.
   tenant comes from the session's account and the name from the stored identity (Graph's
   `organization.displayName`). Every error has a stable code (`Error::code`) for the D-Bus
   interface and logs, and a "Show details" text (`Error::details_text`), Microsoft's answer when
-  there is one.
+  there is one. The secrets a token request sent (the authorisation code, the PKCE verifier, the
+  device code, the refresh token) are taken out of that answer where it is parsed, plain or
+  encoded, before its text is cut (decided 2026-12-22): an answer may quote them, and nothing
+  outside `crates/onedrive` knows the first three to look for.
 - **Device codes:** the verification address is accepted only as exactly one of Microsoft's
   known addresses, host and path: `https://microsoft.com/devicelogin` and `/link` (with or
   without `www.`), `https://login.microsoftonline.com/common/oauth2/deviceauth` and the same on
@@ -795,16 +798,28 @@ and the [OneDrive error codes](https://learn.microsoft.com/onedrive/developer/re
   hostile server can make a page fail but not make us allocate without bound; JSON nesting is
   bounded by serde_json's recursion limit, and nothing read is indexed or unwrapped. Unknown
   fields are ignored, and an optional field that is missing, `null` or of another type counts as
-  absent (a size, a time, a tag). What the tree is built from is required: every id; a present
-  item's name (non-empty, no `/`, no NUL, at most 2,048 bytes: OneDrive's 400 UTF-16 units of
-  path are at most 1,200 bytes) and, unless it is the root, its parent's id; that its
-  `parentReference.driveId`, when given, is the drive asked for (personal ids compared in their
-  canonical form); at most one root per page, never reported deleted; no item its own parent.
-  Anything else is `InvalidResponse` and nothing of the page is used. An item is never dropped
-  on its own: once a full enumeration ends, the state database marks what it did not list as
-  missing, so a dropped item would look deleted. Names `.` and `..` and names over 255 bytes are
-  kept and left to the local side to report (§6); a deleted item's name that breaks the rules is
-  dropped (deleted items are matched by id).
+  absent (a size, a time, a tag). An item is never dropped on its own: once a full enumeration
+  ends, the state database marks what it did not list as missing, so a dropped item would look
+  deleted. A page is refused (`InvalidResponse`, nothing of it is used, the item's id logged but
+  never its name) only when no reading of it is safe: an item id that is not valid, a root of
+  another drive, a page after which the drive has two roots or its root is deleted (judged by each
+  item's last entry, since 2026-12-22: "deleted" and then "there" is there), or links that break
+  the rules above. Names `.` and `..` and names over 255 bytes are kept and left to the local side
+  to report (§6). **A facet counts only when it is an object** (decided 2026-12-22): `"deleted":
+  false`, `0` or text says nothing, so it deletes nothing, makes no item the root and no file a
+  folder. An item left without a facet is `Unknown`: kept, never synced.
+- **An unusable item does not stop the others** (decided 2026-12-22; before, it refused its page,
+  and since Graph would send the same page again the whole account stood still for ever, against
+  §6's rule that such names are reported). A present item whose name cannot be used (missing,
+  empty, over 2,048 bytes, holding `/` or NUL; OneDrive's 400 UTF-16 units of path are at most
+  1,200 bytes) or whose parent cannot (missing, not an id, itself), and any item, deleted ones
+  included, whose `parentReference.driveId` is another drive (personal ids compared in their
+  canonical form; what is said there may be about something else), is `ItemChange::Unusable`, with
+  its id, the reason, its parent when that is known, and its raw name only to be shown. It counts
+  as listed, so it never looks deleted; it is reported and never synced (§6, "Unusable items").
+  A deleted item's bad name or parent counts as absent, since deleted items are matched by id.
+  The root needs neither: its name is only shown (`root` when it has none that can be used) and
+  its parent is dropped.
 - **The hash** is `Known`, `Missing` or `Malformed` (`FileHash`); only `Known` compares, the
   other two are an unknown hash. A malformed one is logged at `warn` with the item's id (never
   its name), since Graph documents the hash as "if available", not as another text (decided
@@ -832,6 +847,35 @@ and the [OneDrive error codes](https://learn.microsoft.com/onedrive/developer/re
   server's version win, deletions included (to the trash, within the limits), for items whose
   local copy still matches the base; `UploadDifferences` and `Unspecified` upload again local
   items the server did not list, and files that differ keep both copies.
+- **A link that Graph refuses** (decided 2026-12-22). Public issue reports describe delta links
+  answered with `400` ([#1408](https://github.com/OneDrive/onedrive-api-docs/issues/1408)) and next
+  links answered with `404` ([#1476](https://github.com/OneDrive/onedrive-api-docs/issues/1476)) on
+  personal drives; we have not seen either ourselves. Asking again would fail for ever, and taking
+  the `404` for a drive that is gone would be worse. So a `400` or `404` to a stored link, a
+  stored link that is not on Graph, and a page that names its own link as the next one are the
+  typed `DeltaAnswer::LinkRefused`; a resync code in the answer counts first. The state database's
+  `recover` (§6) says where to go on. Only a `404` to a request from our own address
+  (`DeltaFrom::Start`) means that the drive is not there; and a `410` or a resync code to it is an
+  error (`Provider`), tried again later like any other, since a resync would only ask for the same.
+- **A refused page** (decided 2026-12-22) would come back the same for ever if it were only asked
+  for again. The caller hands `InvalidResponse` from `delta_page`, and `InvalidPage` from the state
+  database, to `recover` as `Failure::PageRefused`: the sequence again, then a full enumeration,
+  then the account stops with a report. Nothing of the page is used and nothing is deleted.
+- **Sequences that never end** (decided 2026-12-22). Reports describe next links that bring the
+  same items again and again, each time with a new link
+  ([#1424](https://github.com/OneDrive/onedrive-api-docs/issues/1424),
+  [#1620](https://github.com/OneDrive/onedrive-api-docs/issues/1620); not seen by us). A next link
+  equal to the one requested is refused at once, and the state database stops a sequence after 100
+  pages in a row that list no item it had not listed (§6).
+- **Error answers** (decided 2026-12-22) are read to 64 KiB (Graph's are a few hundred bytes) and
+  parsed once. A larger one counts as empty and its status still counts, so a `410` is a resync
+  whatever its body holds.
+- **Redirects** are not followed: a `302` is Graph's answer, so the access token never goes to
+  another host.
+- **Compression is off** (recorded 2026-12-22): the HTTP client is built without decoders and sends
+  no `Accept-Encoding`, so the caps count the bytes that are parsed. Turning it on would save
+  traffic on first enumerations, and needs a cap on the decoded bytes as they come out of the
+  decoder, not only on what arrives, and a test with a decompression bomb.
 - **Headers.** No `Prefer` header is sent. `hierarchicalsharing` and `deltashowsharingchanges`
   are about sharing information, which we do not ask for; `deltashowsharingchanges` needs
   `deltashowremovedasdeleted` and `deltatraversepermissiongaps` and, to be processed correctly,
@@ -840,6 +884,21 @@ and the [OneDrive error codes](https://learn.microsoft.com/onedrive/developer/re
   losing access to an item matters. `deltaExcludeParent` is not sent: the parents keep each page's
   tree whole. `token=latest` is not used: Graph says a full local copy must start with a full
   delta enumeration.
+- **`Prefer: Include-Feature=AddToOneDrive` is not sent either** (decided 2026-12-22). A public
+  report ([#1891](https://github.com/OneDrive/onedrive-api-docs/issues/1891), open) says that since
+  2025 personal drives leave the shared folders a user added out of delta and children, with or
+  without this header. Shortcuts are only shown before phase 4, so one that is missing costs a line
+  in the folder tree and never a file: a shortcut has no base, so its absence deletes nothing.
+  Depending on a header that is reported not to help would only be another difference to test.
+  A live test compares delta with and without it and fails if they differ, which reopens this
+  decision; phase 4 has to settle it.
+- **Personal Vault** (recorded 2026-12-22, from reports, not checked by us): the vault's folder may
+  appear in the root's children, without any facet we know, while delta does not list it. It is
+  then `ItemKind::Unknown` in a listing and absent from the tree, and is never entered or synced.
+  Its name stays taken: a local item in the root with the vault's name (which depends on the
+  account's language) would collide on upload with a remote item we do not know. The upload fails
+  (`conflictBehavior` = `fail`) and the local item is reported as a name the remote side holds;
+  it is never renamed, merged or deleted (M4).
 - **Children** are for looking at one folder now; the tree comes from delta only (Graph: paging
   children is not guaranteed to return every item while the folder changes). Deleted items in a
   listing are left out.
@@ -862,6 +921,25 @@ and the [OneDrive error codes](https://learn.microsoft.com/onedrive/developer/re
   and write `parentReference.driveId` in a form the canonical comparison matches; that children
   and delta give the same item the same id byte for byte; that no `quickXorHash` is malformed;
   and the shapes of deleted items on both drive types. The fixtures change if Graph differs.
+  Added 2026-12-22, each known only from the reports linked above: whether the Personal Vault is in
+  children and not in delta, and with which facets; whether delta lists added shared folders, with
+  and without the header; what an old or damaged delta link and next link are answered with;
+  whether a sequence ever repeats itself; and whether a personal drive's root id changes
+  ([#1890](https://github.com/OneDrive/onedrive-api-docs/issues/1890)). The last three cannot be
+  provoked at will: the fake server covers them, and the live runs log them if they happen.
+  And one that no report settles: **what delta lists when a folder is restored from the recycle
+  bin**, on both drive types: the folder alone or everything in it, and whether an item deleted
+  before the folder stays away. The state database takes either (§6, "What comes back"). To check
+  with it: a folder this database never saw (deleted before the first enumeration, restored after)
+  that is listed alone cannot be told from a new, empty one; if Graph does that, its
+  `folder.childCount` has to be compared.
+- **For uploads (M4), recorded 2026-12-22:** a report
+  ([#1934](https://github.com/OneDrive/onedrive-api-docs/issues/1934), not checked by us) says that
+  uploading a file named like `v1.0.0` by path to a personal drive answers `201` but creates
+  `_api/v2.0.0`, with another name and parent. So an upload is recorded as done only when the
+  returned item has the name and the parent that were asked for; anything else is an error to
+  report, the wrong item is left where it is, and the local file still counts as not uploaded.
+  The live tests upload such names.
 
 **Later:** Dropbox, Box, Nextcloud/WebDAV, others, each as one more `Remote`.
 
@@ -1008,14 +1086,27 @@ M4 add the plan journal, the temporary files and the upload sessions to it, each
   0700 and the files 0600 whatever the umask, and put back when found wider; the folder and the
   file must be the user's own and are never followed through a symbolic link (`O_NOFOLLOW`,
   `SQLITE_OPEN_NOFOLLOW`); a link, a folder, a FIFO or another user's file is refused untouched.
+  The way to the folder may hold links, since `~/.local/state` moved to another disk is common
+  (decided 2026-12-22): it is resolved once, the folder that holds ours must belong to the user or
+  root and not be writable by everybody (unless sticky), everything after goes through the opened
+  folder, and SQLite's own open, which takes a path, is checked to have led to the same file.
+- **One process at a time** (decided 2026-12-22): an open database holds an exclusive `flock` on
+  `<account id>.lock` until it is closed or its process ends; a second one gets `Error::InUse` and
+  changes nothing. The daemon's bus name alone did not do it: two session buses of one user share
+  one home folder. **On a file system of another machine** (NFS, SMB, FUSE, Ceph, AFS, 9p, by
+  `statfs`) the write-ahead log is not used, since its index is memory shared within one machine:
+  the rollback journal is, which is as safe, only without readers beside a writer. Refusing would
+  have shut out networked home folders. The lock is as good there as the file system's.
+- **Removing an account** is `Store::delete`: under the lock, the copies set aside, the database
+  with SQLite's files, and the lock file last, since all of them hold names of the user's files.
+  Deleting what is not there succeeds, so it is called again until it does.
 - **Each connection:** the write-ahead log, so the daemon answers D-Bus calls from a read-only
   connection (`Store::reader`) while the engine writes; `synchronous = FULL`, because every plan
   step is recorded before it runs and that record must survive a power cut (with the log,
   `NORMAL` can lose the last commits); foreign keys on, every table `STRICT`; defensive mode, no
   double-quoted strings, an untrusted schema, `cell_size_check`; `secure_delete`, so a removed
   row (an upload address, M4) is overwritten; a five-second busy wait; the log cut back to 32 MiB
-  after a checkpoint. On a file system without the shared memory the log needs, the rollback
-  journal stays, which is as safe, only without concurrent readers, and a warning is logged.
+  after a checkpoint.
 - **Schema and migrations:** `PRAGMA application_id` marks the file as ours (`MyDr`) and
   `user_version` is the schema version. Each migration runs in one `IMMEDIATE` transaction with
   its version bump, so a crash leaves the version before or after it; a released migration is
@@ -1027,7 +1118,8 @@ M4 add the plan journal, the temporary files and the upload sessions to it, each
   next open, and nothing else ever is. SQLite files left without their database (`-wal`, `-shm`,
   `-journal`) are renamed aside as `.orphaned-<time>` before a new database takes the name: a log
   of another database would be replayed into it. Each database gets a random 128-bit id at
-  creation; the core can keep it to notice a database that was replaced or lost.
+  creation (`DatabaseId`); the core keeps the last one it used for each account and gives it to
+  `Store::open`, which then says `Lost` or `Exchanged` instead of passing for a new account's.
 - **Damage is set aside, never reset in silence.** Every open runs `PRAGMA integrity_check` and
   `foreign_key_check` (a few seconds once per start on a very large drive). Only SQLite's own
   verdict (`SQLITE_CORRUPT`, `SQLITE_NOTADB`), a failed check, a file under the final name that
@@ -1037,10 +1129,17 @@ M4 add the plan journal, the temporary files and the upload sessions to it, each
   that records it replaced one (`Origin::ReplacedUnreadable`, kept across restarts), and the
   caller is told (`OpenEvent::Replaced`) to tell the user. Every other failure (I/O, a lock held
   past the busy wait, a full disk, permissions, a newer version, another program's or account's
-  file) is an error that leaves the file exactly as it was. An empty new database can never look
+  file) is an error that leaves its content as it was. **No step can lose that record** (decided
+  2026-12-22): exclusions and sync roots are nowhere else, so an account must never look new after
+  a crash or on a full disk. The new database, with what it replaces written in it, is built and
+  synced first; then the old one is renamed aside, then the new one into place. A full disk stops
+  it before anything moved, and a database that is missing while a copy lies beside it was
+  replaced, whatever moment the crash came at. Tests stop it at every step both ways. The checks
+  run with SQLite's checkpoint at close turned off, which would otherwise delete the log of the
+  file to be set aside. The newest five copies are kept. An empty new database can never look
   like "everything was deleted": its base is empty, so no local file looks deleted (sync-safety,
   invariant 3: unknown base means both changed), and its remote tree is incomplete until a full
-  enumeration ends (`TreeStatus::complete`), before which the engine plans nothing. Damage found
+  enumeration ends (`TreeStatus::settled`), before which the engine plans nothing. Damage found
   while running (`SQLITE_CORRUPT`, or a value that breaks its type's rule) is `Error::Corrupt`:
   the account stops, and the next open checks the file and sets it aside if it is.
 - **The change feed, one page at a time:** each delta page is applied with its link in one
@@ -1049,9 +1148,10 @@ M4 add the plan journal, the temporary files and the upload sessions to it, each
   of exactly the pages its cursor names. The cursor is the next link while a sequence runs (so a
   long first enumeration resumes after a restart), the delta link at rest, or the start of a full
   enumeration; a page is applied only with the cursor it was fetched with (`StaleCursor`), so a
-  page fetched before a restart or a resync can never land after it. An expired next link starts
-  the sequence again (`restart_sequence`); Graph's `410 Gone` starts a full enumeration
-  (`begin_resync`) while the old tree stays whole until it ends. Each attempt at a sequence has
+  page fetched before a restart or a resync can never land after it. The cursor carries the attempt
+  it belongs to and only the database makes one (since 2026-12-22): a page fetched from the start,
+  or with a delta link that is still the drive's, is refused too once the attempt is another. The
+  old tree stays whole until a full enumeration ends. Each attempt at a sequence has
   a generation of its own (it goes up when a sequence completes or restarts and when a full
   enumeration begins), and every item carries the generation that last listed it, so a
   sequence's last page knows exactly what the sequence listed, and nothing listed only by an
@@ -1064,38 +1164,124 @@ M4 add the plan journal, the temporary files and the upload sessions to it, each
   enumeration runs); a second resync before that keeps the more careful kind. The same item may
   come more than once in a sequence, in one page or across pages: each entry is applied in
   order, so its last entry is what it is.
-- **Deletions and the tree's shape:** a deleted item stays as a tombstone that keeps its last
-  known name, parent and content (work drives leave the name out). Personal drives report only
-  a deleted folder, not what was in it, and Graph promises no order within a sequence: the
-  folder's tombstone can come pages before the entry that moved a subfolder out of it first.
-  So a tombstone deletes nothing below it at once; when the sequence's last page is applied,
-  what is still present below a folder the sequence reported deleted is deleted with it, except
-  what the sequence listed itself (moved out, or listed as present there) and what is below
-  that. Until then those items are present without a path, like a child whose parent has not
-  arrived. (The first version deleted below a tombstone at once; the property test found
-  the order that lost a moved folder's contents, 2026-12-15.) An item restored from the
-  recycle bin comes back by its id. Parents have no foreign key: within a sequence a child may
-  arrive before its parent and a move may briefly close a loop. So every walk is bounded (2048
-  levels, the most a path within `PATH_MAX` can have) and only items joined to the root through
-  present items have a path; after a completed sequence of a consistent drive there are no
-  others. A page that breaks a rule (a second root, an item that is its own parent, a non-root
-  without a parent, a size beyond any file) is refused whole. A drive's root is never lost: a
-  tombstone for it, the root listed as another kind, and the last page of a full enumeration
-  that did not list it are refused too (the fuzz target checks that no accepted page ever loses
-  the root); taking them would leave every item without a path. Names are stored as the provider
-  sent them, two siblings of one name included (a path lookup then answers `Ambiguous`, never a
-  guess): the local side decides what Linux can hold (above, "Names one side cannot hold").
-- **The folder tree for selective sync:** a folder's subfolders, each with everything below it
-  (files, folders, bytes, whether it has subfolders), and the files directly in it ("Files outside
-  folders" at the root), summed from the files by a recursive query when asked (DESIGN §8). The
-  tree's summary also counts what is kept (not under an excluded folder). Packages (Graph's
-  `package` facet, such as `OneNote` notebooks), shortcuts to another drive's folder (the
-  `remoteItem` facet, "Add to my files"; their content is not in this drive's change feed) and
-  items with no facet this version knows are kept with a path, so a page stays whole, but are
-  neither files nor folders there. Exclusions are stored by folder id, so a rename or a move
-  keeps them; only present folders other than the root can be excluded, and a list with any other
-  id is refused whole. Storing them removes nothing: that is the engine's, under "Excluding a
-  folder" above.
+- **The engine plans only against a settled tree** (decided 2026-12-22). `TreePhase` is `First`
+  (no enumeration has completed), `Resync`, `Changing` or `Settled`, and only `Settled` is what a
+  completed sequence left. It is stored, because a restart hid it: after some pages of changes
+  were applied and the sequence was restarted, the cursor was back at the delta link and the tree
+  looked at rest, while a folder could show as deleted whose contents had been moved out of it
+  first. An item that was created and deleted again, and that only an abandoned attempt listed,
+  can stay in the tree until the next full enumeration: a `404` for it means it is gone, never
+  that something was lost.
+- **Silence is not a deletion** (decided 2026-12-22). Two absences are our conclusion, not the
+  provider's word: what went with a deleted folder (`WentWithFolder`) and what a full enumeration
+  did not list (`Missing`). A provider that leaves an item out by mistake would have had it
+  trashed. So both begin as `Presumed` and become `Confirmed` only when one further sequence of
+  changes completes without listing the item. A folder the provider did report deleted waits for
+  its contents (`held`), since trashing it trashes them. `SettledTree::fate` is what the engine
+  asks: `Present`, `Gone` (the only one an absence may be acted on), `Wait` or `Unknown` (never
+  listed, which is no deletion). The cost is one more check, a minute or so, before a deleted
+  folder is trashed here; the approval and the safety limits come after that.
+- **Planning needs the settled tree's own type** (decided 2026-12-22): `Tree::settled(|tree| …)`
+  checks and reads in one transaction and gives a `SettledTree`, which nothing else can make;
+  otherwise it is `Error::NotSettled`. A check made before the reads could be out of date by then.
+- **What comes back** (decided 2026-12-22). A folder restored from the recycle bin may be listed
+  alone, and it was then shown empty for good. Bringing back all that went with it would be a
+  guess: something deleted before the folder would return as an item that answers `404`, and
+  something moved into it just before may be known only from a tombstone that does not say where it
+  was (the property test found both). So when a sequence of changes brings back a folder that was
+  gone before it, the drive is listed in full (`Applied::relisting`), unsettled until that ends.
+  It costs a full enumeration for a rare event, and it counts on the ladder below: with a provider
+  that does this in every sequence, the fourth waits as long as after giving up. A folder reported
+  deleted and there within one sequence was there before, and is not one that came back.
+- **Contradictions are held back** (decided 2026-12-22): the provider lists an item in a folder it
+  deleted, or in one it never listed. The item has no path and is reported (`FolderGone`,
+  `FolderUnknown`), and every folder above it that is gone is `held`, looked for at the end of each
+  sequence that listed anything.
+- **One way out of every failure** (decided 2026-12-22). `Store::recover(drive, cursor, failure)`
+  takes the cursor that failed (another one is `StaleCursor`: a late answer must not move the feed)
+  and why: a refused link or a sequence without an end (`Error::Endless`: the next link is the one
+  the page came from, or 100 pages in a row listed nothing new), a resync, a refused page, another
+  root. A refused next link or page tries the sequence again, twice, then lists everything; a
+  refused delta link, a resync or another root lists everything at once, as `UploadDifferences`
+  unless the provider said otherwise. After three failures without a completed sequence of *changes*
+  it gives up: the account stops with a report and tries again much later or when asked, as it does
+  at once when the start itself is refused. One count for all of them, resyncs and folders that come
+  back included, because one fault can show as each in turn; a full enumeration does not clear it,
+  or a drive whose delta links never work would be listed at every check. It is stored, so
+  restarting the program does not start it again. Nothing on it deletes an item.
+- **A root with a new id** (decided 2026-12-22). A report
+  ([#1890](https://github.com/OneDrive/onedrive-api-docs/issues/1890), open, not seen by us)
+  describes personal drives whose root id changed. A full enumeration takes it in: the new root
+  takes the place of one this attempt has not listed, which becomes missing; two roots in one
+  attempt are still refused, and a change sequence that lists another root is `Error::RootReplaced`,
+  answered with a resync as `UploadDifferences`. Every item may have a new id with it. **For the
+  engine (M3, M4):** then everything in the base is missing and everything in the drive is new,
+  though nothing changed. So after a resync, missing items are matched with new ones by path and
+  hash and their base is carried over before anything is planned; nothing is deleted locally or
+  remotely on the strength of a missing id, and the safety limits count what is left. The exclusions
+  and `sync_root.remote_folder_id` are ids too: they are carried over by path, and a sync root whose
+  remote folder is missing stops and is bound again, never taken for an emptied folder.
+- **Unusable items** (decided 2026-12-22; §5 says which they are) are kept with a kind that names
+  the reason. They are listed, so never missing. Neither an unusable item nor anything below an
+  unusable folder has a path: no name we could give the folder would be the user's, and its children
+  must not appear anywhere else. They are left out of listings, lookups and totals, and
+  `Outline::held_back` reports each with how many items it holds back (`Tree::describe` adds its
+  name and its parent's path, for as many as are shown). An item without a usable parent forgets its
+  last one, so deleting the folder it was last seen in does not delete it; a tombstone of its own
+  does. A personal drive that deletes the folder and does not mention the item therefore leaves it
+  reported, held back, until the next full enumeration: too long rather than deleted on a guess (the
+  property test pins exactly which items). **For the engine:** an item with a base that is present
+  without a path is neither deleted nor changed: its local copy stays as it is, its uploads wait,
+  and it is reported until the provider describes it again.
+- **One state per read** (decided 2026-12-22): each method of `Tree` reads in one transaction, and
+  `Tree::consistent` puts several reads on one state, so a listing answered while a page is applied
+  never mixes two revisions. A folder's file sizes are added in floating point (exact to 8 PiB) and
+  rounded, and totals stop at the largest number: SQLite's integer `sum` fails when it overflows,
+  so two absurd sizes would have made every listing of the drive fail.
+- **Deletions and the tree's shape:** a deleted item stays as a tombstone that keeps its last known
+  name, parent and content (work drives leave the name out). Personal drives report only a deleted
+  folder, not what was in it, and Graph promises no order within a sequence: the folder's tombstone
+  can come pages before the entry that moved a subfolder out of it first. So a tombstone deletes
+  nothing below it at once; when the sequence's last page is applied, what is still present below a
+  folder the sequence reported deleted went with it, except what the sequence listed itself (moved
+  out, or listed as present there) and what is below that. Until then those items are present
+  without a path, like a child whose parent has not arrived. (The first version deleted below a
+  tombstone at once; the property test found the order that lost a moved folder's contents,
+  2026-12-15.) An item restored from the recycle bin comes back by its id. Parents have no foreign
+  key: within a sequence a child may arrive before its parent and a move may briefly close a loop.
+  So every walk is bounded (2048 levels, the most a path within `PATH_MAX` can have) and only items
+  joined to the root through present items have a path; after a completed sequence of a consistent
+  drive the only others are the unusable items and what is below them. A page that breaks a rule
+  (two roots, an item given as usable that is its own parent or has none, a size beyond any file) is
+  refused whole. A drive's root is never lost: a page that ends with it deleted or listed as another
+  kind, and the last page of a full enumeration that did not list it, are refused too (the fuzz
+  target checks that no accepted page ever loses the root); taking them would leave every item
+  without a path. Names are stored as the provider sent them, two siblings of one name included (a
+  path lookup then answers `Ambiguous`, never a guess). `lookup_any_case` is for paths a person
+  types: byte for byte first, then ignoring upper and lower case as OneDrive does, `Ambiguous` when
+  several match (2026-12-22). The local side decides what Linux can hold (above, "Names one side
+  cannot hold").
+- **The folder tree for selective sync:** a level is a folder's subfolders, whether each has
+  subfolders of its own, and the files directly in it ("Files outside folders" at the root). What
+  everything below a folder adds up to is separate (decided 2026-12-22): `Tree::outline` works out
+  every folder's totals, the summary and what is held back in one pass over an index, and the daemon
+  keeps it while the drive's `revision` is the same (each page and each change of the exclusions
+  moves it). Before, a level summed everything below it by a recursive query whose plan read the
+  whole drive for every folder: at 500,000 items it did not end in five minutes. Now every query
+  that walks the tree names its index after a `CROSS JOIN`, since SQLite without statistics chooses
+  wrongly and `ANALYZE` would have to be kept up; tests check each query's plan. **Measured**
+  (2026-12-22, release build, 500,000 items in 50,000 folders, a busy desktop): two levels 0.5 ms,
+  the outline 0.13 s, a sequence with one change 46 ms, an empty one 0.2 ms, the first enumeration's
+  2,501 pages 3.2 s, a full enumeration that lists only the root 1.5 s
+  (`MY_DRIVE_STATE_LARGE=500000`, `tests/large.rs`). The tree's summary also counts what is kept
+  (not under an excluded folder). Packages (Graph's `package` facet, such as `OneNote` notebooks),
+  shortcuts to another drive's folder (the `remoteItem` facet, "Add to my files"; their content is
+  not in this drive's change feed) and items with no facet this version knows are kept with a path,
+  so a page stays whole, but are neither files nor folders there. Exclusions are stored by folder
+  id, so a rename or a move keeps them; only present folders other than the root can be excluded, or
+  ones excluded already whatever became of them since (2026-12-22: a folder that cannot be used for
+  now must not stop the user from changing the others), and a list with any other id is refused
+  whole. Storing them removes nothing: that is the engine's, under "Excluding a folder" above.
 - **Sync roots and the base** (kept now, used from M3): a root is a local folder bound to a drive
   folder, with its path as bytes and its identity, unique per drive folder and per path. A base
   item is what both sides had at its last sync: the remote id, parent, name, kind, size, hash,
@@ -1107,7 +1293,8 @@ M4 add the plan journal, the temporary files and the upload sessions to it, each
   `my-drive-onedrive`, nor the provider on it: the database serves Google Drive in phase 2 with
   the same tables, and the provider crate stays free of SQLite. The engine (`crates/sync`) maps
   one to the other, field by field, and the mapping cannot fail: the provider's ids and links
-  are checked against the same limits (1 to 512 bytes of visible ASCII; links up to 16 KiB). A
+  are checked against the same limits (1 to 512 bytes of visible ASCII; links up to 16 KiB), and
+  what is wrong with a name or a parent is a value of its own on both sides (`Unusable`). A
   shortcut (`remoteItem`) and an item with no known facet keep kinds of their own, shown but
   never entered or synced; a tombstone of unknown kind has no kind (it keeps the last known
   one); a missing or malformed hash is no hash (unknown, never equal or different); a folder's
@@ -1117,7 +1304,8 @@ M4 add the plan journal, the temporary files and the upload sessions to it, each
   in `spawn_blocking`, and answers D-Bus calls from a `Reader`. One `Store` per account at a time:
   the daemon's bus name is the lock.
 - **Tests:** scripted scenarios against a database in a temporary folder; property tests against
-  a model drive (random creates, renames, moves, edits, deletions, restores and resyncs, sent in
+  a model drive (random creates, renames, moves, edits, deletions, restores, resyncs with and
+  without new ids, items that become unusable, and attempts abandoned part way, sent in
   random order and random pages, with or without the children of a deleted folder), checking
   that the database holds exactly the model's tree, that page by page equals all at once, and
   that the readers keep their rules mid-sequence; the crash test above; corruption, permission and

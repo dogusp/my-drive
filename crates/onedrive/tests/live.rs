@@ -297,17 +297,19 @@ async fn live_device_code_points_at_microsoft() -> Live {
 async fn enumerate(
     graph: &Graph,
     drive: &DriveId,
+    added_folders: bool,
 ) -> Result<(BTreeMap<ItemId, ItemChange>, GraphLink, usize), String> {
     let mut items = BTreeMap::new();
     let mut link: Option<GraphLink> = None;
     let mut restarted = false;
     for pages in 1..=100_000 {
         let from = link.as_ref().map_or(DeltaFrom::Start, DeltaFrom::Link);
-        match graph
-            .delta_page(drive, from)
-            .await
-            .map_err(|error| format!("delta page {pages}: {error:?}"))?
-        {
+        let answer = if added_folders {
+            graph.delta_page_with_added_folders(drive, from).await
+        } else {
+            graph.delta_page(drive, from).await
+        };
+        match answer.map_err(|error| format!("delta page {pages}: {error:?}"))? {
             DeltaAnswer::Page(page) => {
                 for item in page.items {
                     items.insert(item.id().clone(), item);
@@ -324,6 +326,9 @@ async fn enumerate(
                 link = None;
             }
             DeltaAnswer::Resync(kind) => return Err(format!("a second resync: {kind:?}")),
+            DeltaAnswer::LinkRefused(refusal) => {
+                return Err(format!("page {pages}'s link was refused: {refusal:?}"));
+            }
         }
     }
     Err("the delta never ended after 100000 pages".to_owned())
@@ -353,16 +358,23 @@ async fn live_delta_enumerates_the_whole_drive() -> Live {
     let (session, identity, _) = stored_session(kind)?;
     let graph = Graph::new(session);
     let drive = DriveId::new(identity.drive_id()).map_err(|error| error.to_string())?;
-    let (items, delta, pages) = enumerate(&graph, &drive).await?;
+    let (items, delta, pages) = enumerate(&graph, &drive, false).await?;
     let root = only_root(&items)?;
 
     let (mut folders, mut files, mut deleted, mut packages, mut shortcuts, mut unknown) =
         (0, 0, 0, 0, 0, 0);
     let (mut hashed, mut unhashed) = (0, 0);
     for item in items.values() {
-        let ItemChange::Present(item) = item else {
-            deleted += 1;
-            continue;
+        let item = match item {
+            ItemChange::Present(item) => item,
+            ItemChange::Deleted(_) => {
+                deleted += 1;
+                continue;
+            }
+            // Graph documents a name and a parent for every item; one without is a finding.
+            ItemChange::Unusable(item) => {
+                return Err(format!("item {} is unusable: {:?}", item.id, item.reason));
+            }
         };
         match &item.kind {
             ItemKind::Root => continue,
@@ -433,6 +445,9 @@ async fn live_delta_enumerates_the_whole_drive() -> Live {
             DeltaAnswer::Resync(kind) => {
                 return Err(format!("a fresh delta link asked for a resync: {kind:?}"));
             }
+            DeltaAnswer::LinkRefused(refusal) => {
+                return Err(format!("a fresh delta link was refused: {refusal:?}"));
+            }
         }
     }
     Err("the changes never ended".to_owned())
@@ -447,10 +462,11 @@ async fn live_root_children_agree_with_delta() -> Live {
     let (session, identity, _) = stored_session(kind)?;
     let graph = Graph::new(session);
     let drive = DriveId::new(identity.drive_id()).map_err(|error| error.to_string())?;
-    let (items, _, _) = enumerate(&graph, &drive).await?;
+    let (items, _, _) = enumerate(&graph, &drive, false).await?;
     let root = only_root(&items)?;
 
     let mut children = Vec::new();
+    let mut not_in_delta = 0;
     let mut next: Option<GraphLink> = None;
     for page in 1..=10_000 {
         let from = next.as_ref().map_or(ChildrenFrom::Root, ChildrenFrom::Link);
@@ -458,6 +474,9 @@ async fn live_root_children_agree_with_delta() -> Live {
             .children_page(&drive, from)
             .await
             .map_err(|error| format!("children page {page}: {error:?}"))?;
+        if let Some(item) = listed.unusable.first() {
+            return Err(format!("child {} is unusable: {:?}", item.id, item.reason));
+        }
         children.extend(listed.items);
         next = listed.next;
         if next.is_none() {
@@ -476,6 +495,10 @@ async fn live_root_children_agree_with_delta() -> Live {
         match items.get(&child.id) {
             Some(ItemChange::Present(item))
                 if item.name == child.name && item.kind == child.kind => {}
+            // The Personal Vault is reported to appear in a children listing with none of the
+            // facets, and not in delta (ARCHITECTURE §5, "Personal Vault"). Counted, so a run
+            // says what the account showed; an item of any known kind must be in delta.
+            None if child.kind == ItemKind::Unknown => not_in_delta += 1,
             other => {
                 return Err(format!(
                     "child {} is not the same in delta: {:?}",
@@ -492,12 +515,60 @@ async fn live_root_children_agree_with_delta() -> Live {
                 if item.parent.as_ref().is_some_and(|parent| parent.id == root))
         })
         .count();
-    if in_delta != children.len() {
+    if in_delta + not_in_delta != children.len() {
         return Err(format!(
-            "the root has {} children listed and {in_delta} in delta",
+            "the root has {} children listed, {not_in_delta} of them not in delta, and {in_delta} \
+             in delta",
             children.len()
         ));
     }
-    eprintln!("the root's {} children agree with delta", children.len());
+    eprintln!(
+        "the root's {} children agree with delta, but for {not_in_delta} of no known kind that \
+         delta does not list",
+        children.len()
+    );
+    Ok(())
+}
+
+/// Whether delta lists the shared folders the user added to their OneDrive, with and without
+/// `Prefer: Include-Feature=AddToOneDrive` (ARCHITECTURE §5, "Headers"). The test account has one
+/// such folder, added by hand; what each way lists is printed, and the decision not to send the
+/// header holds only while it changes nothing.
+#[tokio::test]
+#[ignore = "live: needs MY_DRIVE_LIVE=1, a stored test account sign-in and an added shared folder"]
+async fn live_added_shared_folders_with_and_without_the_header() -> Live {
+    let Some(kind) = live_account()? else {
+        return Ok(());
+    };
+    let (session, identity, _) = stored_session(kind)?;
+    let graph = Graph::new(session);
+    let drive = DriveId::new(identity.drive_id()).map_err(|error| error.to_string())?;
+    let mut listed = Vec::new();
+    for added_folders in [false, true] {
+        let (items, _, _) = enumerate(&graph, &drive, added_folders).await?;
+        let shortcuts = items
+            .values()
+            .filter(|item| {
+                matches!(item, ItemChange::Present(item) if matches!(item.kind, ItemKind::Shortcut(_)))
+            })
+            .count();
+        eprintln!(
+            "with the header: {added_folders}; {} items, {shortcuts} shortcuts",
+            items.len()
+        );
+        listed.push((shortcuts, items.into_keys().collect::<Vec<_>>()));
+    }
+    if listed[0].0 == 0 && listed[1].0 == 0 {
+        return Err(
+            "no shared folder either way: add one to the test account, or delta leaves it out \
+             whatever is asked"
+                .to_owned(),
+        );
+    }
+    if listed[0] != listed[1] {
+        return Err(
+            "the header changes what delta lists: decide again whether to send it".to_owned(),
+        );
+    }
     Ok(())
 }

@@ -152,6 +152,25 @@ async fn declining_is_cancelled_by_user() {
 }
 
 #[tokio::test]
+async fn the_device_code_never_comes_back_in_an_error() {
+    let fake = FakeMicrosoft::start().await;
+    let start = fixture("devicecode.json");
+    let parsed: serde_json::Value = serde_json::from_str(&start).unwrap();
+    let secret = parsed["device_code"].as_str().unwrap();
+    device_code(&fake, json(200, &start)).await;
+    let answer = serde_json::json!({
+        "error": "invalid_grant",
+        "error_description": format!("AADSTS70000: '{secret}' is not valid."),
+    });
+    poll_answers(&fake, vec![json(400, &answer.to_string())]).await;
+    let attempt = fake.oauth.start_device_sign_in().await.unwrap();
+    let error = attempt.finish().await.unwrap_err();
+    let shown = format!("{error:?} {}", error.details_text().unwrap());
+    assert!(!shown.contains(secret), "{shown}");
+    assert!(shown.contains("'[removed]' is not valid."), "{shown}");
+}
+
+#[tokio::test]
 async fn an_expired_code_is_timed_out() {
     let fake = FakeMicrosoft::start().await;
     device_code(&fake, json(200, &fixture("devicecode.json"))).await;

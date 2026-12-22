@@ -40,6 +40,9 @@ pub const SCOPES: &str = "openid profile offline_access User.Read Files.ReadWrit
 /// The scopes the token must carry; a sign-in granting fewer is refused.
 const REQUIRED_SCOPES: &[&str] = &["User.Read", "Files.ReadWrite.All"];
 
+/// The fields of a token request that hold a secret.
+const SECRET_FIELDS: &[&str] = &["code", "code_verifier", "device_code", "refresh_token"];
+
 /// The redirect URI registered for the built-in client id, and the one a user's own app
 /// registration needs ("Mobile and desktop applications"). Microsoft lets the port of a
 /// loopback redirect vary, so each sign-in uses `http://localhost:{port}` with a port of its
@@ -308,7 +311,8 @@ impl OAuthClient {
         }
     }
 
-    /// One `POST` to the token endpoint: the tokens, or Microsoft's OAuth error as data.
+    /// One `POST` to the token endpoint: the tokens, or Microsoft's OAuth error as data, without
+    /// the secrets that were sent.
     async fn token_request(
         &self,
         form: &[(&str, &str)],
@@ -323,7 +327,12 @@ impl OAuthClient {
         if status.is_success() {
             return parse_token_response(&body, &self.inner.client_id).map(Ok);
         }
-        match parse_oauth_error(&body, Some(status.as_u16())) {
+        let secrets: Vec<&str> = form
+            .iter()
+            .filter(|(name, _)| SECRET_FIELDS.contains(name))
+            .map(|(_, value)| *value)
+            .collect();
+        match parse_oauth_error(&body, Some(status.as_u16()), &secrets) {
             Some(details) => Ok(Err(details)),
             None => Err(Error::Provider {
                 details: Box::new(status_only(status.as_u16())),
@@ -377,7 +386,7 @@ pub(crate) struct RefreshFailure {
 }
 
 fn oauth_failure(body: &[u8], status: u16, stage: OAuthStage) -> Error {
-    match parse_oauth_error(body, Some(status)) {
+    match parse_oauth_error(body, Some(status), &[]) {
         Some(details) => classify_oauth_error(details, stage, None),
         None => Error::Provider {
             details: Box::new(status_only(status)),

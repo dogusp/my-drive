@@ -45,6 +45,12 @@ pub enum Error {
         /// The file.
         path: PathBuf,
     },
+    /// Another process, or another [`crate::Store`] of this one, has the account's database open.
+    #[error("the state database {path} is in use by another my-drive")]
+    InUse {
+        /// The database.
+        path: PathBuf,
+    },
     /// A newer version of my-drive wrote the database; this one does not change it.
     #[error(
         "{path} was written by a newer my-drive (schema {found}, this one reads up to \
@@ -67,10 +73,12 @@ pub enum Error {
         /// What SQLite or the check said.
         detail: String,
     },
-    /// A folder or file operation failed; nothing was set aside or replaced.
+    /// A folder or file operation failed. The database's content is as it was; when it happened
+    /// while an unreadable database was being replaced, the next [`crate::Store::open`] goes on
+    /// from wherever that stopped, and still reports the replacement.
     #[error("cannot {what} {path}")]
     Io {
-        /// What failed: "create", "open", "read", "rename", "sync".
+        /// What failed: "create", "open", "read", "rename", "remove", "lock", "sync".
         what: &'static str,
         /// The folder or file.
         path: PathBuf,
@@ -79,7 +87,9 @@ pub enum Error {
         source: io::Error,
     },
     /// SQLite could not do it now (disk full, the file locked by another process, an I/O
-    /// error); the database is left as it was.
+    /// error). Nothing of the call was applied: its transaction was rolled back, or is when the
+    /// database is next opened. The files need not be the same byte for byte: opening a database
+    /// can bring it to this version's schema and journal, and apply what its log still held.
     #[error("the state database {path} cannot be used now")]
     Unavailable {
         /// The file.
@@ -89,13 +99,29 @@ pub enum Error {
         source: Source,
     },
     /// A delta page breaks a rule (for example a second root, or an item that is its own
-    /// parent); nothing of it was applied and the cursor did not move.
+    /// parent); nothing of it was applied and the cursor did not move. Asking for the same page
+    /// may well give the same answer: [`crate::Store::recover`] ([`crate::Failure::PageRefused`])
+    /// says where to go on.
     #[error("a delta page was refused, nothing of it was applied: {0}")]
     InvalidPage(String),
     /// The page was fetched with a cursor that is no longer the drive's (a restart or a resync
     /// came in between); nothing of it was applied.
     #[error("the delta page was fetched with a cursor that is no longer current")]
     StaleCursor,
+    /// The sequence does not get anywhere: a page names the link it came from as the next one,
+    /// or too many pages in a row listed nothing the sequence had not listed. Nothing of the
+    /// page was applied; [`crate::Store::recover`] ([`crate::Failure::LinkRefused`]) says where to
+    /// go on.
+    #[error("the change sequence does not end: its pages bring nothing new")]
+    Endless,
+    /// A change sequence lists a root with another id than the drive's. Nothing of the page was
+    /// applied; only a full enumeration can take a new root in ([`crate::Store::recover`] with
+    /// [`crate::Failure::RootReplaced`]).
+    #[error("the drive's root has another id; it has to be enumerated again")]
+    RootReplaced,
+    /// The tree is not what a completed sequence left, so nothing may be planned against it.
+    #[error("the drive's tree is not settled")]
+    NotSettled,
     /// The drive is not in this database.
     #[error("the drive is not in this state database")]
     UnknownDrive,

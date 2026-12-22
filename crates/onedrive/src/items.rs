@@ -5,18 +5,25 @@
 //!
 //! - Unknown fields are ignored, and an optional field that is missing, `null` or of another
 //!   type than documented counts as absent (a malformed `size` is an unknown size, a malformed
-//!   `quickXorHash` an unknown hash).
-//! - What the tree is built from is required and checked, or the whole page is refused
-//!   ([`Error::InvalidResponse`], nothing of it is used): every item's id; a present item's
-//!   name (non-empty, no `/`, no NUL, at most [`MAX_NAME_LEN`] bytes) and, unless it is the
-//!   root, its parent's id; that the item belongs to the drive asked for; that a page names at
-//!   most one root and never reports the root deleted. An item is never dropped on its own: a
-//!   page missing one would make it look deleted once a full enumeration ends.
+//!   `quickXorHash` an unknown hash). A facet is an object: `"deleted": false`, a number or text
+//!   says nothing, least of all that an item is deleted.
+//! - A present item whose name or parent cannot be used (no name, one that is empty, too long
+//!   or holds `/` or NUL; no parent, one that is not an id, or itself), and an item Graph says is
+//!   of another drive, present or deleted, is handed on as
+//!   [`ItemChange::Unusable`] with its id and the reason: it counts as listed, so it never looks
+//!   deleted, and it is reported, never synced and never dropped. One such item must not stop
+//!   the account's other changes. The root needs neither, so neither is checked for it, and a
+//!   deleted item's bad name or parent counts as absent.
+//! - Only what leaves no safe reading refuses the whole page ([`Error::InvalidResponse`],
+//!   nothing of it is used): an invalid item id, a root of another drive, and a page after which
+//!   the drive would have no root or two (judged by each item's last entry, not on the way). The
+//!   refusal is logged with the item's id, never its name.
 //! - Memory is bounded: a page's body is capped before it is read
 //!   ([`PAGE_BODY_CAP`](crate::listing::PAGE_BODY_CAP)) and a page holds at most
 //!   [`MAX_PAGE_ITEMS`] items, counted while it is read, so a hostile server can make a page
 //!   fail but not allocate without bound. No value read here is ever indexed or unwrapped.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -40,8 +47,14 @@ pub const MAX_NAME_LEN: usize = 2048;
 /// refuses one that would make a page's items take unbounded memory.
 pub const MAX_PAGE_ITEMS: usize = 5_000;
 
+/// The name Graph gives a drive's root, for a root it gives none that can be used.
+const ROOT_NAME: &str = "root";
+
 /// The longest `eTag` or `cTag` kept, in bytes; a longer one is treated as absent.
 const MAX_TAG_LEN: usize = 1024;
+
+/// The most characters of an item id that is not valid that a log line holds.
+const MAX_LOGGED_ID: usize = 80;
 
 /// The longest MIME type or package type kept, in bytes; a longer one is treated as absent.
 const MAX_SHORT_TEXT_LEN: usize = 255;
@@ -167,6 +180,10 @@ impl fmt::Display for DriveId {
 /// [`MAX_NAME_LEN`] bytes. Nothing else is changed or checked here: whether Linux can hold it
 /// (`.`, `..`, more than 255 bytes) is the local side's to report (ARCHITECTURE §6, "Names one
 /// side cannot hold"), and local paths are never built from it directly.
+///
+/// Control characters (line breaks, escape sequences) and bidirectional overrides pass through
+/// as they are, since they are part of the item's name. Wherever a name is shown, ARCHITECTURE
+/// §10's rule applies: "Text from content is plain text".
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ItemName(String);
 
@@ -213,7 +230,7 @@ pub struct ParentReference {
     /// The parent folder's id.
     pub id: ItemId,
     /// The drive the parent is in, when Graph says (always the drive that was asked for: an
-    /// item of another drive refuses the page).
+    /// item of another drive is unusable).
     pub drive_id: Option<DriveId>,
     /// The parent's path (`/drive/root:/Folder`), percent-encoded, as Graph gives it. Only
     /// listings of children carry it; delta never does ("track items by id"). Informative
@@ -354,12 +371,63 @@ pub struct DeletedItem {
     pub kind: ItemKind,
 }
 
+/// Why an item that exists cannot be used ([`UnusableItem`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum UnusableReason {
+    /// It has no name, or one that is empty, longer than [`MAX_NAME_LEN`] bytes, or holds `/`
+    /// or NUL.
+    Name,
+    /// Graph gave no parent id for it, and it is not the root.
+    NoParent,
+    /// Its parent's id, or the parent's drive id, is not an id.
+    InvalidParent,
+    /// It names itself as its parent.
+    OwnParent,
+    /// Graph says it is in another drive than the one asked for. Whatever else it says of the
+    /// item, a deletion included, may be about something else.
+    OtherDrive,
+}
+
+impl UnusableReason {
+    /// What is wrong, a fixed sentence for logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Name => "its name is missing, empty, too long, or holds `/` or NUL",
+            Self::NoParent => "it has no parent",
+            Self::InvalidParent => "its parent's id is not valid",
+            Self::OwnParent => "it is its own parent",
+            Self::OtherDrive => "it belongs to another drive than the one asked for",
+        }
+    }
+}
+
+/// An item that exists but that Graph describes in a way no tree can hold. It counts as
+/// listed (it is not deleted), and is reported and never synced, with everything below it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UnusableItem {
+    /// Its id.
+    pub id: ItemId,
+    /// What is wrong; when several things are, the first of: another drive, the name, the parent.
+    pub reason: UnusableReason,
+    /// Its name as Graph gave it, cut to [`MAX_NAME_LEN`] bytes, when there is any text: only to
+    /// show the user which item it is, as plain text. It may hold `/` and NUL, and is never
+    /// part of a path or a log line.
+    pub name: Option<String>,
+    /// Its parent's id, when that is valid.
+    pub parent: Option<ItemId>,
+}
+
 /// One entry of a delta page: an item's latest state. The same id may appear more than once
 /// in a sequence; the last one counts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ItemChange {
     /// The item exists as described.
     Present(DriveItem),
+    /// The item exists, but its name or parent cannot be used.
+    Unusable(UnusableItem),
     /// The item was deleted.
     Deleted(DeletedItem),
 }
@@ -370,6 +438,7 @@ impl ItemChange {
     pub fn id(&self) -> &ItemId {
         match self {
             Self::Present(item) => &item.id,
+            Self::Unusable(item) => &item.id,
             Self::Deleted(item) => &item.id,
         }
     }
@@ -396,7 +465,8 @@ impl<'de, T: DeserializeOwned> Deserialize<'de> for Lenient<T> {
     }
 }
 
-/// A facet: its presence is what counts (`null` is absence); its content is read leniently.
+/// A facet: an object, whose presence is what counts; its content is read leniently. A value of
+/// any other type is absence.
 #[derive(Default)]
 pub(crate) enum Facet<T> {
     #[default]
@@ -420,7 +490,7 @@ impl<T> Facet<T> {
 impl<'de, T: DeserializeOwned> Deserialize<'de> for Facet<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = serde_json::Value::deserialize(deserializer)?;
-        if value.is_null() {
+        if !value.is_object() {
             return Ok(Self::Absent);
         }
         Ok(Self::Present(T::deserialize(value).ok()))
@@ -556,7 +626,11 @@ impl<'de> Deserialize<'de> for BoundedItems {
 
 // --- From what Graph sends to the typed items ----------------------------------------------
 
-fn refuse(reason: &'static str) -> Error {
+/// Refuses the page because of the item `id`, logged so the fault can be found: the id only,
+/// escaped and cut, since it may be the very thing that is not valid. Never the name.
+fn refuse(id: &str, reason: &'static str) -> Error {
+    let shown: String = id.chars().take(MAX_LOGGED_ID).collect();
+    tracing::warn!(item = ?shown, reason, "a page of drive items was refused");
     Error::InvalidResponse { reason }
 }
 
@@ -573,37 +647,69 @@ fn non_negative(value: Option<i64>) -> Option<u64> {
     value.and_then(|value| u64::try_from(value).ok())
 }
 
-/// The parent of an item of `drive`: refuses one in another drive or with an invalid id;
-/// `None` when Graph gave no parent id.
-fn parent(
-    raw: Option<RawParentReference>,
-    drive: &DriveId,
-) -> Result<Option<ParentReference>, Error> {
+/// What an item's `parentReference` says.
+enum Parent {
+    /// A parent that can be used.
+    Usable(ParentReference),
+    /// None, or one that cannot be used.
+    Unusable(UnusableReason),
+}
+
+/// The parent of the item `id` of `drive`.
+fn parent(id: &ItemId, raw: Option<RawParentReference>, drive: &DriveId) -> Parent {
     let Some(raw) = raw else {
-        return Ok(None);
+        return Parent::Unusable(UnusableReason::NoParent);
     };
-    let drive_id = match raw.drive_id.0 {
-        Some(text) => {
-            let id = DriveId::new(&text)
-                .map_err(|_| refuse("an item's parent drive id is not valid"))?;
-            if !drive.same_drive(&id) {
-                return Err(refuse(
-                    "an item belongs to another drive than the one asked for",
-                ));
-            }
-            Some(id)
-        }
+    let drive_id = match raw.drive_id.0.as_deref().map(DriveId::new) {
         None => None,
+        Some(Ok(given)) if drive.same_drive(&given) => Some(given),
+        Some(Ok(_)) => return Parent::Unusable(UnusableReason::OtherDrive),
+        Some(Err(_)) => return Parent::Unusable(UnusableReason::InvalidParent),
     };
-    let Some(id) = raw.id.0 else {
-        return Ok(None);
-    };
-    let id = ItemId::new(&id).map_err(|_| refuse("an item's parent id is not valid"))?;
-    Ok(Some(ParentReference {
+    match raw.id.0.as_deref().map(ItemId::new) {
+        None => Parent::Unusable(UnusableReason::NoParent),
+        Some(Err(_)) => Parent::Unusable(UnusableReason::InvalidParent),
+        Some(Ok(parent)) if parent == *id => Parent::Unusable(UnusableReason::OwnParent),
+        Some(Ok(parent)) => Parent::Usable(ParentReference {
+            id: parent,
+            drive_id,
+            path: capped(raw.path.0, MAX_PATH_LEN),
+        }),
+    }
+}
+
+/// Text cut to at most `cap` bytes, on a character boundary.
+fn cut(mut text: String, cap: usize) -> String {
+    if text.len() > cap {
+        let mut end = cap;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
+}
+
+/// The item `id`, which exists but cannot be used.
+fn unusable(
+    id: ItemId,
+    reason: UnusableReason,
+    name: Option<String>,
+    parent: Option<ItemId>,
+) -> ItemChange {
+    tracing::warn!(
+        item = id.as_str(),
+        reason = reason.as_str(),
+        "an item of the drive cannot be used; it is reported and not synced"
+    );
+    ItemChange::Unusable(UnusableItem {
         id,
-        drive_id,
-        path: capped(raw.path.0, MAX_PATH_LEN),
-    }))
+        reason,
+        name: name
+            .filter(|name| !name.is_empty())
+            .map(|name| cut(name, MAX_NAME_LEN)),
+        parent,
+    })
 }
 
 /// The kind an item's facets give, in [`ItemKind`]'s order (the root is handled first by
@@ -681,40 +787,61 @@ struct KindFacets {
 
 /// One item of a page of `drive`, checked.
 pub(crate) fn convert(raw: RawItem, drive: &DriveId) -> Result<ItemChange, Error> {
-    let id = ItemId::new(&raw.id).map_err(|_| refuse("an item id is not valid"))?;
+    let id = ItemId::new(&raw.id).map_err(|_| refuse(&raw.id, "an item id is not valid"))?;
     let is_root = raw.root.is_present();
-    let parent = parent(raw.parent_reference.0, drive)?;
-    if parent.as_ref().is_some_and(|parent| parent.id == id) {
-        return Err(refuse("an item is its own parent"));
-    }
+    let parent = parent(&id, raw.parent_reference.0, drive);
     let facets = KindFacets {
         package: raw.package,
         folder: raw.folder,
         file: raw.file,
     };
 
-    if raw.deleted.is_present() {
+    if matches!(parent, Parent::Unusable(UnusableReason::OtherDrive)) {
         if is_root {
-            return Err(refuse("the drive's root was reported deleted"));
+            return Err(refuse(id.as_str(), "the root is of another drive"));
         }
-        let kind = kind(raw.remote_item, facets);
+        return Ok(unusable(id, UnusableReason::OtherDrive, raw.name.0, None));
+    }
+    if raw.deleted.is_present() {
+        let kind = if is_root {
+            ItemKind::Root
+        } else {
+            kind(raw.remote_item, facets)
+        };
         return Ok(ItemChange::Deleted(DeletedItem {
             id,
             name: raw.name.0.and_then(|name| ItemName::new(&name).ok()),
-            parent,
+            parent: match parent {
+                Parent::Usable(parent) => Some(parent),
+                Parent::Unusable(_) => None,
+            },
             kind,
         }));
     }
 
-    let name = raw.name.0.ok_or(refuse("an item has no name"))?;
-    let name = ItemName::new(&name)
-        .map_err(|_| refuse("an item's name is empty, too long, or holds `/` or NUL"))?;
-    let (kind, parent) = if is_root {
-        // A work drive's root carries a `parentReference` naming only its drive, checked
-        // above; the root has no parent.
-        (ItemKind::Root, None)
+    let name = raw.name.0;
+    let (name, kind, parent) = if is_root {
+        // A drive's root has no parent (a work drive's names only its drive, checked above),
+        // and its name is only shown: neither can make the drive unusable.
+        let name = name
+            .and_then(|name| ItemName::new(&name).ok())
+            .unwrap_or_else(|| ItemName(ROOT_NAME.to_owned()));
+        (name, ItemKind::Root, None)
     } else {
-        let parent = parent.ok_or(refuse("an item has no parent"))?;
+        let checked = name.as_deref().map(ItemName::new);
+        let (checked, parent) = match (checked, parent) {
+            (Some(Ok(checked)), Parent::Usable(parent)) => (checked, parent),
+            (Some(Ok(_)), Parent::Unusable(reason)) => {
+                return Ok(unusable(id, reason, name, None));
+            }
+            (None | Some(Err(_)), parent) => {
+                let parent = match parent {
+                    Parent::Usable(parent) => Some(parent.id),
+                    Parent::Unusable(_) => None,
+                };
+                return Ok(unusable(id, UnusableReason::Name, name, parent));
+            }
+        };
         let kind = kind(raw.remote_item, facets);
         if matches!(
             kind,
@@ -729,7 +856,7 @@ pub(crate) fn convert(raw: RawItem, drive: &DriveId) -> Result<ItemChange, Error
                 "Graph gave a quickXorHash that is not valid; the file's hash is unknown"
             );
         }
-        (kind, Some(parent))
+        (checked, kind, Some(parent))
     };
     let file_system = raw.file_system_info.0;
     let (created, modified) = match file_system {
@@ -753,35 +880,51 @@ pub(crate) fn convert(raw: RawItem, drive: &DriveId) -> Result<ItemChange, Error
     }))
 }
 
-/// Every item of a page of `drive`, checked: refuses the page when one item is invalid, when
-/// it names two roots, or when it reports the root deleted.
+/// Every item of a page of `drive`, checked: refuses the page when an item's id is not valid, and
+/// when the page leaves the drive with two roots or with its root deleted.
 pub(crate) fn convert_all(raw: Vec<RawItem>, drive: &DriveId) -> Result<Vec<ItemChange>, Error> {
-    let mut root: Option<ItemId> = None;
-    let mut items = Vec::with_capacity(raw.len());
-    for raw in raw {
-        let item = convert(raw, drive)?;
-        if let ItemChange::Present(DriveItem {
-            id,
-            kind: ItemKind::Root,
-            ..
-        }) = &item
-        {
-            match &root {
-                Some(known) if known != id => {
-                    return Err(refuse("a page names two different roots"));
-                }
-                _ => root = Some(id.clone()),
-            }
-        }
-        items.push(item);
+    let items = raw
+        .into_iter()
+        .map(|raw| convert(raw, drive))
+        .collect::<Result<Vec<_>, _>>()?;
+    let is_root = |item: &ItemChange| {
+        matches!(
+            item,
+            ItemChange::Present(DriveItem {
+                kind: ItemKind::Root,
+                ..
+            }) | ItemChange::Deleted(DeletedItem {
+                kind: ItemKind::Root,
+                ..
+            })
+        )
+    };
+    // What the page ends with for every item it calls a root: the last entry counts.
+    let mut roots: BTreeMap<&ItemId, &ItemChange> = items
+        .iter()
+        .filter(|item| is_root(item))
+        .map(|item| (item.id(), item))
+        .collect();
+    if roots.is_empty() {
+        return Ok(items);
     }
-    // The root listed present and then deleted in the same page is the root deleted.
-    if let Some(root) = &root
-        && items
-            .iter()
-            .any(|item| matches!(item, ItemChange::Deleted(deleted) if &deleted.id == root))
-    {
-        return Err(refuse("the drive's root was reported deleted"));
+    for item in &items {
+        if let Some(last) = roots.get_mut(item.id()) {
+            *last = item;
+        }
+    }
+    let mut present = roots
+        .iter()
+        .filter(|(_, last)| !matches!(last, ItemChange::Deleted(_)));
+    match (present.next(), present.next()) {
+        (Some(_), Some((second, _))) => {
+            return Err(refuse(second.as_str(), "a page names two different roots"));
+        }
+        (None, _) => {
+            let deleted = roots.keys().next().map_or("", |id| id.as_str());
+            return Err(refuse(deleted, "the drive's root was reported deleted"));
+        }
+        (Some(_), None) => {}
     }
     Ok(items)
 }
@@ -922,13 +1065,37 @@ mod tests {
                 mime_type: None
             }
         );
-        // A file facet of another shape is still a file.
+    }
+
+    /// A facet is an object. Anything else in its place says nothing: `false` must not delete an
+    /// item, make it the root, or make a file a folder.
+    #[test]
+    fn a_facet_that_is_no_object_does_not_count() {
+        for value in [
+            "false",
+            "true",
+            "0",
+            "1",
+            "\"\"",
+            "\"deleted\"",
+            "[]",
+            "null",
+        ] {
+            let json = format!(
+                r#"{{"id":"i","name":"x","parentReference":{{"id":"p"}},"file":{{}},"deleted":{value},"root":{value},"folder":{value},"package":{value},"remoteItem":{value}}}"#
+            );
+            let ItemChange::Present(item) = one(&json).unwrap() else {
+                panic!("{json}");
+            };
+            assert!(matches!(item.kind, ItemKind::File { .. }), "{json}");
+        }
+        // Without any facet it is kept, and never synced.
         let ItemChange::Present(item) =
             one(r#"{"id":"i","name":"x","parentReference":{"id":"p"},"file":true}"#).unwrap()
         else {
             panic!();
         };
-        assert!(matches!(item.kind, ItemKind::File { .. }));
+        assert_eq!(item.kind, ItemKind::Unknown);
     }
 
     #[test]
@@ -984,7 +1151,7 @@ mod tests {
         .unwrap()
         {
             ItemChange::Present(item) => item.kind,
-            ItemChange::Deleted(item) => panic!("{item:?}"),
+            other => panic!("{other:?}"),
         };
         assert_eq!(
             kind(r#","folder":{"childCount":3}"#),
@@ -1025,7 +1192,7 @@ mod tests {
     }
 
     #[test]
-    fn the_root_has_no_parent_and_cannot_be_deleted() {
+    fn the_root_has_no_parent() {
         let ItemChange::Present(root) = one(
             r#"{"id":"01ROOT","name":"root","root":{},"folder":{"childCount":2},"parentReference":{"driveId":"0a1b2c3d4e5f6a7b","driveType":"personal"}}"#,
         )
@@ -1034,10 +1201,46 @@ mod tests {
         };
         assert_eq!(root.kind, ItemKind::Root);
         assert_eq!(root.parent, None);
-        assert_eq!(
-            reason(one(r#"{"id":"01ROOT","root":{},"deleted":{}}"#)),
-            "the drive's root was reported deleted"
-        );
+    }
+
+    /// The root is judged by what the whole page says of it.
+    #[test]
+    fn a_page_ends_with_one_root_or_says_nothing_of_it() {
+        const HERE: &str = r#"{"id":"r","name":"root","root":{}}"#;
+        const GONE: &str = r#"{"id":"r","root":{},"deleted":{}}"#;
+        const GONE_BY_ID: &str = r#"{"id":"r","deleted":{}}"#;
+        const OTHER: &str = r#"{"id":"s","name":"root","root":{}}"#;
+        let deleted = Some("the drive's root was reported deleted");
+        let two = Some("a page names two different roots");
+        for (page, expected) in [
+            (&[][..], None),
+            (&[HERE, HERE], None),
+            (&[GONE, HERE], None),
+            (&[GONE_BY_ID, HERE], None),
+            // Only the database knows that this one was the root.
+            (&[GONE_BY_ID], None),
+            (&[GONE], deleted),
+            (&[HERE, GONE], deleted),
+            (&[HERE, GONE_BY_ID], deleted),
+            (&[HERE, OTHER], two),
+            // Replaced: the database asks for a full enumeration.
+            (&[GONE, OTHER], None),
+            (&[HERE, OTHER, GONE], None),
+        ] {
+            let raw: Vec<RawItem> = page
+                .iter()
+                .map(|item| serde_json::from_str(item).unwrap())
+                .collect();
+            let found = match convert_all(raw, &drive()) {
+                Ok(items) => {
+                    assert_eq!(items.len(), page.len());
+                    None
+                }
+                Err(Error::InvalidResponse { reason }) => Some(reason),
+                Err(error) => panic!("{error}"),
+            };
+            assert_eq!(found, expected, "{page:?}");
+        }
     }
 
     #[test]
@@ -1064,49 +1267,172 @@ mod tests {
     }
 
     #[test]
-    fn what_the_tree_needs_refuses_the_page() {
+    fn what_leaves_no_safe_reading_refuses_the_page() {
         for (json, expected) in [
             (r#"{"id":"","name":"x"}"#, "an item id is not valid"),
             (r#"{"id":"..","name":"x"}"#, "an item id is not valid"),
             (
-                r#"{"id":"i","parentReference":{"id":"p"}}"#,
-                "an item has no name",
-            ),
-            (
-                r#"{"id":"i","name":"a/b","parentReference":{"id":"p"}}"#,
-                "an item's name is empty, too long, or holds `/` or NUL",
-            ),
-            (
-                r#"{"id":"i","name":"a\u0000b","parentReference":{"id":"p"}}"#,
-                "an item's name is empty, too long, or holds `/` or NUL",
-            ),
-            (r#"{"id":"i","name":"x"}"#, "an item has no parent"),
-            (
-                r#"{"id":"i","name":"x","parentReference":{"driveId":"0a1b2c3d4e5f6a7b"}}"#,
-                "an item has no parent",
-            ),
-            (
-                r#"{"id":"i","name":"x","parentReference":{"id":"i"}}"#,
-                "an item is its own parent",
-            ),
-            (
-                r#"{"id":"i","name":"x","parentReference":{"id":"p x"}}"#,
-                "an item's parent id is not valid",
-            ),
-            (
-                r#"{"id":"i","name":"x","parentReference":{"id":"p","driveId":"ffffffffffffffff"}}"#,
-                "an item belongs to another drive than the one asked for",
-            ),
-            (
-                r#"{"id":"i","deleted":{},"parentReference":{"id":"p","driveId":"b!other"}}"#,
-                "an item belongs to another drive than the one asked for",
-            ),
-            (
-                r#"{"id":"i","name":"x","parentReference":{"id":"p","driveId":"a b"}}"#,
-                "an item's parent drive id is not valid",
+                r#"{"id":"i","name":"root","root":{},"parentReference":{"driveId":"b!other"}}"#,
+                "the root is of another drive",
             ),
         ] {
             assert_eq!(reason(one(json)), expected, "{json}");
+        }
+    }
+
+    /// An item Graph says is another drive's is not used for anything, and stops nothing. Whose
+    /// deletion it is when it says deleted is not known either.
+    #[test]
+    fn an_item_of_another_drive_is_unusable() {
+        for json in [
+            r#"{"id":"i","name":"x","file":{},"parentReference":{"id":"p","driveId":"ffffffffffffffff"}}"#,
+            r#"{"id":"i","name":"x","deleted":{},"parentReference":{"id":"p","driveId":"b!other"}}"#,
+        ] {
+            assert_eq!(
+                one(json).unwrap(),
+                ItemChange::Unusable(UnusableItem {
+                    id: ItemId::new("i").unwrap(),
+                    reason: UnusableReason::OtherDrive,
+                    name: Some("x".to_owned()),
+                    parent: None,
+                }),
+                "{json}"
+            );
+        }
+    }
+
+    /// One item with a name or a parent no tree can hold is handed on as such, not dropped and
+    /// not a reason to refuse the others on its page.
+    #[test]
+    fn an_item_with_an_unusable_name_or_parent_is_handed_on_as_unusable() {
+        let long = "é".repeat(MAX_NAME_LEN);
+        let long_json = format!(r#"{{"id":"i","name":"{long}","parentReference":{{"id":"p"}}}}"#);
+        for (json, reason, name, parent) in [
+            (
+                r#"{"id":"i","parentReference":{"id":"p"}}"#,
+                UnusableReason::Name,
+                None,
+                Some("p"),
+            ),
+            (
+                r#"{"id":"i","name":7,"parentReference":{"id":"p"}}"#,
+                UnusableReason::Name,
+                None,
+                Some("p"),
+            ),
+            (
+                r#"{"id":"i","name":"","parentReference":{"id":"p"}}"#,
+                UnusableReason::Name,
+                None,
+                Some("p"),
+            ),
+            (
+                r#"{"id":"i","name":"a/b","folder":{},"parentReference":{"id":"p"}}"#,
+                UnusableReason::Name,
+                Some("a/b"),
+                Some("p"),
+            ),
+            (
+                r#"{"id":"i","name":"a\u0000b","parentReference":{"id":"p"}}"#,
+                UnusableReason::Name,
+                Some("a\0b"),
+                Some("p"),
+            ),
+            (
+                &long_json,
+                UnusableReason::Name,
+                Some(&long[..MAX_NAME_LEN]),
+                Some("p"),
+            ),
+            (
+                r#"{"id":"i","name":"a/b"}"#,
+                UnusableReason::Name,
+                Some("a/b"),
+                None,
+            ),
+            (
+                r#"{"id":"i","name":"x"}"#,
+                UnusableReason::NoParent,
+                Some("x"),
+                None,
+            ),
+            (
+                r#"{"id":"i","name":"x","parentReference":{"driveId":"0a1b2c3d4e5f6a7b"}}"#,
+                UnusableReason::NoParent,
+                Some("x"),
+                None,
+            ),
+            (
+                r#"{"id":"i","name":"x","parentReference":{"id":7}}"#,
+                UnusableReason::NoParent,
+                Some("x"),
+                None,
+            ),
+            (
+                r#"{"id":"i","name":"x","parentReference":{"id":"p x"}}"#,
+                UnusableReason::InvalidParent,
+                Some("x"),
+                None,
+            ),
+            (
+                r#"{"id":"i","name":"x","parentReference":{"id":"p","driveId":"a b"}}"#,
+                UnusableReason::InvalidParent,
+                Some("x"),
+                None,
+            ),
+            (
+                r#"{"id":"i","name":"x","parentReference":{"id":"i"}}"#,
+                UnusableReason::OwnParent,
+                Some("x"),
+                None,
+            ),
+        ] {
+            assert_eq!(
+                one(json).unwrap(),
+                ItemChange::Unusable(UnusableItem {
+                    id: ItemId::new("i").unwrap(),
+                    reason,
+                    name: name.map(str::to_owned),
+                    parent: parent.map(|parent| ItemId::new(parent).unwrap()),
+                }),
+                "{json}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_deleted_items_unusable_parent_counts_as_absent() {
+        for parent in [
+            r#"{"id":"p x"}"#,
+            r#"{"id":"i"}"#,
+            r#"{"id":"p","driveId":"a b"}"#,
+        ] {
+            let json = format!(r#"{{"id":"i","deleted":{{}},"parentReference":{parent}}}"#);
+            let ItemChange::Deleted(item) = one(&json).unwrap() else {
+                panic!("{json}");
+            };
+            assert_eq!(item.parent, None, "{json}");
+        }
+    }
+
+    #[test]
+    fn the_roots_name_and_parent_are_not_checked() {
+        for fields in [
+            "",
+            r#","name":null"#,
+            r#","name":"a/b""#,
+            r#","name":"root","parentReference":{"id":"01ROOT"}"#,
+            r#","name":"root","parentReference":{"id":"p x"}"#,
+            r#","name":"root","parentReference":{"id":"p","driveId":"a b"}"#,
+        ] {
+            let ItemChange::Present(root) =
+                one(&format!(r#"{{"id":"01ROOT","root":{{}}{fields}}}"#)).unwrap()
+            else {
+                panic!("{fields}");
+            };
+            assert_eq!(root.kind, ItemKind::Root, "{fields}");
+            assert_eq!(root.name.as_str(), "root", "{fields}");
+            assert_eq!(root.parent, None, "{fields}");
         }
     }
 

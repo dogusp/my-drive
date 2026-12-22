@@ -2,13 +2,13 @@
 //! the drive's items are read in `listing`, through the same requests.
 
 use reqwest::StatusCode;
-use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue};
+use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderName, HeaderValue};
 use serde::Deserialize;
 use url::Url;
 use zeroize::Zeroizing;
 
 use crate::endpoints::Endpoints;
-use crate::error::{Error, ProviderDetails, parse_graph_error};
+use crate::error::{Error, GraphErrorBody, ProviderDetails};
 use crate::guid::TenantId;
 use crate::http::{self, Idempotent};
 use crate::identity::{AccountIdentity, AccountKind, DriveType, IdentityParts, Quota, RawQuota};
@@ -30,12 +30,15 @@ pub struct Graph {
     session: Session,
 }
 
-/// A Graph answer: the body of a success, or Microsoft's error with the body it came in.
+/// `Prefer`, which Graph reads for optional behaviour (ARCHITECTURE §5, "Headers").
+const PREFER: HeaderName = HeaderName::from_static("prefer");
+
+/// A Graph answer: the body of a success, or Microsoft's error, its details and as parsed.
 pub(crate) enum Answer {
     Ok(Zeroizing<Vec<u8>>),
     Failed {
         details: ProviderDetails,
-        body: Zeroizing<Vec<u8>>,
+        error: GraphErrorBody,
     },
 }
 
@@ -161,13 +164,20 @@ impl Graph {
                 .map_err(|_| Error::InvalidResponse {
                     reason: "a Graph address could not be built",
                 })?;
-        self.get_url(url, http::BODY_CAP).await
+        self.get_url(url, http::BODY_CAP, None).await
     }
 
     /// A `GET` of `url` (on Graph: the caller checked it) with the access token: waits for a
     /// request slot, retries what Microsoft asks to retry, refreshes once on `401` and then
-    /// gives up with [`Error::SignInAgain`]. Reads at most `cap` bytes of the answer.
-    pub(crate) async fn get_url(&self, url: Url, cap: usize) -> Result<Answer, Error> {
+    /// gives up with [`Error::SignInAgain`]. Reads at most `cap` bytes of a success and
+    /// [`ERROR_BODY_CAP`](http::ERROR_BODY_CAP) of an error. `prefer` is the `Prefer` header, if
+    /// any.
+    pub(crate) async fn get_url(
+        &self,
+        url: Url,
+        cap: usize,
+        prefer: Option<&'static str>,
+    ) -> Result<Answer, Error> {
         let inner = &self.session.inner;
         let endpoints = &inner.oauth.inner.endpoints;
         // The semaphore is never closed; were it, the request would simply go without a slot.
@@ -178,13 +188,17 @@ impl Graph {
             let authorization = bearer(&token)?;
             let response = http::send(
                 || {
-                    inner
+                    let request = inner
                         .oauth
                         .inner
                         .http
                         .get(url.clone())
                         .header(AUTHORIZATION, authorization.clone())
-                        .header(ACCEPT, "application/json")
+                        .header(ACCEPT, "application/json");
+                    match prefer {
+                        Some(prefer) => request.header(PREFER, prefer),
+                        None => request,
+                    }
                 },
                 Idempotent::Yes,
                 &inner.throttle,
@@ -192,11 +206,15 @@ impl Graph {
             )
             .await?;
             let status = response.status();
-            let body = http::read_body_capped(response, cap).await?;
+            if status.is_success() {
+                return http::read_body_capped(response, cap).await.map(Answer::Ok);
+            }
+            let error = GraphErrorBody::parse(&http::read_error_body(response).await?);
+            let details = error.details(status.as_u16());
             if status == StatusCode::UNAUTHORIZED {
                 if refreshed {
                     return Err(Error::SignInAgain {
-                        details: Some(Box::new(parse_graph_error(&body, status.as_u16()))),
+                        details: Some(Box::new(details)),
                     });
                 }
                 tracing::debug!("Graph refused the access token; refreshing once");
@@ -204,13 +222,7 @@ impl Graph {
                 refreshed = true;
                 continue;
             }
-            if status.is_success() {
-                return Ok(Answer::Ok(body));
-            }
-            return Ok(Answer::Failed {
-                details: parse_graph_error(&body, status.as_u16()),
-                body,
-            });
+            return Ok(Answer::Failed { details, error });
         }
     }
 }

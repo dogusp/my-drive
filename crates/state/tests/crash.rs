@@ -20,8 +20,8 @@ use std::{
 
 use common::*;
 use my_drive_state::{
-    Cursor, DeltaItem, DeltaPage, OpenEvent, PageLink, Store, fuzzing::check_tree,
-    fuzzing::memory_store,
+    Cursor, DeltaItem, DeltaPage, OpenEvent, PageLink, Store,
+    fuzzing::{all_items, check_tree, memory_store},
 };
 
 /// Set in this test binary's environment when it runs itself as the writer that is killed.
@@ -75,9 +75,9 @@ fn page(number: u64) -> DeltaPage {
 
 /// How many pages a cursor says were applied.
 fn applied_pages(cursor: &Cursor) -> u64 {
-    match cursor {
-        Cursor::Start => 0,
-        Cursor::Resume(link) | Cursor::Changes(link) => {
+    match cursor.link() {
+        None => 0,
+        Some(link) => {
             let text = link.as_str();
             let number = text.rsplit('-').next().unwrap();
             number.parse().unwrap()
@@ -129,7 +129,7 @@ impl Replay {
                 .apply_delta_page(self.drive, &cursor, &page(self.pages))
                 .unwrap();
         }
-        self.store.tree(self.drive).all_items().unwrap()
+        all_items(&self.store.tree(self.drive))
     }
 }
 
@@ -158,7 +158,7 @@ fn a_writer_killed_at_any_moment_leaves_a_page_and_its_link_together() {
         child.kill().unwrap();
         child.wait().unwrap();
 
-        let opened = Store::open(dir.path(), &account()).unwrap();
+        let opened = Store::open(dir.path(), &account(), None).unwrap();
         assert!(
             matches!(opened.event, OpenEvent::Opened | OpenEvent::Created),
             "attempt {attempt}: {:?}",
@@ -174,13 +174,14 @@ fn a_writer_killed_at_any_moment_leaves_a_page_and_its_link_together() {
         let pages = applied_pages(&cursor);
         seen.insert(pages);
         assert_eq!(
-            store.tree(drive).all_items().unwrap(),
+            all_items(&store.tree(drive)),
             replay.after(pages),
             "attempt {attempt}: the tree is not the one of the {pages} pages its cursor names"
         );
         let status = store.tree(drive).status().unwrap();
         assert_eq!(status.revision, pages);
-        assert_eq!(status.complete, pages >= 7);
+        assert_eq!(status.complete(), pages >= 7);
+        assert_eq!(status.settled(), pages > 0 && pages.is_multiple_of(7));
         check_tree(&store.tree(drive));
         store.close().unwrap();
     }

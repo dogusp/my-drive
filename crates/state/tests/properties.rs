@@ -2,10 +2,16 @@
 //! edit, delete, restore from the recycle bin) change the model; a sync sends what changed as
 //! Graph's delta does (each changed item's latest state, in a random order, split into random
 //! pages, the children of a deleted folder sometimes left out); a resync enumerates everything
-//! again. After every sync:
+//! again, sometimes with a new id for every item, the root included. Items sometimes come
+//! without a usable name or parent, a restored folder sometimes alone, and some attempts at a sequence are abandoned after a few
+//! pages and restarted. After every sync:
 //!
 //! - the database's present items are exactly the model's, each with the model's path, kind,
-//!   name and size, and nothing is unreachable (no orphans, no loops);
+//!   name and size; what is unreachable is exactly the unusable items and what is below them (no
+//!   orphans, no loops), all of it reported. The one thing the database cannot know is that an
+//!   item last listed without a parent went with its folder when the provider does not say so:
+//!   exactly those items (and what is below them) stay, held back, until they are listed again
+//!   or a full enumeration ends;
 //! - the same history applied as one page per sync gives exactly the same database
 //!   (page by page equals all at once);
 //! - after every page, mid-sequence, the readers keep their rules (bounded walks, consistent
@@ -25,9 +31,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use common::{id, link};
 use my_drive_state::{
-    Cursor, DeltaItem, DeltaPage, DriveKey, ItemKind, ItemState, PageLink, RemoteEntry, ResyncKind,
-    Store, Tombstone,
-    fuzzing::{check_tree, memory_store},
+    DeltaItem, DeltaPage, DriveKey, HeldReason, ItemKind, ItemState, PageLink, Position,
+    RemoteEntry, ResyncKind, Store, Tombstone, UnusableItem, UnusableReason,
+    fuzzing::{abandon, all_items, check_tree, memory_store, resync},
 };
 use proptest::prelude::*;
 
@@ -57,6 +63,15 @@ enum Op {
     },
     Restore {
         target: usize,
+        /// The provider lists only the restored item, not what came back in it, as far as it had
+        /// listed that before (an item it never listed is always news).
+        alone: bool,
+    },
+    /// The provider describes the item without a usable name or parent, until it is renamed or
+    /// moved.
+    Break {
+        target: usize,
+        reason: UnusableReason,
     },
     Sync {
         seed: u64,
@@ -64,6 +79,8 @@ enum Op {
     },
     Resync {
         seed: u64,
+        /// Every item has another id from now on.
+        new_ids: bool,
     },
 }
 
@@ -75,9 +92,16 @@ fn op() -> impl Strategy<Value = Op> {
         2 => (any::<usize>(), any::<usize>()).prop_map(|(target, parent)| Op::Move { target, parent }),
         1 => (any::<usize>(), 0..1000_u64).prop_map(|(target, size)| Op::Edit { target, size }),
         1 => any::<usize>().prop_map(|target| Op::Delete { target }),
-        1 => any::<usize>().prop_map(|target| Op::Restore { target }),
+        1 => (any::<usize>(), any::<bool>())
+            .prop_map(|(target, alone)| Op::Restore { target, alone }),
         2 => (any::<u64>(), any::<bool>()).prop_map(|(seed, omit_children)| Op::Sync { seed, omit_children }),
-        1 => any::<u64>().prop_map(|seed| Op::Resync { seed }),
+        1 => (any::<u64>(), any::<bool>()).prop_map(|(seed, new_ids)| Op::Resync { seed, new_ids }),
+        1 => (any::<usize>(), prop_oneof![
+            Just(UnusableReason::Name),
+            Just(UnusableReason::NoParent),
+            Just(UnusableReason::InvalidParent),
+            Just(UnusableReason::OwnParent),
+        ]).prop_map(|(target, reason)| Op::Break { target, reason }),
     ]
 }
 
@@ -88,6 +112,7 @@ struct Node {
     folder: bool,
     size: u64,
     alive: bool,
+    broken: Option<UnusableReason>,
 }
 
 /// A small, fast, seeded random source for orders and page splits.
@@ -119,15 +144,61 @@ impl Rng {
 struct Model {
     nodes: BTreeMap<String, Node>,
     next: u32,
+    /// How often every item got a new id.
+    ids: u32,
     /// Changed since the last sync: each is sent with its latest state.
     changed: BTreeSet<String>,
     /// Changed by an operation of its own (not only by its folder's deletion).
     touched: BTreeSet<String>,
     /// The items deleted together, by the deleted top item: what a restore brings back.
     deleted_with: BTreeMap<String, Vec<String>>,
+    /// Deleted, but the provider left them out and the database cannot tell: they were last
+    /// listed without a parent, or below an item that was.
+    untold: BTreeSet<String>,
+    /// Every id the provider ever listed, as it sent it.
+    listed: BTreeSet<my_drive_state::ItemId>,
 }
 
 impl Model {
+    /// The id the provider gives the item now.
+    fn sent_id(&self, id: &str) -> my_drive_state::ItemId {
+        if self.ids == 0 {
+            common::id(id)
+        } else {
+            common::id(&format!("{id}~{}", self.ids))
+        }
+    }
+
+    /// Whether the item or a folder above it is unusable.
+    fn held_back(&self, id: &str) -> bool {
+        let mut current = id;
+        while current != "root" {
+            let node = &self.nodes[current];
+            if node.broken.is_some() {
+                return true;
+            }
+            current = &node.parent;
+        }
+        false
+    }
+
+    /// Whether the way up from the item, as the database knows it, ends before a folder in
+    /// `told` (the deletions the provider sent): at an item listed without a parent.
+    fn cut_off(&self, id: &str, told: &BTreeSet<String>) -> bool {
+        let mut current = id;
+        while !told.contains(current) {
+            let node = &self.nodes[current];
+            if node
+                .broken
+                .is_some_and(|reason| reason != UnusableReason::Name)
+            {
+                return true;
+            }
+            current = &node.parent;
+        }
+        false
+    }
+
     fn alive(&self, folders_only: bool) -> Vec<String> {
         self.nodes
             .iter()
@@ -173,6 +244,37 @@ impl Model {
         self.touched.insert(id.to_owned());
     }
 
+    fn break_item(&mut self, target: usize, reason: UnusableReason) {
+        let alive = self.alive(false);
+        if let Some(id) = alive.get(target % alive.len().max(1)).cloned() {
+            self.nodes.get_mut(&id).unwrap().broken = Some(reason);
+            self.touch(&id);
+        }
+    }
+
+    fn restore(&mut self, target: usize, alone: bool) {
+        let restorable: Vec<String> = self
+            .deleted_with
+            .keys()
+            .filter(|top| {
+                let parent = &self.nodes[*top].parent;
+                parent == "root" || self.nodes[parent].alive
+            })
+            .cloned()
+            .collect();
+        if let Some(top) = restorable.get(target % restorable.len().max(1)).cloned() {
+            let group = self.deleted_with.remove(&top).unwrap();
+            for member in group {
+                self.nodes.get_mut(&member).unwrap().alive = true;
+                if !alone || member == top || !self.listed.contains(&self.sent_id(&member)) {
+                    self.touch(&member);
+                } else if !self.touched.contains(&member) {
+                    self.changed.remove(&member);
+                }
+            }
+        }
+    }
+
     fn apply(&mut self, op: &Op) {
         match *op {
             Op::Create {
@@ -192,6 +294,7 @@ impl Model {
                         folder,
                         size: if folder { 0 } else { u64::from(self.next) },
                         alive: true,
+                        broken: None,
                     },
                 );
                 self.touch(&id);
@@ -199,7 +302,9 @@ impl Model {
             Op::Rename { target, name } => {
                 let alive = self.alive(false);
                 if let Some(id) = alive.get(target % alive.len().max(1)).cloned() {
-                    NAMES[name].clone_into(&mut self.nodes.get_mut(&id).unwrap().name);
+                    let node = self.nodes.get_mut(&id).unwrap();
+                    NAMES[name].clone_into(&mut node.name);
+                    node.broken = None;
                     self.touch(&id);
                 }
             }
@@ -214,13 +319,12 @@ impl Model {
                     .into_iter()
                     .filter(|folder| *folder != id && !below.contains(folder))
                     .collect();
-                self.nodes
-                    .get_mut(&id)
-                    .unwrap()
-                    .parent
-                    .clone_from(&parents[parent % parents.len()]);
+                let node = self.nodes.get_mut(&id).unwrap();
+                node.parent.clone_from(&parents[parent % parents.len()]);
+                node.broken = None;
                 self.touch(&id);
             }
+            Op::Break { target, reason } => self.break_item(target, reason),
             Op::Edit { target, size } => {
                 let files: Vec<String> = self
                     .alive(false)
@@ -246,24 +350,7 @@ impl Model {
                 self.touched.insert(id.clone());
                 self.deleted_with.insert(id, group);
             }
-            Op::Restore { target } => {
-                let restorable: Vec<String> = self
-                    .deleted_with
-                    .keys()
-                    .filter(|top| {
-                        let parent = &self.nodes[*top].parent;
-                        parent == "root" || self.nodes[parent].alive
-                    })
-                    .cloned()
-                    .collect();
-                if let Some(top) = restorable.get(target % restorable.len().max(1)).cloned() {
-                    let group = self.deleted_with.remove(&top).unwrap();
-                    for member in group {
-                        self.nodes.get_mut(&member).unwrap().alive = true;
-                        self.touch(&member);
-                    }
-                }
-            }
+            Op::Restore { target, alone } => self.restore(target, alone),
             Op::Sync { .. } | Op::Resync { .. } => {}
         }
         // A deleted top whose group was partly deleted again cannot be restored as it was.
@@ -275,9 +362,17 @@ impl Model {
 
     fn entry(&self, id: &str) -> DeltaItem {
         let node = &self.nodes[id];
+        if let Some(reason) = node.broken {
+            return DeltaItem::Unusable(UnusableItem {
+                id: self.sent_id(id),
+                reason,
+                name: Some(format!("{}/", node.name)),
+                parent: (reason == UnusableReason::Name).then(|| self.sent_id(&node.parent)),
+            });
+        }
         DeltaItem::Present(RemoteEntry {
-            id: common::id(id),
-            parent: Some(common::id(&node.parent)),
+            id: self.sent_id(id),
+            parent: Some(self.sent_id(&node.parent)),
             name: node.name.clone(),
             kind: if node.folder {
                 ItemKind::Folder
@@ -292,14 +387,23 @@ impl Model {
         })
     }
 
-    fn root_entry() -> DeltaItem {
-        common::root()
+    fn root_entry(&self) -> DeltaItem {
+        match common::root() {
+            DeltaItem::Present(root) => DeltaItem::Present(RemoteEntry {
+                id: self.sent_id("root"),
+                ..root
+            }),
+            other => other,
+        }
     }
 
     /// What changed since the last sync, as Graph's delta sends it (in no particular order).
     fn delta(&mut self, rng: &mut Rng, omit_children: bool) -> Vec<DeltaItem> {
         let mut items = Vec::new();
+        let mut told = BTreeSet::new();
+        let mut left_out = Vec::new();
         for id in std::mem::take(&mut self.changed) {
+            self.untold.remove(&id);
             let node = &self.nodes[&id];
             if node.alive {
                 items.push(self.entry(&id));
@@ -309,16 +413,22 @@ impl Model {
             // A personal drive reports only the deleted folder; its untouched children go
             // with it.
             if omit_children && parent_dead && !self.touched.contains(&id) {
+                left_out.push(id);
                 continue;
             }
             let with_details = rng.below(2) == 0;
             items.push(DeltaItem::Deleted(Tombstone {
-                id: common::id(&id),
-                parent: with_details.then(|| common::id(&node.parent)),
+                id: self.sent_id(&id),
+                parent: with_details.then(|| self.sent_id(&node.parent)),
                 name: with_details.then(|| node.name.clone()),
                 kind: None,
             }));
+            told.insert(id);
         }
+        self.listed
+            .extend(items.iter().map(|item| item.id().clone()));
+        left_out.retain(|id| self.cut_off(id, &told));
+        self.untold.extend(left_out);
         self.touched.clear();
         rng.shuffle(&mut items);
         items
@@ -328,8 +438,11 @@ impl Model {
     fn enumeration(&mut self, rng: &mut Rng) -> Vec<DeltaItem> {
         self.changed.clear();
         self.touched.clear();
+        self.untold.clear();
         let mut items: Vec<DeltaItem> = self.alive(false).iter().map(|id| self.entry(id)).collect();
-        items.push(Self::root_entry());
+        items.push(self.root_entry());
+        self.listed
+            .extend(items.iter().map(|item| item.id().clone()));
         rng.shuffle(&mut items);
         items
     }
@@ -356,6 +469,25 @@ impl Pair {
         let final_link = link(&format!("final-{}", self.syncs));
         // Paged: cut at random places; a reader checks every intermediate state.
         let (store, drive) = (&mut self.paged.0, self.paged.1);
+        // Sometimes a first attempt gets only so far, and the sequence starts again: nothing it
+        // applied may show in the end.
+        for attempt in 0..rng.below(3) {
+            let before = store.cursor(drive).unwrap();
+            let applied = store
+                .apply_delta_page(
+                    drive,
+                    &before,
+                    &DeltaPage {
+                        items: items[..rng.below(items.len() + 1)].to_vec(),
+                        link: PageLink::Next(link(&format!("lost-{}-{attempt}", self.syncs))),
+                    },
+                )
+                .unwrap();
+            assert!(!applied.completed);
+            assert_eq!(abandon(store, drive).unwrap().position(), before.position());
+            assert!(!store.tree(drive).status().unwrap().settled());
+            check_tree(&store.tree(drive));
+        }
         let mut rest = items.clone();
         let mut page = 0;
         loop {
@@ -398,13 +530,25 @@ impl Pair {
             .unwrap();
     }
 
+    fn wants_everything(&self) -> bool {
+        let [paged, whole] = [&self.paged, &self.whole].map(|(store, drive)| {
+            assert_eq!(
+                store.tree(*drive).status().unwrap().settled(),
+                *store.cursor(*drive).unwrap().position() != Position::Start
+            );
+            !store.tree(*drive).status().unwrap().settled()
+        });
+        assert_eq!(paged, whole);
+        paged
+    }
+
     fn resync(&mut self) {
         for (store, drive) in [&mut self.paged, &mut self.whole] {
             assert_eq!(
-                store
-                    .begin_resync(*drive, ResyncKind::UploadDifferences)
-                    .unwrap(),
-                Cursor::Start
+                *resync(store, *drive, ResyncKind::UploadDifferences)
+                    .unwrap()
+                    .position(),
+                Position::Start
             );
         }
     }
@@ -413,29 +557,57 @@ impl Pair {
 /// The database holds exactly the model's tree.
 fn check_against(model: &Model, store: &Store, drive: DriveKey) {
     let tree = store.tree(drive);
-    assert!(tree.status().unwrap().complete);
-    assert!(
-        tree.unreachable().unwrap().is_empty(),
-        "{:?}",
-        tree.unreachable()
-    );
-    let present: BTreeSet<String> = tree
-        .all_items()
-        .unwrap()
+    assert!(tree.status().unwrap().settled());
+    let present: BTreeSet<String> = all_items(&tree)
         .into_iter()
         .filter(|item| item.state == ItemState::Present && item.kind != Some(ItemKind::Root))
         .map(|item| item.id.as_str().to_owned())
         .collect();
-    let alive: BTreeSet<String> = model.alive(false).into_iter().collect();
-    assert_eq!(present, alive);
+    let mut alive: BTreeSet<String> = model.alive(false).into_iter().collect();
+    // Never fewer than there are, and more only where the database could not be told; those are
+    // all held back below, so nothing is ever synced with them.
+    assert!(model.untold.iter().all(|id| model.held_back(id)));
+    alive.extend(model.untold.iter().cloned());
+    let sent = |ids: &BTreeSet<String>| -> BTreeSet<String> {
+        ids.iter()
+            .map(|id| model.sent_id(id).as_str().to_owned())
+            .collect()
+    };
+    assert_eq!(present, sent(&alive));
+    // Unusable items and what is below them exist, have no path, and are all accounted for.
+    let held: BTreeSet<String> = alive
+        .iter()
+        .filter(|id| model.held_back(id))
+        .cloned()
+        .collect();
+    let unreachable: BTreeSet<String> = common::without_path(&tree)
+        .iter()
+        .map(|id| id.as_str().to_owned())
+        .collect();
+    assert_eq!(unreachable, sent(&held));
+    let outline = tree.outline().unwrap();
+    let reported: BTreeSet<_> = outline
+        .held_back()
+        .iter()
+        .map(|held| (held.id.as_str().to_owned(), format!("{:?}", held.reason)))
+        .collect();
+    let broken: BTreeSet<_> = alive
+        .iter()
+        .filter_map(|id| {
+            let reason = model.nodes[id].broken?;
+            Some((
+                model.sent_id(id).as_str().to_owned(),
+                format!("{:?}", HeldReason::Unusable(reason)),
+            ))
+        })
+        .collect();
+    assert_eq!(reported, broken);
+    alive.retain(|id| !held.contains(id));
     for id in &alive {
         let node = &model.nodes[id];
-        let item = tree.item(&common::id(id)).unwrap().unwrap();
+        let item = tree.item(&model.sent_id(id)).unwrap().unwrap();
         assert_eq!(item.name.as_deref(), Some(node.name.as_str()));
-        assert_eq!(
-            item.parent.as_ref().map(my_drive_state::ItemId::as_str),
-            Some(node.parent.as_str())
-        );
+        assert_eq!(item.parent, Some(model.sent_id(&node.parent)));
         assert_eq!(
             item.kind,
             Some(if node.folder {
@@ -445,9 +617,12 @@ fn check_against(model: &Model, store: &Store, drive: DriveKey) {
             })
         );
         assert_eq!(item.size, Some(node.size));
-        assert_eq!(tree.path_of(&common::id(id)).unwrap(), Some(model.path(id)));
+        assert_eq!(
+            tree.path_of(&model.sent_id(id)).unwrap(),
+            Some(model.path(id))
+        );
     }
-    let summary = tree.summary().unwrap();
+    let summary = outline.summary();
     let files = alive.iter().filter(|id| !model.nodes[*id].folder).count();
     assert_eq!(summary.files, u64::try_from(files).unwrap());
     assert_eq!(summary.folders, u64::try_from(alive.len() - files).unwrap());
@@ -473,18 +648,30 @@ fn run(ops: &[Op]) {
                 };
                 pair.send(items, &mut rng);
                 enumerated = true;
+                // A folder came back, and the database does not know with what: it asks for
+                // everything, as it did for both.
+                if pair.wants_everything() {
+                    let items = model.enumeration(&mut rng);
+                    pair.send(items, &mut rng);
+                }
             }
-            Op::Resync { seed } if enumerated => {
+            Op::Resync { seed, new_ids } if enumerated => {
                 let mut rng = Rng(seed);
+                model.ids += u32::from(new_ids);
                 pair.resync();
                 let items = model.enumeration(&mut rng);
                 pair.send(items, &mut rng);
                 // Whatever the database had that the enumeration did not list is missing, and
                 // the model agrees it is gone.
                 let tree = pair.paged.0.tree(pair.paged.1);
-                for item in tree.all_items().unwrap() {
-                    if item.state == ItemState::Missing {
-                        assert!(!model.nodes[item.id.as_str()].alive);
+                for item in all_items(&tree) {
+                    if matches!(item.state, ItemState::Missing(_)) {
+                        let (id, ids) = item
+                            .id
+                            .as_str()
+                            .split_once('~')
+                            .unwrap_or((item.id.as_str(), "0"));
+                        assert!(ids != model.ids.to_string() || !model.nodes[id].alive);
                     }
                 }
             }
@@ -492,13 +679,13 @@ fn run(ops: &[Op]) {
         }
         check_against(&model, &pair.paged.0, pair.paged.1);
         assert_eq!(
-            pair.paged.0.tree(pair.paged.1).all_items().unwrap(),
-            pair.whole.0.tree(pair.whole.1).all_items().unwrap(),
+            all_items(&pair.paged.0.tree(pair.paged.1)),
+            all_items(&pair.whole.0.tree(pair.whole.1)),
             "page by page and all at once differ"
         );
         assert_eq!(
-            pair.paged.0.cursor(pair.paged.1).unwrap(),
-            pair.whole.0.cursor(pair.whole.1).unwrap()
+            pair.paged.0.cursor(pair.paged.1).unwrap().position(),
+            pair.whole.0.cursor(pair.whole.1).unwrap().position()
         );
     }
 }
@@ -545,11 +732,20 @@ fn a_long_history_with_every_operation() {
                 size: u64::try_from(round).unwrap(),
             },
         ]);
+        if round % 5 == 2 {
+            ops.push(Op::Break {
+                target: round * 19,
+                reason: UnusableReason::Name,
+            });
+        }
         if round % 4 == 1 {
             ops.push(Op::Delete { target: round * 17 });
         }
         if round % 6 == 3 {
-            ops.push(Op::Restore { target: round });
+            ops.push(Op::Restore {
+                target: round,
+                alone: round % 12 == 3,
+            });
         }
         ops.push(Op::Sync {
             seed: u64::try_from(round).unwrap() + 1,
@@ -558,6 +754,7 @@ fn a_long_history_with_every_operation() {
         if round % 10 == 9 {
             ops.push(Op::Resync {
                 seed: u64::try_from(round).unwrap(),
+                new_ids: round == 19,
             });
         }
     }

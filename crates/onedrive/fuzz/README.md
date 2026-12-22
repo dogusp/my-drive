@@ -4,7 +4,7 @@
 | --- | --- |
 | `redirect_request` | the head of a request to the loopback sign-in listener |
 | `microsoft_json` | any answer of Microsoft's token, device code and Graph endpoints, and ID tokens |
-| `drive_items` | any delta or children page of Graph's drive items, and any resync error; as text, a timestamp, a link and an item name; a page that parses is checked against what the parser guarantees (one root, never deleted, names and parents, links on Graph) |
+| `drive_items` | any delta or children page of Graph's drive items, read as a personal and as a work drive's, and any resync error; as text, a timestamp, a link and an item name; a page that parses is checked against what the parser guarantees (one root, never deleted, names and parents, links on Graph) |
 | `quickxor` | any content, hashed in one piece and in pieces it chooses, checked against the port of Microsoft's C# and the naive QuickXorHash; and as text, a hash `quickXorHash` might hold |
 
 Run from this folder, with the nightly toolchain and `cargo-fuzz`:

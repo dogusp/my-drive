@@ -51,6 +51,8 @@
 //!         }
 //!         // Start a full enumeration; nothing is deleted because of it alone.
 //!         DeltaAnswer::Resync(_kind) => link = None,
+//!         // The state database's `recover` decides where to go on, and when to give up.
+//!         DeltaAnswer::LinkRefused(refusal) => return Err(format!("{refusal:?}").into()),
 //!     }
 //! }
 //! # Ok(())
@@ -73,9 +75,11 @@
 //!   throttled per account; `401` refreshes once, then [`Error::SignInAgain`].
 //! - **Drive items**: addresses are built on `graph.microsoft.com` with every id
 //!   percent-encoded as one path segment; Graph's paging links are followed only when they
-//!   point there; a page is capped in bytes and items and refused whole when an item the tree
-//!   needs is invalid (never trimmed, so nothing looks deleted); an expired delta link is a
-//!   typed [`DeltaAnswer::Resync`], never an empty drive.
+//!   point there; a page is capped in bytes and items; an item whose name or parent cannot be
+//!   used is handed on as [`ItemChange::Unusable`], and a page is refused whole only when an item
+//!   leaves no safe reading (never trimmed, so nothing looks deleted); an expired delta link is
+//!   a typed [`DeltaAnswer::Resync`] and one Graph refuses a [`DeltaAnswer::LinkRefused`], never
+//!   an empty drive.
 //!
 //! # The loopback listener
 //!
@@ -116,10 +120,11 @@ pub use identity::{
 pub use items::{
     DeletedItem, DriveId, DriveItem, FileHash, InvalidValue, ItemChange, ItemId, ItemKind,
     ItemName, MAX_ID_LEN, MAX_NAME_LEN, MAX_PAGE_ITEMS, ParentReference, RemoteKind, RemoteTarget,
+    UnusableItem, UnusableReason,
 };
 pub use listing::{
     ChildrenFrom, ChildrenPage, DeltaAnswer, DeltaFrom, DeltaPage, DeltaPageLink, GraphLink,
-    MAX_LINK_LEN, PAGE_BODY_CAP, PAGE_SIZE, ResyncKind,
+    LinkRefusal, MAX_LINK_LEN, PAGE_BODY_CAP, PAGE_SIZE, ResyncKind,
 };
 pub use oauth::{
     BrowserSignIn, BrowserSignInOptions, DeviceSignIn, OAuthClient, REDIRECT_URI, SCOPES,
@@ -163,8 +168,8 @@ pub mod fuzzing {
     pub fn microsoft_json(body: &[u8]) {
         let _ = crate::oauth::parse_token_response(body, &BUILTIN_CLIENT_ID);
         let _ = crate::oauth::parse_device_code_response(body);
-        let _ = crate::error::parse_oauth_error(body, Some(400));
-        let _ = crate::error::parse_graph_error(body, 500);
+        let _ = crate::error::parse_oauth_error(body, Some(400), &["secret"]);
+        let _ = crate::error::GraphErrorBody::parse(body).details(500);
         let _ = crate::graph::parse_me(body);
         let _ = crate::graph::parse_drive(body);
         let _ = crate::graph::parse_quota(body);
@@ -175,26 +180,27 @@ pub mod fuzzing {
         }
     }
 
-    /// The drive the drive-item parsers are given: a personal drive id.
-    pub const DRIVE: &str = "0a1b2c3d4e5f6a7b";
+    /// The drives the drive-item parsers are given: a personal drive id, compared in its
+    /// canonical form, and a work one, compared exactly (the fixtures' two drives).
+    pub const DRIVES: [&str; 2] = [
+        "0a1b2c3d4e5f6a7b",
+        "b!AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdEfGhIjKlMnOpQrStUvWx",
+    ];
 
-    /// Runs every parser of drive items and their pages on `body`, as Graph's answer for
-    /// [`DRIVE`] on Microsoft's own addresses: delta and children pages, the resync codes of
+    /// Runs every parser of drive items and their pages on `body`, as Graph's answer for each
+    /// of [`DRIVES`] on Microsoft's own addresses: delta and children pages, the resync codes of
     /// an error, and, as text, a timestamp, a link and a name.
     ///
     /// # Panics
     ///
     /// When a page that parsed breaks what the parser guarantees (more than
     /// [`MAX_PAGE_ITEMS`](crate::MAX_PAGE_ITEMS) items, two roots, a deleted root, a present
-    /// item without a valid name or, unless it is the root, without a parent, a link off
-    /// Graph): that is a bug, and the fuzz target's finding.
+    /// item without a valid name or, unless it is the root, without a parent, an unusable item
+    /// that is its own parent, a link off Graph): that is a bug, and the fuzz target's finding.
     pub fn drive_items(body: &[u8]) {
         use crate::{DeltaPageLink, DriveId, GraphLink, ItemChange, ItemKind};
 
         let Ok(endpoints) = crate::endpoints::Endpoints::microsoft() else {
-            return;
-        };
-        let Ok(drive) = DriveId::new(DRIVE) else {
             return;
         };
         let check = |items: &[ItemChange], links: &[&GraphLink]| {
@@ -213,6 +219,14 @@ pub mod fuzzing {
                 );
             }
             for item in items {
+                if let ItemChange::Unusable(item) = item {
+                    assert_ne!(item.parent.as_ref(), Some(&item.id), "its own parent");
+                    let name = item.name.as_deref().unwrap_or("x");
+                    assert!(
+                        !name.is_empty() && name.len() <= crate::MAX_NAME_LEN,
+                        "an unusable name"
+                    );
+                }
                 if let ItemChange::Present(item) = item {
                     let name = item.name.as_str();
                     assert!(!name.is_empty() && !name.contains(['/', '\0']), "a name");
@@ -229,22 +243,29 @@ pub mod fuzzing {
                 );
             }
         };
-        if let Ok(page) = crate::listing::parse_delta_page(body, &drive, &endpoints) {
-            let (DeltaPageLink::Next(link) | DeltaPageLink::Final(link)) = &page.link;
-            check(&page.items, &[link]);
+        for drive in DRIVES {
+            let Ok(drive) = DriveId::new(drive) else {
+                return;
+            };
+            if let Ok(page) = crate::listing::parse_delta_page(body, &drive, &endpoints) {
+                let (DeltaPageLink::Next(link) | DeltaPageLink::Final(link)) = &page.link;
+                check(&page.items, &[link]);
+            }
+            if let Ok(page) = crate::listing::parse_children_page(body, &drive, &endpoints) {
+                let links: Vec<&GraphLink> = page.next.iter().collect();
+                let items: Vec<ItemChange> = (page.items.into_iter().map(ItemChange::Present))
+                    .chain(page.unusable.into_iter().map(ItemChange::Unusable))
+                    .collect();
+                check(&items, &links);
+            }
         }
-        if let Ok(page) = crate::listing::parse_children_page(body, &drive, &endpoints) {
-            let links: Vec<&GraphLink> = page.next.iter().collect();
-            let items: Vec<ItemChange> = page
-                .items
-                .iter()
-                .cloned()
-                .map(ItemChange::Present)
-                .collect();
-            check(&items, &links);
-        }
-        let _ = crate::listing::resync_kind(410, body);
-        let _ = crate::listing::resync_kind(400, body);
+        let error = crate::error::GraphErrorBody::parse(body);
+        assert!(
+            crate::listing::resync_kind(410, &error).is_some(),
+            "a 410 that is not a resync"
+        );
+        let _ = crate::listing::resync_kind(400, &error);
+        let _ = error.details(400);
         if let Ok(text) = std::str::from_utf8(body) {
             let _ = crate::Timestamp::parse(text);
             let _ = crate::ItemName::new(text);

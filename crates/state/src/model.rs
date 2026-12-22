@@ -78,6 +78,26 @@ pub enum ItemKind {
     /// An item with none of the facets this version knows. Kept so the page stays whole; never
     /// synced.
     Unknown,
+    /// An item whose name or parent the provider gives in a way no tree can hold
+    /// ([`UnusableItem`]). It exists, so it is never missing; it and everything below it have no
+    /// path, are reported ([`Outline::held_back`](crate::Outline::held_back)) and never synced.
+    Unusable(UnusableReason),
+}
+
+/// Why an item that exists cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum UnusableReason {
+    /// It has no name, or one the provider's own rules make impossible.
+    Name,
+    /// It names no parent, and it is not the root.
+    NoParent,
+    /// Its parent's id is not an id.
+    InvalidParent,
+    /// It is its own parent.
+    OwnParent,
+    /// The provider says it belongs to another drive than the one asked for.
+    OtherDrive,
 }
 
 impl ItemKind {
@@ -89,6 +109,11 @@ impl ItemKind {
             Self::Package => "package",
             Self::Shortcut => "shortcut",
             Self::Unknown => "unknown",
+            Self::Unusable(UnusableReason::Name) => "unusable_name",
+            Self::Unusable(UnusableReason::NoParent) => "unusable_no_parent",
+            Self::Unusable(UnusableReason::InvalidParent) => "unusable_invalid_parent",
+            Self::Unusable(UnusableReason::OwnParent) => "unusable_own_parent",
+            Self::Unusable(UnusableReason::OtherDrive) => "unusable_other_drive",
         }
     }
 
@@ -100,12 +125,31 @@ impl ItemKind {
             "package" => Some(Self::Package),
             "shortcut" => Some(Self::Shortcut),
             "unknown" => Some(Self::Unknown),
+            "unusable_name" => Some(Self::Unusable(UnusableReason::Name)),
+            "unusable_no_parent" => Some(Self::Unusable(UnusableReason::NoParent)),
+            "unusable_invalid_parent" => Some(Self::Unusable(UnusableReason::InvalidParent)),
+            "unusable_own_parent" => Some(Self::Unusable(UnusableReason::OwnParent)),
+            "unusable_other_drive" => Some(Self::Unusable(UnusableReason::OtherDrive)),
             _ => None,
         }
     }
 }
 
+/// How sure it is that an item the provider never reported deleted is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Certainty {
+    /// Concluded at the end of one sequence, from what it did not list. Nothing is deleted
+    /// because of it: that sequence may have been incomplete.
+    Presumed,
+    /// A further sequence of changes completed, and did not list the item either.
+    Confirmed,
+}
+
 /// Whether a remote item exists, as far as the provider has said.
+///
+/// Only [`Deleted`](Self::Deleted) is something the provider said. The engine does not judge by
+/// this alone: [`SettledTree::fate`](crate::SettledTree::fate) also knows what is still there
+/// below a folder that is gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ItemState {
     /// It exists.
@@ -113,9 +157,11 @@ pub enum ItemState {
     /// The provider reported it deleted (Graph's `deleted` facet). The row is a tombstone
     /// keeping its last known name, parent and content.
     Deleted,
-    /// A full enumeration (a resync) did not list it: the provider no longer has it, but never
-    /// said so. The engine treats it with the same safety limits as a deletion.
-    Missing,
+    /// A folder above it was reported deleted and the sequence did not list the item: it went
+    /// with the folder, as far as can be told.
+    WentWithFolder(Certainty),
+    /// A full enumeration did not list it.
+    Missing(Certainty),
 }
 
 impl ItemState {
@@ -123,7 +169,10 @@ impl ItemState {
         match text {
             "present" => Some(Self::Present),
             "deleted" => Some(Self::Deleted),
-            "missing" => Some(Self::Missing),
+            "with_folder" => Some(Self::WentWithFolder(Certainty::Presumed)),
+            "with_folder_confirmed" => Some(Self::WentWithFolder(Certainty::Confirmed)),
+            "missing" => Some(Self::Missing(Certainty::Presumed)),
+            "missing_confirmed" => Some(Self::Missing(Certainty::Confirmed)),
             _ => None,
         }
     }
@@ -139,7 +188,7 @@ pub struct RemoteEntry {
     /// Its name as the provider has it, unchanged: the local side decides what Linux can hold
     /// (ARCHITECTURE §6, "Names one side cannot hold").
     pub name: String,
-    /// What it is.
+    /// What it is; never [`ItemKind::Unusable`], which is an [`UnusableItem`].
     pub kind: ItemKind,
     /// Its size in bytes (for a folder, what the provider reports, which the tree does not
     /// use: sizes are summed from the files).
@@ -157,9 +206,10 @@ pub struct RemoteEntry {
 
 /// An item the provider reports deleted. Work drives may leave out its name or parent.
 ///
-/// When the sequence completes, everything the database still has under it is deleted with it
-/// (a personal drive reports only the folder), except what the sequence listed itself, in any
-/// order (an item moved out, or listed as present), and what is below that.
+/// When the sequence completes, everything the database still has under it is taken to have gone
+/// with it ([`ItemState::WentWithFolder`]: a personal drive reports only the folder), except what
+/// the sequence listed itself, in any order (an item moved out, or listed as present), and what is
+/// below that.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tombstone {
     /// Its id.
@@ -172,11 +222,30 @@ pub struct Tombstone {
     pub kind: Option<ItemKind>,
 }
 
+/// An item that exists, but whose name or parent cannot be used. It counts as listed, so a full
+/// enumeration never takes it, or what it lists below it, for gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnusableItem {
+    /// Its id.
+    pub id: ItemId,
+    /// What is wrong.
+    pub reason: UnusableReason,
+    /// Its name as the provider gave it, only to show the user which item it is, as plain text;
+    /// never part of a path.
+    pub name: Option<String>,
+    /// Its parent, when the provider gave one that can be used. Without one the last known
+    /// parent is forgotten: the item may have moved, and must not be deleted with a folder it may
+    /// have left.
+    pub parent: Option<ItemId>,
+}
+
 /// One entry of a delta page: the item's latest state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeltaItem {
     /// The item exists as described.
     Present(RemoteEntry),
+    /// The item exists, but its name or parent cannot be used.
+    Unusable(UnusableItem),
     /// The item was deleted.
     Deleted(Tombstone),
 }
@@ -187,6 +256,7 @@ impl DeltaItem {
     pub fn id(&self) -> &ItemId {
         match self {
             Self::Present(entry) => &entry.id,
+            Self::Unusable(item) => &item.id,
             Self::Deleted(tombstone) => &tombstone.id,
         }
     }
@@ -212,12 +282,11 @@ pub struct DeltaPage {
     pub link: PageLink,
 }
 
-/// What to fetch next for a drive.
+/// Where a [`Cursor`] points.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Cursor {
+pub enum Position {
     /// A full enumeration from the start (Graph's `/root/delta` without a token): the first
-    /// one, or after a resync. When it completes, items it did not list become
-    /// [`ItemState::Missing`].
+    /// one, or after a resync.
     Start,
     /// The next page of the sequence in progress.
     Resume(DeltaLink),
@@ -225,16 +294,91 @@ pub enum Cursor {
     Changes(DeltaLink),
 }
 
+/// What to fetch next for a drive. Only [`Store::cursor`](crate::Store::cursor) and
+/// [`Store::recover`](crate::Store::recover) make one: besides the position it names the attempt it
+/// belongs to, so a page fetched before a restart or a resync is refused after it even when the
+/// position is the same again (the start, or the same delta link).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cursor {
+    pub(crate) drive: i64,
+    pub(crate) generation: i64,
+    pub(crate) position: Position,
+}
+
+impl Cursor {
+    /// Where it points.
+    #[must_use]
+    pub fn position(&self) -> &Position {
+        &self.position
+    }
+
+    /// The link to follow; `None` for the start of a full enumeration.
+    #[must_use]
+    pub fn link(&self) -> Option<&DeltaLink> {
+        match &self.position {
+            Position::Start => None,
+            Position::Resume(link) | Position::Changes(link) => Some(link),
+        }
+    }
+}
+
+/// Why the change feed cannot go on from a cursor ([`Store::recover`](crate::Store::recover)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Failure {
+    /// The provider refuses the cursor's link, or the sequence does not end
+    /// ([`Error::Endless`](crate::Error::Endless)).
+    LinkRefused,
+    /// The provider asks for a full enumeration (Graph's `410 Gone` and its resync codes).
+    Resync(ResyncKind),
+    /// The page itself was refused, by the provider's reader or as
+    /// [`Error::InvalidPage`](crate::Error::InvalidPage).
+    PageRefused,
+    /// [`Error::RootReplaced`](crate::Error::RootReplaced).
+    RootReplaced,
+}
+
+/// Where a drive goes on after a [`Failure`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Recovery {
+    /// Fetch this next.
+    Retry(Cursor),
+    /// It failed too often without a sequence of changes completing: stop, tell the user, and go
+    /// on from this cursor only much later or when asked to.
+    GiveUp(Cursor),
+}
+
+/// Whether a sequence of changes that completed leaves something only a full enumeration can
+/// tell: what is in a folder that came back. The drive's cursor is then the start of one, and the
+/// tree is not settled before it ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Relisting {
+    /// Nothing is left to ask.
+    #[default]
+    No,
+    /// List the drive in full now.
+    Now,
+    /// List it in full, but much later, as after [`Recovery::GiveUp`]: this has happened with
+    /// every sequence of changes for a while.
+    Later,
+}
+
 /// What applying a page did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Applied {
     /// Items written as present.
     pub present: usize,
-    /// Items written as deleted: the page's tombstones and, on a sequence's last page, the
-    /// present items below the sequence's deleted folders.
+    /// Items written as existing but unusable: to be reported.
+    pub unusable: usize,
+    /// The page's tombstones.
     pub deleted: usize,
+    /// On a sequence's last page: what went with the sequence's deleted folders, now
+    /// [`ItemState::WentWithFolder`].
+    pub went_with_folder: usize,
     /// Items a completed full enumeration did not list, now [`ItemState::Missing`].
     pub missing: usize,
+    /// Whether the drive has to be listed in full though the sequence completed.
+    pub relisting: Relisting,
     /// Whether this page completed a sequence: the tree now describes the whole drive.
     pub completed: bool,
     /// The drive's tree revision after the page.
@@ -248,7 +392,8 @@ pub struct RemoteItem {
     pub id: ItemId,
     /// Its parent's id (for a tombstone, the last known one).
     pub parent: Option<ItemId>,
-    /// Its name; `None` only for a tombstone whose name was never known.
+    /// Its name; `None` only for a tombstone whose name was never known and an unusable item
+    /// without one.
     pub name: Option<String>,
     /// What it is; `None` only for a tombstone of an item never seen whole.
     pub kind: Option<ItemKind>,
@@ -264,4 +409,7 @@ pub struct RemoteItem {
     pub modified_ms: Option<i64>,
     /// Whether it exists.
     pub state: ItemState,
+    /// It is gone, but something below it is present, or only presumed gone: nothing acts on its
+    /// absence.
+    pub held: bool,
 }

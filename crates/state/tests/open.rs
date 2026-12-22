@@ -19,7 +19,10 @@ use std::{
 };
 
 use common::*;
-use my_drive_state::{AccountKey, Error, OpenEvent, Origin, Store, fuzzing::check_tree};
+use my_drive_state::{
+    AccountKey, DatabaseId, Error, MAX_SET_ASIDE, OpenEvent, Origin, Store,
+    fuzzing::{Crashed, Stop, check_tree, never_stopped, stop_after},
+};
 
 fn mode(path: &Path) -> u32 {
     fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
@@ -56,7 +59,7 @@ fn filled(dir: &Path) {
 
 /// Opens `dir`'s database expecting it to have been set aside; returns where it went.
 fn expect_replaced(dir: &Path) -> PathBuf {
-    let opened = Store::open(dir, &account()).unwrap();
+    let opened = Store::open(dir, &account(), None).unwrap();
     let OpenEvent::Replaced { set_aside, reason } = opened.event else {
         panic!("{:?}", opened.event);
     };
@@ -77,7 +80,7 @@ fn expect_replaced(dir: &Path) -> PathBuf {
 fn a_new_database_is_private_and_found_again() {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("state/my-drive/state");
-    let opened = Store::open(&folder, &account()).unwrap();
+    let opened = Store::open(&folder, &account(), None).unwrap();
     assert_eq!(opened.event, OpenEvent::Created);
     let info = opened.store.info().clone();
     assert_eq!(info.origin, Origin::New);
@@ -91,12 +94,15 @@ fn a_new_database_is_private_and_found_again() {
         assert_eq!(mode(&path), 0o600, "{sidecar}");
     }
     opened.store.close().unwrap();
-    let again = Store::open(&folder, &account()).unwrap();
+    let again = Store::open(&folder, &account(), None).unwrap();
     assert_eq!(again.event, OpenEvent::Opened);
     assert_eq!(again.store.info(), &info);
-    // One file per account, and nothing else left in the folder once closed.
+    // The database and its lock, and nothing else left in the folder once closed.
     again.store.close().unwrap();
-    assert_eq!(names(&folder), [format!("{ACCOUNT}.sqlite3")]);
+    assert_eq!(
+        names(&folder),
+        [format!("{ACCOUNT}.lock"), format!("{ACCOUNT}.sqlite3")]
+    );
 }
 
 #[test]
@@ -105,10 +111,10 @@ fn what_was_written_survives_a_reopen() {
     filled(dir.path());
     let (store, drive) = store_in(dir.path());
     let tree = store.tree(drive);
-    assert_eq!(tree.summary().unwrap().files, 300);
+    assert_eq!(summary(&tree).files, 300);
     assert_eq!(
-        cursor(&store, drive),
-        my_drive_state::Cursor::Changes(link("d1"))
+        position(&store, drive),
+        my_drive_state::Position::Changes(link("d1"))
     );
     check_tree(&tree);
     store.check_integrity().unwrap();
@@ -125,13 +131,13 @@ fn a_reader_sees_what_is_committed_while_the_writer_works() {
     );
     let reader = store.reader().unwrap();
     let reader_drive = reader.drive(&drive_id()).unwrap().unwrap();
-    assert_eq!(reader.tree(reader_drive).summary().unwrap().files, 1);
+    assert_eq!(summary(&reader.tree(reader_drive)).files, 1);
     apply(
         &mut store,
         drive,
         &last(vec![file("b", "root", "b", 1)], "d2"),
     );
-    assert_eq!(reader.tree(reader_drive).summary().unwrap().files, 2);
+    assert_eq!(summary(&reader.tree(reader_drive)).files, 2);
     // A reader cannot write.
     let thread = std::thread::spawn(move || {
         let status = reader.tree(reader_drive).status().unwrap();
@@ -212,7 +218,7 @@ fn a_log_without_its_database_is_kept_aside_not_replayed() {
     let dir = tempfile::tempdir().unwrap();
     let wal = PathBuf::from(format!("{}-wal", database(dir.path()).display()));
     fs::write(&wal, b"the log of a database that is gone").unwrap();
-    let opened = Store::open(dir.path(), &account()).unwrap();
+    let opened = Store::open(dir.path(), &account(), None).unwrap();
     assert_eq!(opened.event, OpenEvent::Created);
     opened.store.close().unwrap();
     let kept: Vec<String> = names(dir.path())
@@ -234,7 +240,7 @@ fn a_half_built_database_from_a_crash_is_removed() {
     let journal = dir.path().join(format!("{ACCOUNT}.sqlite3.new-journal"));
     fs::write(&building, b"half").unwrap();
     fs::write(&journal, b"half").unwrap();
-    let opened = Store::open(dir.path(), &account()).unwrap();
+    let opened = Store::open(dir.path(), &account(), None).unwrap();
     assert_eq!(opened.event, OpenEvent::Created);
     assert!(!building.exists() && !journal.exists());
 }
@@ -253,7 +259,7 @@ fn files_that_are_not_ours_to_change_are_left_alone() {
     }
     let before = fs::read(&path).unwrap();
     assert!(matches!(
-        Store::open(dir.path(), &account()),
+        Store::open(dir.path(), &account(), None),
         Err(Error::Newer {
             found: 99,
             supported: 1,
@@ -272,7 +278,7 @@ fn files_that_are_not_ours_to_change_are_left_alone() {
     }
     let before = fs::read(&path).unwrap();
     assert!(matches!(
-        Store::open(dir.path(), &account()),
+        Store::open(dir.path(), &account(), None),
         Err(Error::Foreign { .. })
     ));
     assert_eq!(fs::read(&path).unwrap(), before);
@@ -280,7 +286,7 @@ fn files_that_are_not_ours_to_change_are_left_alone() {
     // Another account's database renamed to this account's name.
     let dir = tempfile::tempdir().unwrap();
     let other = AccountKey::new(OTHER_ACCOUNT).unwrap();
-    Store::open(dir.path(), &other)
+    Store::open(dir.path(), &other, None)
         .unwrap()
         .store
         .close()
@@ -289,7 +295,7 @@ fn files_that_are_not_ours_to_change_are_left_alone() {
     fs::rename(&theirs, database(dir.path())).unwrap();
     let before = fs::read(database(dir.path())).unwrap();
     assert!(matches!(
-        Store::open(dir.path(), &account()),
+        Store::open(dir.path(), &account(), None),
         Err(Error::OtherAccount { .. })
     ));
     assert_eq!(fs::read(database(dir.path())).unwrap(), before);
@@ -304,7 +310,7 @@ fn links_and_other_users_files_are_refused_untouched() {
     fs::create_dir(&folder).unwrap();
     std::os::unix::fs::symlink(&target, database(&folder)).unwrap();
     assert!(matches!(
-        Store::open(&folder, &account()),
+        Store::open(&folder, &account(), None),
         Err(Error::NotOurs { .. })
     ));
     assert_eq!(fs::read(&target).unwrap(), b"not followed");
@@ -319,7 +325,7 @@ fn links_and_other_users_files_are_refused_untouched() {
     std::os::unix::fs::symlink(dir.path().join("real"), &linked).unwrap();
     fs::create_dir(dir.path().join("real")).unwrap();
     assert!(matches!(
-        Store::open(&linked, &account()),
+        Store::open(&linked, &account(), None),
         Err(Error::NotOurs { .. })
     ));
     assert!(
@@ -333,7 +339,7 @@ fn links_and_other_users_files_are_refused_untouched() {
     let folder = dir.path().join("with-a-folder");
     fs::create_dir_all(database(&folder)).unwrap();
     assert!(matches!(
-        Store::open(&folder, &account()),
+        Store::open(&folder, &account(), None),
         Err(Error::NotOurs { .. })
     ));
 }
@@ -344,7 +350,7 @@ fn a_database_others_could_read_is_made_private_again() {
     filled(dir.path());
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
     fs::set_permissions(database(dir.path()), fs::Permissions::from_mode(0o644)).unwrap();
-    let opened = Store::open(dir.path(), &account()).unwrap();
+    let opened = Store::open(dir.path(), &account(), None).unwrap();
     assert_eq!(opened.event, OpenEvent::Opened);
     assert_eq!(mode(dir.path()), 0o700);
     assert_eq!(mode(&database(dir.path())), 0o600);
@@ -359,7 +365,7 @@ fn a_locked_database_is_an_error_and_changes_nothing() {
     let before = fs::read(database(dir.path())).unwrap();
     let holder = rusqlite::Connection::open(database(dir.path())).unwrap();
     holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
-    let result = Store::open(dir.path(), &account());
+    let result = Store::open(dir.path(), &account(), None);
     assert!(
         matches!(result, Err(Error::Unavailable { .. })),
         "{result:?}"
@@ -373,7 +379,266 @@ fn a_locked_database_is_an_error_and_changes_nothing() {
             .any(|name| name.contains("unreadable"))
     );
     assert_eq!(
-        Store::open(dir.path(), &account()).unwrap().event,
+        Store::open(dir.path(), &account(), None).unwrap().event,
         OpenEvent::Opened
     );
+}
+
+/// How a piece of work ended that was to be stopped at one of its steps.
+#[derive(Debug)]
+enum Ended<T> {
+    /// It has fewer steps than that.
+    Whole,
+    /// As a crash leaves it.
+    Crashed,
+    /// It went on from a full disk to return this.
+    Returned(T),
+}
+
+/// Runs `work` stopped at its `after`th step.
+fn stopped<T>(after: u32, how: Stop, work: impl FnOnce() -> T) -> Ended<T> {
+    stop_after(after, how);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    if never_stopped() {
+        assert!(result.is_ok());
+        return Ended::Whole;
+    }
+    match result {
+        Ok(value) => Ended::Returned(value),
+        Err(payload) => {
+            // Anything else is a failed assertion.
+            assert!(payload.downcast_ref::<Crashed>().is_some());
+            Ended::Crashed
+        }
+    }
+}
+
+/// An unreadable database with a log beside it, as `case` 0; without, as `case` 1.
+fn unreadable(dir: &Path, with_log: bool) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(database(dir), b"no database, but once the user's choices").unwrap();
+    if with_log {
+        let wal = format!("{}-wal", database(dir).display());
+        fs::write(wal, b"its log").unwrap();
+    }
+}
+
+/// The copies set aside, without the files beside them.
+fn copies(dir: &Path) -> Vec<String> {
+    names(dir)
+        .into_iter()
+        .filter(|name| name.contains(".unreadable-"))
+        .filter(|name| !name.ends_with("-wal") && !name.ends_with("-shm"))
+        .collect()
+}
+
+/// Whatever moment a crash or a full disk stops the replacement of an unreadable database at,
+/// the loss is never silent: the old file is there, whole, and an open says it was replaced.
+#[test]
+fn a_replacement_stopped_anywhere_is_still_reported() {
+    for with_log in [false, true] {
+        for how in [Stop::Crash, Stop::DiskFull] {
+            let mut steps = 0;
+            loop {
+                let dir = tempfile::tempdir().unwrap();
+                unreadable(dir.path(), with_log);
+                match stopped(steps, how, || Store::open(dir.path(), &account(), None)) {
+                    Ended::Whole => break,
+                    Ended::Crashed => {}
+                    // Not one step fails without the caller learning of it.
+                    Ended::Returned(result) => assert!(
+                        matches!(result, Err(Error::Io { .. })),
+                        "{steps}: {result:?}"
+                    ),
+                }
+                let context = format!("{how:?} at {steps}: {:?}", names(dir.path()));
+                // Opened again: the replacement is reported now, or the new database, already in
+                // place, says so for as long as it lives.
+                let opened = Store::open(dir.path(), &account(), None).unwrap();
+                let Origin::ReplacedUnreadable { set_aside_as } = &opened.store.info().origin
+                else {
+                    panic!("{context}");
+                };
+                assert!(
+                    matches!(opened.event, OpenEvent::Replaced { .. } | OpenEvent::Opened),
+                    "{context}"
+                );
+                assert_eq!(copies(dir.path()), [set_aside_as.as_str()], "{context}");
+                let kept = |suffix: &str| {
+                    fs::read(dir.path().join(format!("{set_aside_as}{suffix}"))).unwrap()
+                };
+                assert_eq!(kept(""), b"no database, but once the user's choices");
+                if with_log {
+                    assert_eq!(kept("-wal"), b"its log", "{context}");
+                }
+                assert!(!names(dir.path()).iter().any(|name| name.contains(".new")));
+                steps += 1;
+            }
+            assert!(steps >= 8, "only {steps} steps");
+        }
+    }
+}
+
+/// A caller that knew the database learns of every loss from the event alone, also when a crash
+/// came after the new database was in place and before anyone was told.
+#[test]
+fn a_caller_that_knew_the_database_always_learns_it_is_another() {
+    let known = DatabaseId::new(&"ab".repeat(16)).unwrap();
+    let mut steps = 0;
+    loop {
+        let dir = tempfile::tempdir().unwrap();
+        unreadable(dir.path(), true);
+        let open = || Store::open(dir.path(), &account(), Some(&known));
+        if matches!(stopped(steps, Stop::Crash, open), Ended::Whole) {
+            break;
+        }
+        let event = Store::open(dir.path(), &account(), Some(&known))
+            .unwrap()
+            .event;
+        assert!(
+            matches!(event, OpenEvent::Replaced { .. } | OpenEvent::Exchanged),
+            "{steps}: {event:?}"
+        );
+        steps += 1;
+    }
+
+    // Gone without a trace.
+    let dir = tempfile::tempdir().unwrap();
+    let opened = Store::open(dir.path(), &account(), Some(&known)).unwrap();
+    assert_eq!(opened.event, OpenEvent::Lost);
+    let info = opened.store.info().clone();
+    assert_eq!(info.origin, Origin::Lost);
+    opened.store.close().unwrap();
+    let again = Store::open(dir.path(), &account(), Some(&info.database_id)).unwrap();
+    assert_eq!(
+        (again.event, &again.store.info().origin),
+        (OpenEvent::Opened, &Origin::Lost)
+    );
+}
+
+/// The first database of an account, stopped anywhere: nothing was lost, and nothing says so.
+#[test]
+fn a_creation_stopped_anywhere_is_done_again() {
+    for how in [Stop::Crash, Stop::DiskFull] {
+        let mut steps = 0;
+        loop {
+            let dir = tempfile::tempdir().unwrap();
+            let ended = stopped(steps, how, || Store::open(dir.path(), &account(), None));
+            if matches!(ended, Ended::Whole) {
+                break;
+            }
+            let opened = Store::open(dir.path(), &account(), None).unwrap();
+            assert_eq!(
+                opened.store.info().origin,
+                Origin::New,
+                "{how:?} at {steps}"
+            );
+            steps += 1;
+        }
+        assert!(steps >= 5, "only {steps} steps");
+    }
+}
+
+#[test]
+fn only_the_newest_copies_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    // Older ones, one with a log, and a file that only looks like a copy.
+    for time in 1..=MAX_SET_ASIDE {
+        fs::write(
+            dir.path()
+                .join(format!("{ACCOUNT}.sqlite3.unreadable-{time}")),
+            b"old",
+        )
+        .unwrap();
+    }
+    let log = dir
+        .path()
+        .join(format!("{ACCOUNT}.sqlite3.unreadable-1-wal"));
+    fs::write(&log, b"old").unwrap();
+    let mine = dir
+        .path()
+        .join(format!("{ACCOUNT}.sqlite3.unreadable-by-me"));
+    fs::write(&mine, b"the user's").unwrap();
+    unreadable(dir.path(), false);
+    let newest = expect_replaced(dir.path());
+    let left = copies(dir.path());
+    assert_eq!(left.len(), MAX_SET_ASIDE + 1, "{left:?}");
+    assert!(newest.exists() && mine.exists() && !log.exists());
+    assert!(!left.contains(&format!("{ACCOUNT}.sqlite3.unreadable-1")));
+}
+
+#[test]
+fn one_store_at_a_time_works_on_an_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = store_in(dir.path());
+    assert!(matches!(
+        Store::open(dir.path(), &account(), None),
+        Err(Error::InUse { .. })
+    ));
+    assert!(matches!(
+        Store::delete(dir.path(), &account()),
+        Err(Error::InUse { .. })
+    ));
+    // Another account's is its own.
+    let other = AccountKey::new(OTHER_ACCOUNT).unwrap();
+    Store::open(dir.path(), &other, None).unwrap();
+    drop(store);
+    assert_eq!(
+        Store::open(dir.path(), &account(), None).unwrap().event,
+        OpenEvent::Opened
+    );
+}
+
+/// Removing an account leaves nothing of it, whatever was there, and nothing of another's is
+/// touched; stopped anywhere, it can be done again.
+#[test]
+fn deleting_an_account_removes_every_file_of_it() {
+    let other = AccountKey::new(OTHER_ACCOUNT).unwrap();
+    for how in [Stop::Crash, Stop::DiskFull] {
+        let mut steps = 0;
+        loop {
+            let dir = tempfile::tempdir().unwrap();
+            Store::open(dir.path(), &other, None).unwrap();
+            let theirs = names(dir.path());
+            unreadable(dir.path(), true);
+            Store::open(dir.path(), &account(), None).unwrap();
+            for left in ["-wal", ".new", ".new-journal", ".orphaned-5-shm"] {
+                let path = format!("{}{left}", database(dir.path()).display());
+                fs::write(path, b"left behind").unwrap();
+            }
+            let ended = stopped(steps, how, || Store::delete(dir.path(), &account()));
+            let whole = matches!(ended, Ended::Whole);
+            assert!(!matches!(ended, Ended::Returned(Ok(()))));
+            if !whole {
+                Store::delete(dir.path(), &account()).unwrap();
+            }
+            assert_eq!(names(dir.path()), theirs, "{how:?} at {steps}");
+            if whole {
+                break;
+            }
+            steps += 1;
+        }
+        assert!(steps >= 6, "only {steps} steps");
+    }
+    // What is not there is deleted already.
+    let dir = tempfile::tempdir().unwrap();
+    Store::delete(dir.path(), &account()).unwrap();
+    assert_eq!(names(dir.path()), Vec::<String>::new());
+}
+
+/// `~/.local/state` may be a link to another disk; the state folder and the database may not.
+#[test]
+fn the_state_folders_parent_may_be_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = dir.path().join("disk");
+    fs::create_dir(&disk).unwrap();
+    std::os::unix::fs::symlink(&disk, dir.path().join("state")).unwrap();
+    let folder = dir.path().join("state/my-drive/state");
+    for event in [OpenEvent::Created, OpenEvent::Opened] {
+        let opened = Store::open(&folder, &account(), None).unwrap();
+        assert_eq!(opened.event, event);
+        let real = disk.canonicalize().unwrap().join("my-drive/state");
+        assert_eq!(opened.store.path(), database(&real));
+        opened.store.reader().unwrap();
+    }
 }

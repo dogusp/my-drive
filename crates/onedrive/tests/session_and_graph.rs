@@ -277,7 +277,7 @@ async fn a_second_401_is_sign_in_again() {
         1,
     )
     .await;
-    let result = Graph::new(session).quota().await;
+    let result = Graph::new(session.clone()).quota().await;
     let Err(Error::SignInAgain {
         details: Some(details),
     }) = result
@@ -285,6 +285,8 @@ async fn a_second_401_is_sign_in_again() {
         panic!("{result:?}");
     };
     assert_eq!(details.code, "InvalidAuthenticationToken");
+    // Graph refused the token; the token endpoint did not end the sign-in.
+    assert!(!session.is_stopped().await);
 }
 
 #[tokio::test]
@@ -570,6 +572,7 @@ async fn terminal_refresh_errors_are_remembered() {
         let (session, rotations) = fake.stored_session(account, "fake-stored-refresh-token");
         let first = session.refresh_now().await.unwrap_err();
         assert_eq!(first.code(), code, "{name}: {first:?}");
+        assert!(session.is_stopped().await, "{name}");
         let second = session.access_token().await.unwrap_err();
         assert_eq!(second.code(), code, "{name}: {second:?}");
         assert_eq!(second.details(), first.details(), "{name}");
@@ -603,6 +606,7 @@ async fn offline_and_throttled_refreshes_are_tried_again() {
         matches!(first, Error::Throttled { retry_after: Some(d) } if d == Duration::from_secs(3600)),
         "{first:?}"
     );
+    assert!(!session.is_stopped().await);
     session.refresh_now().await.unwrap();
 
     // Nothing listens on this port: every attempt is offline, and each one is tried.
@@ -628,6 +632,7 @@ async fn offline_and_throttled_refreshes_are_tried_again() {
     for _ in 0..2 {
         let error = session.refresh_now().await.unwrap_err();
         assert!(matches!(error, Error::Offline { .. }), "{error:?}");
+        assert!(!session.is_stopped().await);
     }
 }
 

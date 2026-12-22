@@ -124,6 +124,34 @@ wait for the test accounts; they also settle what ARCHITECTURE §5 lists under "
 Still to come in M2: the state database's use of these pages, the daemon's D-Bus interface for
 the tree, `my-drive-cli folders`.
 
+Both were reviewed again and hardened on 2026-12-22 (ARCHITECTURE §5 and §6, the points of that
+date), waiting for live tests: an item with an unusable name or parent is reported and no longer
+stops the account; a refused link, a sequence that never ends and a changed root id each have a
+way out that deletes nothing; error answers are capped and never hide their status; the tree says
+when it is settled, which an abandoned change sequence had hidden; absurd sizes no longer break the
+listings; and every read sees one state. **Live checks added:** a shared folder added by hand to
+the personal test account, listed with and without `Prefer: Include-Feature=AddToOneDrive`
+(`live_added_shared_folders_with_and_without_the_header`); a Personal Vault in the same account,
+which `live_root_children_agree_with_delta` allows and counts.
+
+A review the same day found that not ready; its findings are fixed, each with a test, and wait for
+the live tests too: walks of the tree no longer read the whole drive for each folder; an unreadable
+database can be replaced without the loss ever going unnoticed; what the provider only left out is
+not acted on before one more sequence confirms it; a folder that comes back is listed in full; one
+ladder leads out of every failure of the change feed; the engine can plan only through
+`SettledTree`; one process works on a database at a time, and `Store::delete` removes an account's.
+**For the core and the daemon:** keep each account's `DatabaseId` and give it to `Store::open`; tell
+the user about `Replaced`, `Lost` and `Exchanged`; call `Store::delete` when an account is removed;
+keep the `Outline` by revision and work it out off the D-Bus thread. **Live check added:** what delta
+lists when a folder is restored from the recycle bin, on both drive types.
+
+**Recorded for M3 and M4** (ARCHITECTURE §5 and §6): plan only against a settled tree and act on an
+absence only when `fate` says `Gone`; after a resync
+match missing and new items by path and hash before planning, and carry exclusions and sync roots
+over by path; hold back unusable items and what is below them, never delete them; check the name
+and parent an upload returns, with live uploads of names like `v1.0.0`; report a local name that
+collides with the Personal Vault.
+
 ## Phase 2: Google Drive
 
 Drive API v3 as a second `Remote`; Google Docs, Sheets and Slides as link files; several accounts
@@ -167,6 +195,17 @@ involved.
   Nautilus, Dolphin and others need one plug-in per file manager, which the "no desktop
   dependencies" rule forbids today. A decision for the owner if users ask for it.
 
+## Small points to close before the first release
+
+Findings of the reviews that lose no file, leak nothing and crash nothing (CLAUDE.md, "Check what
+changed, once"). They are closed together before the first release.
+
+- **A late prompt of a cancelled sign-in** (2026-12-22): the store's prompt for a sign-in with
+  another client id, accepted long after the user cancelled, can overwrite a newer stored sign-in.
+  The account then shows as signed out; signing in again repairs it.
+- **A stall seen once** (2026-12-22): a window took over 30 s to start in one of 20 loaded test runs
+  and never again in thousands. The cause is unknown; the test now records the threads' state.
+
 ## Things the owner has to do by hand
 
 - ~~Register this app's own Entra app registration~~: done 2026-12-15, client id
@@ -179,14 +218,3 @@ involved.
   for this project. Until then work and school users need their administrator's consent or their
   own client id (ARCHITECTURE §5).
 - Create OneDrive test accounts (one personal, one work or school) for the integration tests.
-## Small points to close before the first release
-
-Findings of the reviews that lose no file, leak nothing and crash nothing (CLAUDE.md, "Check what
-changed, once"). They are closed together before the first release.
-
-- **A late prompt of a cancelled sign-in** (2026-12-22): the store's prompt for a sign-in with
-  another client id, accepted long after the user cancelled, can overwrite a newer stored sign-in.
-  The account then shows as signed out; signing in again repairs it.
-- **A stall seen once** (2026-12-22): a window took over 30 s to start in one of 20 loaded test runs
-  and never again in thousands. The cause is unknown; the test now records the threads' state.
-

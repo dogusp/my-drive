@@ -64,6 +64,31 @@ impl fmt::Display for AccountKey {
     }
 }
 
+/// The id a database gets when it is made: 32 lowercase hexadecimal digits, random. The core keeps
+/// the one it last used for each account, and gives it to [`Store::open`](crate::Store::open) to
+/// notice a database that was lost or exchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DatabaseId(String);
+
+impl DatabaseId {
+    /// `id` as a database id.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidValue`] unless `id` is 32 lowercase hexadecimal digits.
+    pub fn new(id: &str) -> Result<Self, InvalidValue> {
+        AccountKey::new(id).map(|id| Self(id.0)).map_err(|_| {
+            InvalidValue::new("a database id", "must be 32 lowercase hexadecimal digits")
+        })
+    }
+
+    /// The id.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// The longest provider id accepted, in bytes. Graph's item and drive ids are well under 100.
 pub const MAX_ID_LEN: usize = 512;
 

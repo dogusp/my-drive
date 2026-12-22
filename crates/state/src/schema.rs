@@ -100,7 +100,7 @@ mod tests {
     /// before the first release may the fingerprint be updated with the migration.
     #[test]
     fn released_migrations_are_not_edited() {
-        let pinned: &[(i64, u64)] = &[(1, 0x968c_27ab_b531_1303)];
+        let pinned: &[(i64, u64)] = &[(1, 0xfadb_15cf_f09a_977c)];
         for (version, expected) in pinned {
             let migration = MIGRATIONS
                 .iter()

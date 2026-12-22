@@ -1,26 +1,40 @@
-//! Opening, creating and setting aside an account's database (ARCHITECTURE §6, "The state
-//! database").
+//! Opening, creating, setting aside and deleting an account's database (ARCHITECTURE §6, "The
+//! state database").
 //!
-//! # The file
+//! # The files
 //!
 //! `<folder>/<account id>.sqlite3`, with SQLite's `-wal` and `-shm` beside it; the folder is
-//! `$XDG_STATE_HOME/my-drive/state`, 0700, and every file in it 0600. The final name only ever
-//! holds a whole, initialised database: a new one is built as `<name>.new` (rollback journal,
-//! synced), then renamed into place without replacing anything, and the folder synced. A
-//! `<name>.new` left by a crash is removed at the next open; nothing else is ever removed.
+//! `$XDG_STATE_HOME/my-drive/state`, 0700, and every file in it 0600. `<account id>.lock` is
+//! locked for as long as a [`Store`] lives, so no second process works on the same database. The
+//! final name only ever holds a whole, initialised database: a new one is built as `<name>.new`
+//! (rollback journal, synced), then renamed into place without replacing anything, and the folder
+//! synced. A `<name>.new` left by a crash is removed at the next open.
 //!
 //! # Checks at open
 //!
 //! The SQLite library's version; the folder and the file (ours, not links); the file's
 //! application id and schema version; `PRAGMA integrity_check` and `foreign_key_check`; the
 //! account it belongs to. A file SQLite calls damaged or not a database, one that fails the
-//! checks, or one that holds no my-drive data under the final name is **set aside**, never
-//! deleted: renamed to `<name>.unreadable-<unix seconds>` with its `-wal`, `-shm` and
-//! `-journal`, and a new database is made, which records that it replaced one. The caller is
-//! told ([`OpenEvent::Replaced`]): an empty state then means "nothing known yet", never
-//! "everything deleted" (the engine compares only with what it knows, and a new remote tree is
-//! incomplete until a full enumeration ends). Any other failure (I/O, a lock, a full disk, a
-//! newer schema, another program's or another account's file) leaves the file exactly as it is.
+//! checks, or one that holds no my-drive data under the final name is **set aside**: renamed to
+//! `<name>.unreadable-<unix seconds>` with its `-wal`, `-shm` and `-journal`. Any other failure
+//! (I/O, a lock, a full disk, a newer schema, another program's or another account's file) leaves
+//! it where it is.
+//!
+//! # Replacing a database
+//!
+//! An account's exclusions and sync roots are in its database and nowhere else, so an empty one
+//! must never pass for an account that is simply new. The new database is therefore built whole,
+//! with the record of what it replaces, before the old file is touched: a full disk then leaves
+//! the old one in place, to be tried again. Only then is the old one renamed aside and the new one
+//! renamed into place. A crash between the two leaves no database but a copy set aside, and that
+//! is how the next open knows ([`OpenEvent::Replaced`], and [`Origin`] in the new database for as
+//! long as it lives). A database that is gone without a trace is noticed by a caller that knew it
+//! ([`OpenEvent::Lost`]). An empty state then means "nothing known yet", never "everything
+//! deleted": the engine compares only with what it knows, and a new remote tree is incomplete
+//! until a full enumeration ends.
+//!
+//! The newest [`MAX_SET_ASIDE`] copies are kept; older ones are removed once a replacement is in
+//! place, or a failing disk would fill itself with them.
 
 use std::{
     path::{Path, PathBuf},
@@ -32,10 +46,11 @@ use tracing::{info, warn};
 
 use crate::{
     error::{Error, from_sqlite, is_corruption},
-    folder::{Entry, Folder},
-    ids::{AccountKey, DriveId},
+    folder::{Entry, Folder, Lock},
+    ids::{AccountKey, DatabaseId, DriveId},
     model::HashKind,
     schema,
+    steps::step,
 };
 
 /// The oldest SQLite this crate runs with: the oldest libsqlite3-sys builds against. Only a
@@ -48,6 +63,14 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The largest the write-ahead log stays after a checkpoint, in bytes.
 const WAL_SIZE_LIMIT: i64 = 32 * 1024 * 1024;
+
+/// How many unreadable databases are kept for each account, the newest ones.
+pub const MAX_SET_ASIDE: usize = 5;
+
+/// What follows a database's name in the name of a copy set aside, before the time.
+const UNREADABLE: &str = ".unreadable-";
+/// What follows it in the name of SQLite files found without their database.
+const ORPHANED: &str = ".orphaned-";
 
 /// The files SQLite keeps beside a database.
 const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
@@ -67,14 +90,15 @@ pub enum Origin {
         /// The set-aside file's name.
         set_aside_as: String,
     },
+    /// Created because the one the caller knew was gone, with nothing set aside.
+    Lost,
 }
 
 /// What a database is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreInfo {
-    /// 32 hexadecimal digits, random, made with the file: the core keeps it to notice a
-    /// database that was replaced or lost.
-    pub database_id: String,
+    /// Made with the file: the core keeps it to notice a database that was lost or exchanged.
+    pub database_id: DatabaseId,
     /// The account it belongs to.
     pub account: AccountKey,
     /// When it was created, seconds since 1970.
@@ -91,13 +115,21 @@ pub enum OpenEvent {
     Opened,
     /// The account had no database: a new, empty one was made.
     Created,
-    /// The database could not be read: it was set aside, not deleted, and a new one made.
+    /// The database could not be read: it was set aside, not deleted, and a new one made. The
+    /// exclusions, the sync roots and the base are not known any more.
     Replaced {
         /// Where the old one is now.
         set_aside: PathBuf,
         /// What was wrong with it.
         reason: String,
     },
+    /// The database the caller knew was not there any more, nor a copy set aside: a new one was
+    /// made. As after [`Replaced`](Self::Replaced), what it held is not known any more.
+    Lost,
+    /// A good database of this account is there, but not the one the caller knew: a replacement
+    /// it was never told of (the program stopped too early; [`StoreInfo::origin`] says), or a
+    /// file put there by hand. What the caller has kept about the old one does not hold for it.
+    Exchanged,
 }
 
 /// An opened database and what opening it found.
@@ -112,13 +144,16 @@ pub struct Opened {
 /// One account's state database: the connection that writes it.
 ///
 /// Blocking: the daemon runs it on a thread of its own or in `spawn_blocking`. One `Store` per
-/// account at a time (the daemon's bus name is the lock); readers on other threads use
-/// [`Store::reader`].
+/// account at a time, in all processes: it holds the account's lock until it is dropped. Readers
+/// on other threads use [`Store::reader`].
 #[derive(Debug)]
 pub struct Store {
+    // Closed before the lock is released: fields are dropped in this order.
     pub(crate) conn: Connection,
     pub(crate) path: PathBuf,
     info: StoreInfo,
+    /// None only for a database in memory.
+    lock: Option<Lock>,
 }
 
 /// A read-only connection to a store's database, for another thread (the daemon answering a
@@ -204,20 +239,25 @@ fn flags(role: Role) -> OpenFlags {
 }
 
 /// A new database id: 128 random bits as 32 hexadecimal digits.
-fn new_database_id() -> Result<String, Error> {
+fn new_database_id() -> Result<DatabaseId, Error> {
     let mut bytes = [0_u8; 16];
     getrandom::fill(&mut bytes).map_err(|error| Error::Io {
         what: "create",
         path: PathBuf::from("the database id"),
         source: std::io::Error::other(error.to_string()),
     })?;
-    Ok(bytes
+    let text = bytes
         .iter()
         .fold(String::with_capacity(32), |mut text, byte| {
             // Writing to a `String` cannot fail.
             let _ = std::fmt::Write::write_fmt(&mut text, format_args!("{byte:02x}"));
             text
-        }))
+        });
+    DatabaseId::new(&text).map_err(|error| Error::Io {
+        what: "create",
+        path: PathBuf::from("the database id"),
+        source: std::io::Error::other(error.to_string()),
+    })
 }
 
 /// The `store` row: database id, account id, creation time, origin, replaced file.
@@ -247,12 +287,11 @@ fn parse_info(row: StoreRow) -> Result<StoreInfo, String> {
     let account = AccountKey::new(&account).map_err(|error| error.to_string())?;
     let origin = match (origin.as_str(), replaced_file) {
         ("new", None) => Origin::New,
+        ("lost", None) => Origin::Lost,
         ("replaced_unreadable", Some(set_aside_as)) => Origin::ReplacedUnreadable { set_aside_as },
         _ => return Err("its record of how it was made is not one this version knows".to_owned()),
     };
-    if database_id.len() != 32 || !database_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("its id is not an id".to_owned());
-    }
+    let database_id = DatabaseId::new(&database_id).map_err(|error| error.to_string())?;
     Ok(StoreInfo {
         database_id,
         account,
@@ -281,67 +320,84 @@ fn integrity(conn: &Connection) -> rusqlite::Result<Option<String>> {
 impl Store {
     /// Opens `account`'s database in `folder` (`$XDG_STATE_HOME/my-drive/state`), creating the
     /// folder and the database when needed, and setting an unreadable one aside (see the
-    /// module documentation). Blocking.
+    /// module documentation). `known` is the id of the database the caller last used for the
+    /// account, if it ever had one ([`StoreInfo::database_id`]): with it, a database that is gone
+    /// or was exchanged is reported instead of passing for a new account's. Blocking.
     ///
     /// # Errors
     ///
-    /// [`Error::SqliteTooOld`], [`Error::NotOurs`], [`Error::Foreign`],
-    /// [`Error::OtherAccount`], [`Error::Newer`], [`Error::Io`], [`Error::Unavailable`]: the
-    /// file is then left exactly as it was. [`Error::Corrupt`] only when a database just made
-    /// fails its own checks (a failing disk); an unreadable one found before it was set aside
-    /// and kept.
-    pub fn open(folder: &Path, account: &AccountKey) -> Result<Opened, Error> {
+    /// [`Error::InUse`] when another process has it open; [`Error::SqliteTooOld`],
+    /// [`Error::NotOurs`], [`Error::Foreign`], [`Error::OtherAccount`], [`Error::Newer`]: nothing
+    /// was changed. [`Error::Io`], [`Error::Unavailable`] (a full disk, a permission): the
+    /// database's content is as it was, and opening again goes on from there; when an unreadable
+    /// one was being replaced, it is either still in place or already set aside, and the next open
+    /// reports the replacement either way. [`Error::Corrupt`] only when a database just made fails
+    /// its own checks (a failing disk).
+    pub fn open(
+        folder: &Path,
+        account: &AccountKey,
+        known: Option<&DatabaseId>,
+    ) -> Result<Opened, Error> {
         check_library(rusqlite::version_number(), rusqlite::version())?;
         let folder = Folder::open(folder)?;
-        let name = format!("{account}.sqlite3");
+        let name = file_name(account);
+        let lock = take_lock(&folder, account)?;
         remove_unfinished(&folder, &name)?;
-        match folder.entry(&name)? {
-            Entry::Absent => {
-                create(&folder, &name, account, &Origin::New)?;
-                info!("a new state database was created");
-                let store = open_created(&folder, &name, account)?;
-                Ok(Opened {
-                    store,
-                    event: OpenEvent::Created,
-                })
-            }
-            Entry::File => {
-                for sidecar in SIDECARS {
-                    folder.entry(&format!("{name}{sidecar}"))?;
+        for sidecar in SIDECARS {
+            folder.entry(&format!("{name}{sidecar}"))?;
+        }
+        let (mut store, event) = match folder.entry(&name)? {
+            Entry::Absent => create_missing(&folder, &name, account, known)?,
+            Entry::File => match open_existing(&folder, &name, account) {
+                Attempt::Opened(store) => {
+                    let event = match known {
+                        Some(known) if *known != store.info.database_id => OpenEvent::Exchanged,
+                        _ => OpenEvent::Opened,
+                    };
+                    (store, event)
                 }
-                match open_existing(&folder.file(&name), account) {
-                    Attempt::Opened(store) => Ok(Opened {
-                        store,
-                        event: OpenEvent::Opened,
-                    }),
-                    Attempt::Failed(error) => Err(error),
-                    Attempt::Unreadable(reason) => {
-                        let aside = set_aside(&folder, &name)?;
-                        warn!(
-                            file = %aside,
-                            reason = %reason,
-                            "the state database could not be read; it was set aside and a new one made"
-                        );
-                        create(
-                            &folder,
-                            &name,
-                            account,
-                            &Origin::ReplacedUnreadable {
-                                set_aside_as: aside.clone(),
-                            },
-                        )?;
-                        let store = open_created(&folder, &name, account)?;
-                        Ok(Opened {
-                            store,
-                            event: OpenEvent::Replaced {
-                                set_aside: folder.file(&aside),
-                                reason,
-                            },
-                        })
-                    }
-                }
+                Attempt::Failed(error) => return Err(error),
+                Attempt::Unreadable(reason) => replace(&folder, &name, account, reason)?,
+            },
+        };
+        store.lock = Some(lock);
+        Ok(Opened { store, event })
+    }
+
+    /// Deletes everything the state folder has of `account`: its database, SQLite's files beside
+    /// it, the copies set aside, and the lock file. For an account the user removes: names of the
+    /// user's files are in all of them. Deleting what is not there is a success, so after an
+    /// error, or a crash, it is called again until it succeeds. Blocking.
+    ///
+    /// Readers of the account ([`Store::reader`]) are closed first: they would go on reading the
+    /// deleted file.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InUse`] while a [`Store`] has it open, here or in another process (nothing is
+    /// deleted); [`Error::NotOurs`], [`Error::Io`]: some of it may be deleted already.
+    pub fn delete(folder: &Path, account: &AccountKey) -> Result<(), Error> {
+        let folder = Folder::open(folder)?;
+        let name = file_name(account);
+        let _lock = take_lock(&folder, account)?;
+        // The copies first and the database last: while the database is there, opening the
+        // account again finds it, and not a copy that says one was lost.
+        for prefix in [UNREADABLE, ORPHANED] {
+            for copy in folder.names(&format!("{name}{prefix}"))? {
+                step("remove a copy")?;
+                folder.remove_ours(&copy)?;
             }
         }
+        remove_unfinished(&folder, &name)?;
+        step("remove the database")?;
+        folder.remove_ours(&name)?;
+        for sidecar in SIDECARS {
+            step("remove a file beside the database")?;
+            folder.remove_ours(&format!("{name}{sidecar}"))?;
+        }
+        step("remove the lock")?;
+        folder.remove_ours(&lock_name(account))?;
+        folder.sync()
     }
 
     /// A database in memory, for the fuzz target and tests.
@@ -357,7 +413,7 @@ impl Store {
         conn.execute(
             "INSERT INTO store (singleton, database_id, account_id, created_at, origin) \
              VALUES (1, ?1, ?2, ?3, 'new')",
-            (&database_id, account.as_str(), created_at),
+            (database_id.as_str(), account.as_str(), created_at),
         )
         .map_err(fail)?;
         Ok(Self {
@@ -369,6 +425,7 @@ impl Store {
                 created_at,
                 origin: Origin::New,
             },
+            lock: None,
         })
     }
 
@@ -508,9 +565,48 @@ fn find_drive(conn: &Connection, path: &Path, drive: &DriveId) -> Result<Option<
     .map_err(|error| from_sqlite(path, error))
 }
 
+/// The name of `account`'s database.
+fn file_name(account: &AccountKey) -> String {
+    format!("{account}.sqlite3")
+}
+
+/// The name of the file whose lock says who works on `account`'s database.
+fn lock_name(account: &AccountKey) -> String {
+    format!("{account}.lock")
+}
+
+fn take_lock(folder: &Folder, account: &AccountKey) -> Result<Lock, Error> {
+    folder
+        .lock(&lock_name(account))?
+        .ok_or_else(|| Error::InUse {
+            path: folder.file(&file_name(account)),
+        })
+}
+
 /// The name a database is built under before it is renamed into place.
 fn unfinished(name: &str) -> String {
     format!("{name}.new")
+}
+
+/// When a copy of `name` was set aside, and its number among those of that second; `None` for
+/// any other file, SQLite's files beside a copy included.
+fn set_aside_at(name: &str, copy: &str) -> Option<(u64, u32)> {
+    let rest = copy.strip_prefix(name)?.strip_prefix(UNREADABLE)?;
+    match rest.split_once('-') {
+        None => Some((rest.parse().ok()?, 0)),
+        Some((time, number)) => Some((time.parse().ok()?, number.parse().ok()?)),
+    }
+}
+
+/// The copies of `name` set aside, the oldest first.
+fn copies(folder: &Folder, name: &str) -> Result<Vec<String>, Error> {
+    let mut copies: Vec<((u64, u32), String)> = folder
+        .names(&format!("{name}{UNREADABLE}"))?
+        .into_iter()
+        .filter_map(|copy| Some((set_aside_at(name, &copy)?, copy)))
+        .collect();
+    copies.sort();
+    Ok(copies.into_iter().map(|(_, copy)| copy).collect())
 }
 
 /// Removes a database a crash left half built, with SQLite's files beside it.
@@ -522,28 +618,157 @@ fn remove_unfinished(folder: &Folder, name: &str) -> Result<(), Error> {
     folder.remove_ours(&building)
 }
 
-/// Builds a new database for `account` under a temporary name and renames it to `name`.
-fn create(folder: &Folder, name: &str, account: &AccountKey, origin: &Origin) -> Result<(), Error> {
-    let building = unfinished(name);
-    folder.create_new(&building)?;
-    let built = build(folder, &building, account, origin).and_then(|()| {
-        folder.sync_file(&building)?;
-        // A write-ahead log left under the final name would be replayed into the new file.
-        move_orphaned_sidecars(folder, name)?;
-        if !folder.rename_new(&building, name)? {
-            return Err(Error::Io {
-                what: "create",
-                path: folder.file(name),
-                source: std::io::ErrorKind::AlreadyExists.into(),
-            });
+/// Makes the database of an account that has none: a new account's, unless `known` or a copy set
+/// aside says there was one.
+fn create_missing(
+    folder: &Folder,
+    name: &str,
+    account: &AccountKey,
+    known: Option<&DatabaseId>,
+) -> Result<(Store, OpenEvent), Error> {
+    let copy = copies(folder, name)?.pop();
+    let (origin, event) = match (copy, known) {
+        (Some(copy), _) => (
+            Origin::ReplacedUnreadable {
+                set_aside_as: copy.clone(),
+            },
+            OpenEvent::Replaced {
+                set_aside: folder.file(&copy),
+                reason: "it could not be read and was set aside before".to_owned(),
+            },
+        ),
+        (None, Some(_)) => (Origin::Lost, OpenEvent::Lost),
+        (None, None) => (Origin::New, OpenEvent::Created),
+    };
+    match &event {
+        OpenEvent::Created => info!("a new state database was created"),
+        event => warn!(?event, "the state database was gone; a new one is made"),
+    }
+    build_unfinished(folder, name, account, &origin)?;
+    // A write-ahead log left under the final name would be replayed into the new file. When a
+    // crash came between setting a database aside and its log, the log belongs to the copy.
+    let copy = match &origin {
+        Origin::ReplacedUnreadable { set_aside_as } => Some(set_aside_as.as_str()),
+        Origin::New | Origin::Lost => None,
+    };
+    move_orphaned_sidecars(folder, name, copy)?;
+    let store = put_in_place(folder, name, account)?;
+    Ok((store, event))
+}
+
+/// Replaces the unreadable database `name`, setting it aside (see the module documentation,
+/// "Replacing a database").
+fn replace(
+    folder: &Folder,
+    name: &str,
+    account: &AccountKey,
+    reason: String,
+) -> Result<(Store, OpenEvent), Error> {
+    let copy = folder.free_name(&format!("{name}{UNREADABLE}{}", now_secs()), &SIDECARS)?;
+    build_unfinished(
+        folder,
+        name,
+        account,
+        &Origin::ReplacedUnreadable {
+            set_aside_as: copy.clone(),
+        },
+    )?;
+    step("set the database aside")?;
+    rename(folder, name, &copy)?;
+    for sidecar in SIDECARS {
+        let from = format!("{name}{sidecar}");
+        if folder.entry(&from)? == Entry::File {
+            step("set a file beside the database aside")?;
+            rename(folder, &from, &format!("{copy}{sidecar}"))?;
         }
-        folder.sync()
-    });
+    }
+    step("sync the folder")?;
+    folder.sync()?;
+    warn!(
+        file = %copy,
+        reason = %reason,
+        "the state database could not be read; it was set aside and a new one made"
+    );
+    let store = put_in_place(folder, name, account)?;
+    forget_old_copies(folder, name);
+    Ok((
+        store,
+        OpenEvent::Replaced {
+            set_aside: folder.file(&copy),
+            reason,
+        },
+    ))
+}
+
+/// Removes the copies beyond [`MAX_SET_ASIDE`]. What cannot be removed now is tried again when
+/// the next one is set aside; the new database is good either way.
+fn forget_old_copies(folder: &Folder, name: &str) {
+    let forget = || -> Result<(), Error> {
+        let copies = copies(folder, name)?;
+        let old = copies.len().saturating_sub(MAX_SET_ASIDE);
+        for copy in &copies[..old] {
+            step("remove an old copy")?;
+            folder.remove_ours(copy)?;
+            for sidecar in SIDECARS {
+                folder.remove_ours(&format!("{copy}{sidecar}"))?;
+            }
+        }
+        Ok(())
+    };
+    if let Err(error) = forget() {
+        warn!(%error, "old copies of an unreadable state database could not be removed");
+    }
+}
+
+/// Renames `from` to `to`, which was free a moment ago; the folder is the user's alone and the
+/// account is locked, so nothing should have taken it since.
+fn rename(folder: &Folder, from: &str, to: &str) -> Result<(), Error> {
+    if folder.rename_new(from, to)? {
+        return Ok(());
+    }
+    Err(Error::Io {
+        what: "rename",
+        path: folder.file(to),
+        source: std::io::ErrorKind::AlreadyExists.into(),
+    })
+}
+
+/// Builds a new database for `account` as `<name>.new`, whole and synced.
+fn build_unfinished(
+    folder: &Folder,
+    name: &str,
+    account: &AccountKey,
+    origin: &Origin,
+) -> Result<(), Error> {
+    let building = unfinished(name);
+    step("create the new database")?;
+    folder.create_new(&building)?;
+    let built = step("write the new database")
+        .and_then(|()| build(folder, &building, account, origin))
+        .and_then(|()| step("sync the new database"))
+        .and_then(|()| folder.sync_file(&building));
     if built.is_err() {
         // Best effort: whatever is left is removed at the next open anyway.
         let _ = remove_unfinished(folder, name);
     }
     built
+}
+
+/// Renames the finished `<name>.new` to `name` and opens it.
+fn put_in_place(folder: &Folder, name: &str, account: &AccountKey) -> Result<Store, Error> {
+    step("put the new database in place")?;
+    rename(folder, &unfinished(name), name)?;
+    step("sync the folder")?;
+    folder.sync()?;
+    step("open the new database")?;
+    match open_existing(folder, name, account) {
+        Attempt::Opened(store) => Ok(store),
+        Attempt::Failed(error) => Err(error),
+        Attempt::Unreadable(detail) => Err(Error::Corrupt {
+            path: folder.file(name),
+            detail,
+        }),
+    }
 }
 
 /// Writes the schema and the `store` row into the empty file `building`.
@@ -564,6 +789,7 @@ fn build(
     schema::migrate(&mut conn).map_err(fail)?;
     let (origin, replaced) = match origin {
         Origin::New => ("new", None),
+        Origin::Lost => ("lost", None),
         Origin::ReplacedUnreadable { set_aside_as } => {
             ("replaced_unreadable", Some(set_aside_as.as_str()))
         }
@@ -572,7 +798,7 @@ fn build(
         "INSERT INTO store (singleton, database_id, account_id, created_at, origin, replaced_file) \
          VALUES (1, ?1, ?2, ?3, ?4, ?5)",
         (
-            new_database_id()?,
+            new_database_id()?.as_str(),
             account.as_str(),
             now_secs(),
             origin,
@@ -584,49 +810,62 @@ fn build(
 }
 
 /// Moves SQLite's files that have no database beside them (one set aside or removed by hand
-/// while they stayed) out of the way, keeping them.
-fn move_orphaned_sidecars(folder: &Folder, name: &str) -> Result<(), Error> {
-    let stamp = format!("{name}.orphaned-{}", now_secs());
+/// while they stayed) out of the way, keeping them: beside the copy they belong to when a crash
+/// kept them from following it, else under a name of their own.
+fn move_orphaned_sidecars(folder: &Folder, name: &str, copy: Option<&str>) -> Result<(), Error> {
+    let stamp = folder.free_name(&format!("{name}{ORPHANED}{}", now_secs()), &SIDECARS)?;
     for sidecar in SIDECARS {
         let from = format!("{name}{sidecar}");
-        if folder.entry(&from)? == Entry::File {
-            folder.set_aside(&from, &stamp, sidecar)?;
+        if folder.entry(&from)? == Entry::Absent {
+            continue;
+        }
+        step("move a file without its database")?;
+        let followed = match copy {
+            Some(copy) => folder.rename_new(&from, &format!("{copy}{sidecar}"))?,
+            None => false,
+        };
+        if !followed {
+            rename(folder, &from, &format!("{stamp}{sidecar}"))?;
         }
     }
     Ok(())
 }
 
-/// Renames an unreadable database and its SQLite files aside; returns its new name.
-fn set_aside(folder: &Folder, name: &str) -> Result<String, Error> {
-    let to = format!("{name}.unreadable-{}", now_secs());
-    let Some(aside) = folder.set_aside(name, &to, "")? else {
-        return Err(Error::Io {
-            what: "rename",
-            path: folder.file(name),
-            source: std::io::ErrorKind::NotFound.into(),
-        });
-    };
-    for sidecar in SIDECARS {
-        folder.set_aside(&format!("{name}{sidecar}"), &aside, sidecar)?;
+/// Chooses how changes are journalled. The write-ahead log lets the daemon read while the engine
+/// writes, but its index is memory shared by the processes of one machine, so on a file system of
+/// another machine (a home folder on NFS) it can damage the database: there the rollback journal
+/// is used, as safe, only without readers beside a writer.
+fn set_journal(conn: &Connection, remote: bool) -> rusqlite::Result<()> {
+    let wanted = if remote { "delete" } else { "wal" };
+    if remote {
+        // A database left with a write-ahead log can be read here without shared memory only
+        // while no one else may (the account is locked, so no one is).
+        conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
     }
-    folder.sync()?;
-    Ok(aside)
+    let mode =
+        conn.pragma_update_and_check(None, "journal_mode", wanted, |row| row.get::<_, String>(0))?;
+    if remote {
+        conn.pragma_update(None, "locking_mode", "NORMAL")?;
+        // The exclusive lock is given up by the next statement that reads the file.
+        conn.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;
+    }
+    if !mode.eq_ignore_ascii_case(wanted) {
+        // A file system without shared memory for the log keeps the rollback journal.
+        warn!(%mode, wanted, "the state database could not use the journal it should");
+    }
+    Ok(())
 }
 
-/// Opens a database just created; it must pass every check.
-fn open_created(folder: &Folder, name: &str, account: &AccountKey) -> Result<Store, Error> {
-    match open_existing(&folder.file(name), account) {
-        Attempt::Opened(store) => Ok(store),
-        Attempt::Failed(error) => Err(error),
-        Attempt::Unreadable(detail) => Err(Error::Corrupt {
-            path: folder.file(name),
-            detail,
-        }),
+/// Opens and checks the database `name`.
+fn open_existing(folder: &Folder, name: &str, account: &AccountKey) -> Attempt {
+    match folder.is_remote() {
+        Ok(remote) => open_existing_on(folder, name, account, remote),
+        Err(error) => Attempt::Failed(error),
     }
 }
 
-/// Opens and checks the database at `path`.
-fn open_existing(path: &Path, account: &AccountKey) -> Attempt {
+fn open_existing_on(folder: &Folder, name: &str, account: &AccountKey, remote: bool) -> Attempt {
+    let path = &folder.file(name);
     let classify = |error: rusqlite::Error| {
         if is_corruption(&error) {
             Attempt::Unreadable(error.to_string())
@@ -638,7 +877,25 @@ fn open_existing(path: &Path, account: &AccountKey) -> Attempt {
         Ok(conn) => conn,
         Err(error) => return classify(error),
     };
+    // SQLite opened it by its path: that must still be the file that was checked.
+    match folder.holds(name) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Attempt::Failed(Error::NotOurs {
+                path: path.to_owned(),
+            });
+        }
+        Err(error) => return Attempt::Failed(error),
+    }
+    // The last connection to close applies the write-ahead log and deletes it: not for a file that
+    // may be about to be set aside with its log, or that is not ours.
+    if let Err(error) = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true) {
+        return classify(error);
+    }
     if let Err(error) = configure(&conn, Role::Writer) {
+        return classify(error);
+    }
+    if remote && let Err(error) = conn.pragma_update(None, "locking_mode", "EXCLUSIVE") {
         return classify(error);
     }
     let header = schema::application_id(&conn).and_then(|id| Ok((id, schema::version(&conn)?)));
@@ -671,12 +928,8 @@ fn open_existing(path: &Path, account: &AccountKey) -> Attempt {
         Ok(Some(damage)) => return Attempt::Unreadable(damage),
         Err(error) => return classify(error),
     }
-    match conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0)) {
-        Ok(mode) if mode.eq_ignore_ascii_case("wal") => {}
-        // A file system without shared memory for the log keeps the rollback journal, which
-        // is as safe, only without concurrent readers.
-        Ok(mode) => warn!(%mode, "the state database could not use a write-ahead log"),
-        Err(error) => return classify(error),
+    if let Err(error) = set_journal(&conn, remote) {
+        return classify(error);
     }
     if let Err(error) = schema::migrate(&mut conn) {
         return classify(error);
@@ -694,16 +947,76 @@ fn open_existing(path: &Path, account: &AccountKey) -> Attempt {
             path: path.to_owned(),
         });
     }
+    if let Err(error) = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false) {
+        return classify(error);
+    }
     Attempt::Opened(Store {
         conn,
         path: path.to_owned(),
         info,
+        lock: None,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On a file system of another machine there is no write-ahead log, also for a database that
+    /// was left with one; back on a local one there is again.
+    #[test]
+    fn a_remote_file_system_gets_the_rollback_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let account = AccountKey::new("0123456789abcdef0123456789abcdef").unwrap();
+        let name = file_name(&account);
+        let mut store = Store::open(&path, &account, None).unwrap().store;
+        store
+            .add_drive(&DriveId::new("d").unwrap(), HashKind::QuickXor)
+            .unwrap();
+        // The log stays behind with the drive only in it, as after a kill.
+        let killed = dir.path().join("killed");
+        std::fs::create_dir(&killed).unwrap();
+        for file in [name.clone(), format!("{name}-wal")] {
+            std::fs::copy(path.join(&file), killed.join(&file)).unwrap();
+        }
+        let folder = Folder::open(&killed).unwrap();
+        for (remote, mode) in [(true, "delete"), (false, "wal"), (true, "delete")] {
+            let Attempt::Opened(store) = open_existing_on(&folder, &name, &account, remote) else {
+                panic!("not opened");
+            };
+            let found: String = store
+                .conn
+                .pragma_query_value(None, "journal_mode", |row| row.get(0))
+                .unwrap();
+            assert_eq!(found, mode);
+            assert!(store.drive(&DriveId::new("d").unwrap()).unwrap().is_some());
+            // Nothing stays locked: a reader opens beside it.
+            let reader = store.reader().unwrap();
+            assert!(reader.drive(&DriveId::new("d").unwrap()).unwrap().is_some());
+            assert_eq!(killed.join(format!("{name}-shm")).exists(), !remote);
+        }
+    }
+
+    #[test]
+    fn copies_set_aside_are_told_from_the_files_beside_them() {
+        let name = "a.sqlite3";
+        assert_eq!(set_aside_at(name, "a.sqlite3.unreadable-17"), Some((17, 0)));
+        assert_eq!(
+            set_aside_at(name, "a.sqlite3.unreadable-17-2"),
+            Some((17, 2))
+        );
+        for other in [
+            "a.sqlite3.unreadable-17-wal",
+            "a.sqlite3.unreadable-17-2-shm",
+            "a.sqlite3.unreadable-",
+            "a.sqlite3.orphaned-17",
+            "a.sqlite3",
+            "b.sqlite3.unreadable-17",
+        ] {
+            assert_eq!(set_aside_at(name, other), None, "{other}");
+        }
+    }
 
     #[test]
     fn an_old_library_is_refused() {
@@ -719,8 +1032,8 @@ mod tests {
     fn database_ids_are_random_hex() {
         let a = new_database_id().unwrap();
         let b = new_database_id().unwrap();
-        assert_eq!(a.len(), 32);
-        assert!(a.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(a.as_str().len(), 32);
+        assert!(a.as_str().bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert_ne!(a, b);
     }
 

@@ -8,6 +8,7 @@ use std::io;
 use std::time::Duration;
 
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 use crate::guid::TenantId;
 
@@ -388,20 +389,22 @@ impl ProviderDetails {
     }
 }
 
-/// Cuts `text` to at most [`TEXT_CAP`] bytes on a character boundary.
-pub(crate) fn cap_text(mut text: String) -> String {
-    if text.len() > TEXT_CAP {
-        let mut end = TEXT_CAP;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
+/// The start of `text`, at most [`TEXT_CAP`] bytes, cut on a character boundary.
+fn cap_str(text: &str) -> String {
+    let mut end = text.len().min(TEXT_CAP);
+    while !text.is_char_boundary(end) {
+        end -= 1;
     }
-    text
+    text[..end].to_owned()
 }
 
-fn cap_optional(text: Option<String>) -> Option<String> {
-    text.map(cap_text)
+/// Cuts `text` to at most [`TEXT_CAP`] bytes on a character boundary.
+pub(crate) fn cap_text(text: String) -> String {
+    if text.len() > TEXT_CAP {
+        cap_str(&text)
+    } else {
+        text
+    }
 }
 
 /// The `AADSTS` number that opens a Microsoft Entra `error_description`
@@ -434,8 +437,46 @@ struct OAuthErrorBody {
     timestamp: Option<String>,
 }
 
+/// What stands in an answer's text for a secret this crate sent.
+const REMOVED: &str = "[removed]";
+
+/// `text` without any of `secrets`, as they are, as a form encodes them, or as an address does.
+fn without_secrets(text: String, secrets: &[&str]) -> String {
+    let mut forms: Vec<Zeroizing<String>> = secrets
+        .iter()
+        .filter(|secret| !secret.is_empty())
+        .flat_map(|secret| {
+            let form: Zeroizing<String> =
+                Zeroizing::new(form_urlencoded::byte_serialize(secret.as_bytes()).collect());
+            let in_address = Zeroizing::new(form.replace('+', "%20"));
+            let in_address = Zeroizing::new(in_address.replace('*', "%2A"));
+            let in_address = Zeroizing::new(in_address.replace("%7E", "~"));
+            [Zeroizing::new((*secret).to_owned()), form, in_address]
+        })
+        .collect();
+    // One may be the beginning of another: the longest goes first, so nothing of it is left.
+    forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
+    forms.iter().fold(text, |text, form| {
+        if text.contains(form.as_str()) {
+            Zeroizing::new(text).replace(form.as_str(), REMOVED)
+        } else {
+            text
+        }
+    })
+}
+
 /// Parses an OAuth error body. `None` when it is not one (the caller then reports the status).
-pub(crate) fn parse_oauth_error(body: &[u8], http_status: Option<u16>) -> Option<ProviderDetails> {
+///
+/// `secrets` are the ones the request carried (the authorisation code, the PKCE verifier, the
+/// device code, the refresh token). An error may quote them, and its text goes to "Show details"
+/// and the clipboard, while nobody outside this crate knows the values to look for. So they are
+/// taken out here, before the text is cut to its cap: a secret cut in two would not be found.
+pub(crate) fn parse_oauth_error(
+    body: &[u8],
+    http_status: Option<u16>,
+    secrets: &[&str],
+) -> Option<ProviderDetails> {
+    let clean = |text| cap_text(without_secrets(text, secrets));
     let parsed: OAuthErrorBody = serde_json::from_slice(body).ok()?;
     if parsed.error.is_empty() {
         return None;
@@ -448,63 +489,70 @@ pub(crate) fn parse_oauth_error(body: &[u8], http_status: Option<u16>) -> Option
         .take(CODES_CAP)
         .collect();
     Some(ProviderDetails {
-        code: cap_text(parsed.error),
-        message: cap_text(parsed.error_description.unwrap_or_default()),
+        code: clean(parsed.error),
+        message: clean(parsed.error_description.unwrap_or_default()),
         error_codes,
         http_status,
-        trace_id: cap_optional(parsed.trace_id),
-        correlation_id: cap_optional(parsed.correlation_id),
-        timestamp: cap_optional(parsed.timestamp),
+        trace_id: parsed.trace_id.map(clean),
+        correlation_id: parsed.correlation_id.map(clean),
+        timestamp: parsed.timestamp.map(clean),
     })
 }
 
-/// Graph's error answer: `{"error": {"code", "message", "innerError": {...}}}`.
-#[derive(Deserialize)]
-struct GraphErrorBody {
-    error: GraphError,
-}
+/// How many levels of a Graph error (the error, its `innerError`, that one's, and on) are
+/// looked into at most.
+const MAX_ERROR_DEPTH: usize = 16;
 
-#[derive(Deserialize)]
-struct GraphError {
-    code: String,
-    #[serde(default)]
-    message: Option<String>,
-    #[serde(default, rename = "innerError")]
-    inner_error: Option<GraphInnerError>,
-}
+/// Graph's error answer, `{"error": {"code", "message", "innerError": {...}}}`, parsed once and
+/// then only walked by reference: reading each `innerError` into a value of its own copied
+/// everything below it once per level, which a hostile body could turn into many seconds.
+pub(crate) struct GraphErrorBody(serde_json::Value);
 
-#[derive(Deserialize)]
-struct GraphInnerError {
-    #[serde(default, rename = "request-id")]
-    request_id: Option<String>,
-    #[serde(default, rename = "client-request-id")]
-    client_request_id: Option<String>,
-    #[serde(default)]
-    date: Option<String>,
-}
+impl GraphErrorBody {
+    /// Parses `body`; one that is not JSON is an error with nothing in it.
+    pub(crate) fn parse(body: &[u8]) -> Self {
+        Self(serde_json::from_slice(body).unwrap_or_default())
+    }
 
-/// Parses a Graph error body; when it is not one, the details hold only the HTTP status.
-pub(crate) fn parse_graph_error(body: &[u8], http_status: u16) -> ProviderDetails {
-    match serde_json::from_slice::<GraphErrorBody>(body) {
-        Ok(parsed) => {
-            let inner = parsed.error.inner_error;
-            ProviderDetails {
-                code: cap_text(parsed.error.code),
-                message: cap_text(parsed.error.message.unwrap_or_default()),
-                error_codes: Vec::new(),
-                http_status: Some(http_status),
-                trace_id: cap_optional(inner.as_ref().and_then(|i| i.request_id.clone())),
-                correlation_id: cap_optional(
-                    inner.as_ref().and_then(|i| i.client_request_id.clone()),
-                ),
-                timestamp: cap_optional(inner.and_then(|i| i.date)),
-            }
+    /// The error and its chain of inner errors, the outermost first.
+    fn levels(&self) -> impl Iterator<Item = &serde_json::Value> {
+        std::iter::successors(self.0.get("error"), |error| {
+            // The OneDrive API spells it in lower case.
+            error.get("innerError").or_else(|| error.get("innererror"))
+        })
+        .take(MAX_ERROR_DEPTH)
+    }
+
+    /// Every `code` of the error and its inner errors, the outermost first.
+    pub(crate) fn codes(&self) -> impl Iterator<Item = &str> {
+        self.levels()
+            .filter_map(|error| error.get("code")?.as_str())
+    }
+
+    /// The details to show; when the body is not a Graph error, only the HTTP status.
+    pub(crate) fn details(&self, http_status: u16) -> ProviderDetails {
+        fn text(object: Option<&serde_json::Value>, key: &str) -> Option<String> {
+            object?.get(key)?.as_str().map(cap_str)
         }
-        Err(_) => ProviderDetails {
-            code: format!("http_{http_status}"),
+        let mut levels = self.levels();
+        let error = levels.next();
+        let inner = levels.next();
+        let Some(code) = text(error, "code") else {
+            return ProviderDetails {
+                code: format!("http_{http_status}"),
+                http_status: Some(http_status),
+                ..ProviderDetails::default()
+            };
+        };
+        ProviderDetails {
+            code,
+            message: text(error, "message").unwrap_or_default(),
+            error_codes: Vec::new(),
             http_status: Some(http_status),
-            ..ProviderDetails::default()
-        },
+            trace_id: text(inner, "request-id"),
+            correlation_id: text(inner, "client-request-id"),
+            timestamp: text(inner, "date"),
+        }
     }
 }
 
@@ -626,9 +674,38 @@ mod tests {
     }
 
     #[test]
+    fn a_quoted_secret_is_removed_from_every_field_whole() {
+        let code = "0.AX/secret+co*de=";
+        // The second secret begins with the first, and one stands across the cap.
+        let longer = "0.AX/secret+co*de=-and-more";
+        let padding = "x".repeat(TEXT_CAP - 5);
+        let body = serde_json::json!({
+            "error": format!("bad {code}"),
+            "error_description": format!("{longer} 0.AX%2Fsecret%2Bco*de%3D 0.AX%2Fsecret%2Bco%2Ade%3D {padding}"),
+            "trace_id": code,
+            "correlation_id": format!("{padding}{code}"),
+            "timestamp": format!("at {longer}"),
+        });
+        let details =
+            parse_oauth_error(body.to_string().as_bytes(), None, &["", code, longer]).unwrap();
+        let shown = format!("{details:?}{}", details.to_text());
+        for part in ["0.AX", "secret", "and-more"] {
+            assert!(!shown.contains(part), "{part}");
+        }
+        assert_eq!(details.code, "bad [removed]");
+        assert!(
+            details
+                .message
+                .starts_with("[removed] [removed] [removed] xxx")
+        );
+        assert_eq!(details.trace_id.as_deref(), Some("[removed]"));
+        assert_eq!(details.timestamp.as_deref(), Some("at [removed]"));
+    }
+
+    #[test]
     fn oauth_errors_parse_with_microsofts_fields() {
         let body = br#"{"error":"invalid_grant","error_description":"AADSTS65001: The user or administrator has not consented to use the application.","error_codes":[65001],"timestamp":"2026-12-15 10:00:00Z","trace_id":"00000000-0000-0000-0000-00000000aaaa","correlation_id":"00000000-0000-0000-0000-00000000bbbb","suberror":"consent_required"}"#;
-        let details = parse_oauth_error(body, Some(400)).unwrap();
+        let details = parse_oauth_error(body, Some(400), &[]).unwrap();
         assert_eq!(details.code, "invalid_grant");
         assert_eq!(details.error_codes, vec![65001]);
         assert_eq!(details.http_status, Some(400));
@@ -890,14 +967,14 @@ mod tests {
     #[test]
     fn graph_errors_parse_or_fall_back_to_the_status() {
         let body = br#"{"error":{"code":"InvalidAuthenticationToken","message":"Access token has expired.","innerError":{"date":"2026-12-15T10:00:00","request-id":"00000000-0000-0000-0000-00000000cccc","client-request-id":"00000000-0000-0000-0000-00000000dddd"}}}"#;
-        let details = parse_graph_error(body, 401);
+        let details = GraphErrorBody::parse(body).details(401);
         assert_eq!(details.code, "InvalidAuthenticationToken");
         assert_eq!(details.message, "Access token has expired.");
         assert_eq!(
             details.trace_id.as_deref(),
             Some("00000000-0000-0000-0000-00000000cccc")
         );
-        let fallback = parse_graph_error(b"<html>gateway</html>", 502);
+        let fallback = GraphErrorBody::parse(b"<html>gateway</html>").details(502);
         assert_eq!(fallback.code, "http_502");
         assert_eq!(fallback.http_status, Some(502));
     }
@@ -928,8 +1005,8 @@ mod tests {
     proptest! {
         #[test]
         fn error_parsers_never_panic(body in proptest::collection::vec(any::<u8>(), 0..512)) {
-            let _ = parse_oauth_error(&body, Some(400));
-            let _ = parse_graph_error(&body, 500);
+            let _ = parse_oauth_error(&body, Some(400), &["a"]);
+            let _ = GraphErrorBody::parse(&body).details(500);
         }
 
         #[test]

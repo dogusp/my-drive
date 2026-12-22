@@ -18,10 +18,10 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::endpoints::Endpoints;
-use crate::error::{Error, ProviderDetails};
+use crate::error::{Error, GraphErrorBody, ProviderDetails};
 use crate::graph::{Answer, Graph};
 use crate::items::{
-    BoundedItems, DriveId, DriveItem, InvalidValue, ItemChange, ItemId, Lenient, convert_all,
+    BoundedItems, DriveId, DriveItem, InvalidValue, ItemChange, ItemId, UnusableItem, convert_all,
 };
 
 /// How many items a page is asked for (`$top`): Graph's documented default page size for
@@ -118,8 +118,29 @@ pub enum DeltaAnswer {
     /// Graph cannot give the changes since this link (`410 Gone`, or one of the resync
     /// codes): the caller starts a full enumeration ([`DeltaFrom::Start`]) and compares what it
     /// lists with its base. Nothing is deleted because of a resync alone; ARCHITECTURE §5 says
-    /// what each kind allows.
+    /// what each kind allows. Never the answer to [`DeltaFrom::Start`]: there it would lead back
+    /// to the same request.
     Resync(ResyncKind),
+    /// The link asked for cannot be followed, now or later; nothing of the drive was learned.
+    /// Never the answer to [`DeltaFrom::Start`]. A next link that is refused starts its sequence
+    /// again (from the last delta link, or from the start); a delta link that is refused starts a
+    /// full enumeration, handled as [`ResyncKind::UploadDifferences`]. Nothing is deleted
+    /// because of it: only [`DeltaFrom::Start`] can say that the drive is not there.
+    LinkRefused(LinkRefusal),
+}
+
+/// Why a delta link cannot be followed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LinkRefusal {
+    /// It does not point at Microsoft Graph (a stored link that was damaged, or one an older
+    /// version stored under other rules). Nothing was sent.
+    Address,
+    /// Graph answered `400` or `404` to it.
+    Answered(Box<ProviderDetails>),
+    /// The page it gave names the same link as its next page, so following it would never end.
+    /// The page is not used.
+    Loop,
 }
 
 /// What Graph said about a resync, from its error codes.
@@ -155,6 +176,8 @@ pub enum ChildrenFrom<'a> {
 pub struct ChildrenPage {
     /// The children on this page.
     pub items: Vec<DriveItem>,
+    /// The children whose name or parent cannot be used: to be reported.
+    pub unusable: Vec<UnusableItem>,
     /// The next page's link (`@odata.nextLink`), or `None` on the last page.
     pub next: Option<GraphLink>,
 }
@@ -165,29 +188,69 @@ impl Graph {
     ///
     /// The caller loops: it stores each page with its link, follows [`DeltaPageLink::Next`]
     /// until a page ends with [`DeltaPageLink::Final`], and asks that final link for the next
-    /// changes later. A [`DeltaAnswer::Resync`] starts over from [`DeltaFrom::Start`].
+    /// changes later. A [`DeltaAnswer::Resync`] starts over from [`DeltaFrom::Start`], and
+    /// [`DeltaAnswer::LinkRefused`] says what a link that cannot be followed leads to. A
+    /// server may send new links for ever without anything new behind them: the caller also
+    /// bounds how many pages in a row bring no item the sequence had not listed (the state
+    /// database does).
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidResponse`] when the link does not point at Graph, or the page is
-    /// larger than [`PAGE_BODY_CAP`], holds more than
-    /// [`MAX_PAGE_ITEMS`](crate::MAX_PAGE_ITEMS) items, has neither or both links, or an item
-    /// the tree cannot take (the `items` module says which); [`Error::Provider`] for any other
-    /// error Graph answers (a `404` means `drive` is not there); and the errors of every Graph
-    /// call ([`Error::Throttled`], [`Error::Offline`], [`Error::SignInAgain`], …).
+    /// [`Error::InvalidResponse`] when the page is larger than [`PAGE_BODY_CAP`], holds more
+    /// than [`MAX_PAGE_ITEMS`](crate::MAX_PAGE_ITEMS) items, has neither or both links, a link
+    /// that does not point at Graph, or an item that leaves no safe reading (the `items` module
+    /// says which); [`Error::Provider`] for any other error Graph answers (a `404` to
+    /// [`DeltaFrom::Start`] means `drive` is not there, and one that asks for a resync there is
+    /// an error too, for later: there is nothing further back to start from); and the errors of every Graph call
+    /// ([`Error::Throttled`], [`Error::Offline`], [`Error::SignInAgain`], …).
     pub async fn delta_page(
         &self,
         drive: &DriveId,
         from: DeltaFrom<'_>,
     ) -> Result<DeltaAnswer, Error> {
+        self.delta_page_preferring(drive, from, None).await
+    }
+
+    /// As [`delta_page`](Self::delta_page), asking for the shared folders the user added to their
+    /// OneDrive with `Prefer: Include-Feature=AddToOneDrive`. For the live test that compares
+    /// the two (ARCHITECTURE §5, "Headers"): no shipped program can call it.
+    ///
+    /// # Errors
+    ///
+    /// As [`delta_page`](Self::delta_page).
+    #[cfg(feature = "test-endpoints")]
+    #[doc(hidden)]
+    pub async fn delta_page_with_added_folders(
+        &self,
+        drive: &DriveId,
+        from: DeltaFrom<'_>,
+    ) -> Result<DeltaAnswer, Error> {
+        self.delta_page_preferring(drive, from, Some("Include-Feature=AddToOneDrive"))
+            .await
+    }
+
+    async fn delta_page_preferring(
+        &self,
+        drive: &DriveId,
+        from: DeltaFrom<'_>,
+        prefer: Option<&'static str>,
+    ) -> Result<DeltaAnswer, Error> {
         let endpoints = self.endpoints();
-        let url = match from {
-            DeltaFrom::Start => drive_url(endpoints, drive, &["root", "delta"])?,
-            DeltaFrom::Link(link) => link_url(link, endpoints)?,
+        let (url, link) = match from {
+            DeltaFrom::Start => (drive_url(endpoints, drive, &["root", "delta"])?, None),
+            DeltaFrom::Link(link) => match link_url(link, endpoints) {
+                Ok(url) => (url, Some(link)),
+                Err(_) => return Ok(refused_link(LinkRefusal::Address)),
+            },
         };
-        match self.get_url(url, PAGE_BODY_CAP).await? {
+        match self.get_url(url, PAGE_BODY_CAP, prefer).await? {
             Answer::Ok(body) => {
                 let page = parse_delta_page(&body, drive, endpoints)?;
+                if let (DeltaPageLink::Next(next), Some(link)) = (&page.link, link)
+                    && next == link
+                {
+                    return Ok(refused_link(LinkRefusal::Loop));
+                }
                 tracing::debug!(
                     items = page.items.len(),
                     complete = matches!(page.link, DeltaPageLink::Final(_)),
@@ -195,11 +258,21 @@ impl Graph {
                 );
                 Ok(DeltaAnswer::Page(page))
             }
-            Answer::Failed { details, body } => {
+            Answer::Failed { details, error } => {
                 let status = details.http_status.unwrap_or(0);
-                if let Some(kind) = resync_kind(status, &body) {
+                if let Some(kind) = resync_kind(status, &error) {
+                    if link.is_none() {
+                        tracing::warn!(status, "Graph asked for a resync of a full enumeration");
+                        return Err(provider(details));
+                    }
                     tracing::info!(?kind, "Graph asked for a full resync of the drive");
                     return Ok(DeltaAnswer::Resync(kind));
+                }
+                if link.is_some()
+                    && (status == StatusCode::BAD_REQUEST.as_u16()
+                        || status == StatusCode::NOT_FOUND.as_u16())
+                {
+                    return Ok(refused_link(LinkRefusal::Answered(Box::new(details))));
                 }
                 Err(provider(details))
             }
@@ -216,7 +289,8 @@ impl Graph {
     /// # Errors
     ///
     /// As [`delta_page`](Self::delta_page), without the resync: a `404` means the folder is
-    /// not there.
+    /// not there, and a link that does not point at Graph, or a page that names its own link as
+    /// the next one, is [`Error::InvalidResponse`].
     pub async fn children_page(
         &self,
         drive: &DriveId,
@@ -230,9 +304,16 @@ impl Graph {
             }
             ChildrenFrom::Link(link) => link_url(link, endpoints)?,
         };
-        match self.get_url(url, PAGE_BODY_CAP).await? {
+        match self.get_url(url, PAGE_BODY_CAP, None).await? {
             Answer::Ok(body) => {
                 let page = parse_children_page(&body, drive, endpoints)?;
+                if let ChildrenFrom::Link(link) = from
+                    && page.next.as_ref() == Some(link)
+                {
+                    return Err(Error::InvalidResponse {
+                        reason: "a page of children names itself as the next page",
+                    });
+                }
                 tracing::debug!(items = page.items.len(), "read a page of children");
                 Ok(page)
             }
@@ -245,6 +326,17 @@ fn provider(details: ProviderDetails) -> Error {
     Error::Provider {
         details: Box::new(details),
     }
+}
+
+/// A link that cannot be followed, logged with Graph's status and code but never the link.
+fn refused_link(refusal: LinkRefusal) -> DeltaAnswer {
+    let (status, code) = match &refusal {
+        LinkRefusal::Answered(details) => (details.http_status, details.code.as_str()),
+        LinkRefusal::Address => (None, "address"),
+        LinkRefusal::Loop => (None, "loop"),
+    };
+    tracing::warn!(status, code, "a delta link cannot be followed");
+    DeltaAnswer::LinkRefused(refusal)
 }
 
 /// A path segment percent-encoded so it stays one segment: everything but ASCII letters,
@@ -386,55 +478,29 @@ pub(crate) fn parse_children_page(
         .next_link
         .map(|next| checked_link(&next, endpoints))
         .transpose()?;
-    let items = convert_all(raw.value.0, drive)?
-        .into_iter()
-        .filter_map(|item| match item {
-            ItemChange::Present(item) => Some(item),
-            ItemChange::Deleted(_) => None,
-        })
-        .collect();
-    Ok(ChildrenPage { items, next })
+    let mut items = Vec::new();
+    let mut unusable = Vec::new();
+    for item in convert_all(raw.value.0, drive)? {
+        match item {
+            ItemChange::Present(item) => items.push(item),
+            ItemChange::Unusable(item) => unusable.push(item),
+            ItemChange::Deleted(_) => {}
+        }
+    }
+    Ok(ChildrenPage {
+        items,
+        unusable,
+        next,
+    })
 }
-
-/// Graph's error, with its chain of inner errors (`innerError`, or `innererror` in the
-/// OneDrive API's spelling).
-#[derive(Deserialize)]
-struct RawErrorBody {
-    #[serde(default)]
-    error: Lenient<RawError>,
-}
-
-#[derive(Deserialize)]
-struct RawError {
-    #[serde(default)]
-    code: Lenient<String>,
-    #[serde(default, rename = "innerError", alias = "innererror")]
-    inner: Lenient<Box<RawError>>,
-}
-
-/// How many inner errors are looked into at most.
-const MAX_INNER_ERRORS: usize = 16;
 
 /// Whether a failed delta request asks for a resync, and which kind: any resync code in the
 /// error or its inner errors, or `410 Gone` whatever it holds (Graph documents `410` for
 /// exactly this). The more careful kind wins when both appear.
-pub(crate) fn resync_kind(status: u16, body: &[u8]) -> Option<ResyncKind> {
-    let mut codes = Vec::new();
-    if let Ok(parsed) = serde_json::from_slice::<RawErrorBody>(body) {
-        let mut current = parsed.error.0.map(Box::new);
-        while let Some(error) = current {
-            if codes.len() == MAX_INNER_ERRORS {
-                break;
-            }
-            if let Some(code) = error.code.0 {
-                codes.push(code);
-            }
-            current = error.inner.0;
-        }
-    }
+pub(crate) fn resync_kind(status: u16, error: &GraphErrorBody) -> Option<ResyncKind> {
     let has = |names: &[&str]| {
-        codes
-            .iter()
+        error
+            .codes()
             .any(|code| names.iter().any(|name| code.eq_ignore_ascii_case(name)))
     };
     if has(&["resyncChangesUploadDifferences", "resyncUploadDifferences"]) {
@@ -452,6 +518,10 @@ pub(crate) fn resync_kind(status: u16, body: &[u8]) -> Option<ResyncKind> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    fn resync_kind(status: u16, body: &[u8]) -> Option<ResyncKind> {
+        super::resync_kind(status, &GraphErrorBody::parse(body))
+    }
 
     fn graph() -> Endpoints {
         Endpoints::microsoft().unwrap()
@@ -505,6 +575,11 @@ mod tests {
             "https://graph.microsoft.com/v1.0x/x",
             "https://graph.microsoft.com/v1.0/x#fragment",
             "https://127.0.0.1/v1.0/x",
+            "https://graph.microsoft.com./v1.0/x",
+            "https://graph.microsoft.com\\@evil.example/v1.0/x",
+            "https://evil.example\\@graph.microsoft.com/v1.0/x",
+            "https://graph.microsoft.com%2eevil.example/v1.0/x",
+            "https://graph.microsoft.com//v1.0/x",
             "/v1.0/x",
             "data:text/plain,x",
         ] {
@@ -513,6 +588,11 @@ mod tests {
                 .and_then(|link| link_url(&link, &graph()).map_err(|_| ()));
             assert!(result.is_err(), "{refused}");
         }
+        // An escaped dot in the host is only another spelling of it: what is sent goes to Graph.
+        assert_eq!(
+            ok("https://graph%2emicrosoft.com/v1.0/x").unwrap().as_str(),
+            "https://graph.microsoft.com/v1.0/x"
+        );
         assert!(GraphLink::new("").is_err());
         assert!(GraphLink::new("https://graph.microsoft.com/v1.0/a b").is_err());
         assert!(GraphLink::new(&"a".repeat(MAX_LINK_LEN + 1)).is_err());
@@ -600,6 +680,27 @@ mod tests {
         }
         let deep = format!(r#"{{"error":{deep}}}"#);
         assert_eq!(resync_kind(400, deep.as_bytes()), None);
+    }
+
+    /// An error nested as deep as JSON is read, with a large value at the bottom, is read once:
+    /// not copied again for every level (which took 19.6 s for 8.4 MB before).
+    #[test]
+    fn a_nested_error_is_parsed_once() {
+        let mut body = format!(
+            r#"{{"code":"resyncRequired","x":[{}0]}}"#,
+            "0,".repeat(1_000_000)
+        );
+        for _ in 0..120 {
+            body = format!(r#"{{"code":"x","innerError":{body}}}"#);
+        }
+        let body = format!(r#"{{"error":{body}}}"#);
+        let started = std::time::Instant::now();
+        assert_eq!(resync_kind(400, body.as_bytes()), None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     /// One generated item: its index, its parent's index (lower, so the tree is a tree), its

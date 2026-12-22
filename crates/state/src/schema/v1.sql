@@ -12,8 +12,9 @@ CREATE TABLE store (
     account_id TEXT NOT NULL CHECK (length(account_id) = 32),
     -- Unix seconds.
     created_at INTEGER NOT NULL,
-    -- 'new', or 'replaced_unreadable' when an unreadable database was set aside for it.
-    origin TEXT NOT NULL CHECK (origin IN ('new', 'replaced_unreadable')),
+    -- 'new'; 'replaced_unreadable' when an unreadable database was set aside for it; 'lost' when
+    -- the caller knew of a database that was no longer there.
+    origin TEXT NOT NULL CHECK (origin IN ('new', 'replaced_unreadable', 'lost')),
     -- The file name the unreadable database was set aside as.
     replaced_file TEXT,
     CHECK ((origin = 'replaced_unreadable') = (replaced_file IS NOT NULL))
@@ -30,34 +31,56 @@ CREATE TABLE drive (
     delta_link TEXT,
     -- The next page of the sequence in progress (`@odata.nextLink`); NULL at rest.
     next_link TEXT,
-    -- 1 once a sequence has reached its last page: the tree then describes the whole drive.
+    -- 1 once a sequence has reached its last page: the tree has described the whole drive.
     complete INTEGER NOT NULL DEFAULT 0 CHECK (complete IN (0, 1)),
+    -- 1 while the tree is exactly what a completed sequence left: 0 from a sequence's first page
+    -- to its last one, through restarts, and from the start of a resync to its end. Nothing is
+    -- planned against a tree that is not settled.
+    settled INTEGER NOT NULL DEFAULT 0 CHECK (settled IN (0, 1)),
+    -- Pages in a row, in this attempt at the sequence, that listed no item it had not listed.
+    idle_pages INTEGER NOT NULL DEFAULT 0 CHECK (idle_pages >= 0),
+    -- Times the feed could not go on (a link or page refused, a resync, a sequence without an
+    -- end, a folder that came back) since a sequence of changes last completed without that. A
+    -- full enumeration does not clear it: its delta link has yet to work.
+    failures INTEGER NOT NULL DEFAULT 0 CHECK (failures >= 0),
+    -- 1 once a page of the sequence in progress listed an item (any attempt at it): its end then
+    -- looks for present items whose folder is not there.
+    listed_any INTEGER NOT NULL DEFAULT 0 CHECK (listed_any IN (0, 1)),
     -- Bumped when a sequence completes or restarts and when a full enumeration begins; items
     -- carry the generation that last listed them, so a sequence's last page knows what the
     -- sequence listed (deleted folders, full enumerations).
     generation INTEGER NOT NULL DEFAULT 1 CHECK (generation >= 1),
-    -- Bumped by every applied page: readers know the tree changed.
+    -- Bumped by every applied page and every change of the exclusions: what was worked out from
+    -- the tree (its totals) is out of date when this differs.
     revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
     -- Why a full enumeration runs again (the provider's resync code), until the engine has
     -- compared it with the base; NULL otherwise, and for the first enumeration.
     resync TEXT CHECK (resync IN ('apply_differences', 'upload_differences')),
-    CHECK (complete = 1 OR delta_link IS NULL)
+    CHECK (complete = 1 OR delta_link IS NULL),
+    CHECK (settled = 0 OR (delta_link IS NOT NULL AND next_link IS NULL))
 ) STRICT;
 
 -- The remote tree as the provider last described it, keyed by the provider's item id.
 CREATE TABLE remote_item (
     drive_key INTEGER NOT NULL REFERENCES drive (drive_key) ON DELETE CASCADE,
     item_id TEXT NOT NULL,
-    -- NULL for the drive's root. No foreign key: within a change sequence a child may arrive
-    -- before its parent, and a parent may be outside what the drive lists.
+    -- NULL for the drive's root and for an unusable item whose parent is not known. No foreign
+    -- key: within a change sequence a child may arrive before its parent, and a parent may be
+    -- outside what the drive lists.
     parent_id TEXT,
-    -- NULL only for a tombstone whose name the provider left out (work drives do).
+    -- NULL only for a tombstone whose name the provider left out (work drives do) and for an
+    -- unusable item without one.
     name TEXT,
     -- NULL only for a tombstone of an item never seen whole.
     -- 'shortcut': an item standing for another drive's (Graph's remoteItem facet); 'unknown':
     -- none of the facets this version knows. Both are kept so a page stays whole; neither is
     -- synced as a file or entered as a folder.
-    kind TEXT CHECK (kind IN ('root', 'folder', 'file', 'package', 'shortcut', 'unknown')),
+    -- 'unusable_…': the item exists, but its name or parent cannot be used, for the reason the
+    -- kind names. It is listed, so never 'missing', and reported; it and what is below it have
+    -- no path and are never synced.
+    kind TEXT CHECK (kind IN ('root', 'folder', 'file', 'package', 'shortcut', 'unknown',
+                              'unusable_name', 'unusable_no_parent', 'unusable_invalid_parent',
+                              'unusable_own_parent', 'unusable_other_drive')),
     size INTEGER CHECK (size >= 0),
     -- The content hash in the drive's hash kind, as the provider writes it.
     content_hash TEXT,
@@ -65,18 +88,49 @@ CREATE TABLE remote_item (
     ctag TEXT,
     -- Milliseconds since 1970, the file system time the provider reports.
     modified_ms INTEGER,
-    -- 'present'; 'deleted' when the provider reported it deleted; 'missing' when a full
-    -- enumeration did not list it. Tombstones keep the last known name, parent and content.
-    state TEXT NOT NULL CHECK (state IN ('present', 'deleted', 'missing')),
+    -- 'present'; 'deleted' when the provider said so. The others are our conclusion from its
+    -- silence: 'with_folder' when a folder above it was deleted, 'missing' when a full enumeration
+    -- did not list it; '…_confirmed' once a further sequence of changes completed without listing
+    -- it. What is gone keeps its last known name, parent and content.
+    state TEXT NOT NULL CHECK (state IN ('present', 'deleted', 'with_folder',
+                                         'with_folder_confirmed', 'missing', 'missing_confirmed')),
+    -- 1 when it is gone, yet something below it is present or only presumed gone: nothing may act
+    -- on its absence.
+    held INTEGER NOT NULL DEFAULT 0 CHECK (held IN (0, 1)),
+    -- What it was before the sequence in progress (any attempt at it) made it gone or brought it
+    -- back; NULL when it did neither. When a folder was gone before and is back at the end, the
+    -- drive is listed in full.
+    before TEXT CHECK (before IN ('present', 'gone')),
     seen_generation INTEGER NOT NULL CHECK (seen_generation >= 1),
     PRIMARY KEY (drive_key, item_id),
     CHECK (state <> 'present' OR kind IS NOT NULL),
-    CHECK (state <> 'present' OR (kind = 'root') = (parent_id IS NULL)),
-    CHECK (state <> 'present' OR kind = 'root' OR name IS NOT NULL),
-    CHECK (parent_id IS NULL OR parent_id <> item_id)
+    CHECK (state <> 'present' OR kind GLOB 'unusable_*'
+           OR (kind = 'root') = (parent_id IS NULL)),
+    CHECK (state <> 'present' OR kind GLOB 'unusable_*' OR kind = 'root' OR name IS NOT NULL),
+    CHECK (parent_id IS NULL OR parent_id <> item_id),
+    CHECK (state <> 'present' OR held = 0)
 ) STRICT, WITHOUT ROWID;
 
-CREATE INDEX remote_item_children ON remote_item (drive_key, parent_id, name);
+-- What a folder holds. With the kind before the name its subfolders are read without its files,
+-- and with the size the whole tree is added up from this index alone. A query that walks the tree
+-- names it (INDEXED BY) after a CROSS JOIN: SQLite's own choice, without statistics, reads the
+-- whole drive for every folder.
+CREATE INDEX remote_item_children ON remote_item (drive_key, parent_id, kind, name, size)
+    WHERE state = 'present';
+
+-- What a folder held, of what is gone.
+CREATE INDEX remote_item_gone_children ON remote_item (drive_key, parent_id)
+    WHERE state <> 'present';
+
+-- The conclusions a further sequence of changes can confirm.
+CREATE INDEX remote_item_unconfirmed ON remote_item (drive_key)
+    WHERE state IN ('with_folder', 'missing');
+
+CREATE INDEX remote_item_held ON remote_item (drive_key) WHERE held = 1;
+
+-- What the sequence in progress made gone or brought back.
+CREATE INDEX remote_item_turned ON remote_item (drive_key, before, state)
+    WHERE before IS NOT NULL;
 
 -- The tombstones by the generation that listed them: a sequence's last page finds the folders
 -- it reported deleted without reading the whole drive.

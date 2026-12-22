@@ -19,7 +19,7 @@ use my_drive_onedrive::{
     BrowserSignInOptions, ClientId, Error, OAuthClient, SCOPES, TestEndpoints,
 };
 use wiremock::matchers::{body_string_contains, method, path};
-use wiremock::{Mock, ResponseTemplate};
+use wiremock::{Mock, Request, Respond, ResponseTemplate};
 
 const OWN_CLIENT_ID: &str = "1a2b3c4d-1a2b-1a2b-1a2b-1a2b3c4d5e6f";
 
@@ -321,6 +321,55 @@ async fn any_other_browser_error_keeps_microsofts_code_and_message() {
     assert_eq!(details.error_codes, vec![50011]);
     assert!(details.message.contains("redirect URI"));
     assert!(details.to_text().contains("AADSTS50011"));
+}
+
+/// The token endpoint quotes every field it was sent in its error.
+struct Quoting;
+
+impl Respond for Quoting {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let fields = form_fields(request);
+        let quoted: Vec<&str> = fields.values().map(String::as_str).collect();
+        json(
+            400,
+            &serde_json::json!({
+                "error": "invalid_grant",
+                "error_description": format!("AADSTS70000: Not valid: {}", quoted.join(" ")),
+                "trace_id": quoted.join(" "),
+            })
+            .to_string(),
+        )
+    }
+}
+
+#[tokio::test]
+async fn the_code_and_the_verifier_never_come_back_in_an_error() {
+    let fake = FakeMicrosoft::start().await;
+    let attempt = fake
+        .oauth
+        .start_browser_sign_in(&BrowserSignInOptions::default())
+        .await
+        .unwrap();
+    let request = AuthorizeRequest::from(&attempt);
+    Mock::given(method("POST"))
+        .and(path(TOKEN_PATH))
+        .respond_with(Quoting)
+        .expect(1)
+        .mount(&fake.server)
+        .await;
+    let finish = tokio::spawn(attempt.finish());
+    request.redirect_with_code("fake/code+123").await;
+    let error = finish.await.unwrap().unwrap_err();
+
+    let received = fake.server.received_requests().await.unwrap();
+    let sent = form_fields(&received[0]);
+    let shown = format!("{error:?} {error} {}", error.details_text().unwrap());
+    for secret in ["code", "code_verifier"] {
+        assert!(!shown.contains(&sent[secret]), "{secret}: {shown}");
+    }
+    // The rest of Microsoft's words stay.
+    assert!(shown.contains("AADSTS70000: Not valid: "), "{shown}");
+    assert!(shown.contains(&sent["client_id"]), "{shown}");
 }
 
 /// A redirect with a code, then the token endpoint answers `answer`.

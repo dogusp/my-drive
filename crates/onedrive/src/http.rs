@@ -17,6 +17,10 @@ use crate::secret::extend_zeroizing;
 /// documented answers are a few kilobytes; anything larger is refused, not buffered.
 pub(crate) const BODY_CAP: usize = 1024 * 1024;
 
+/// The most bytes read from an answer that is an error. Graph's errors are a few hundred bytes;
+/// one that is larger is not read, and its status still counts ([`read_error_body`]).
+pub(crate) const ERROR_BODY_CAP: usize = 64 * 1024;
+
 /// How many times one request is sent at most (the first try and three retries).
 const MAX_ATTEMPTS: u32 = 4;
 
@@ -248,6 +252,19 @@ pub(crate) async fn read_body_capped(
         extend_zeroizing(&mut body, &chunk);
     }
     Ok(body)
+}
+
+/// Reads the body of an answer whose status is an error. One larger than [`ERROR_BODY_CAP`] is
+/// taken as empty instead of refused: the status says what matters (a `410` is a resync
+/// whatever its body holds), so a body must not be able to hide it.
+pub(crate) async fn read_error_body(response: Response) -> Result<Zeroizing<Vec<u8>>, Error> {
+    match read_body_capped(response, ERROR_BODY_CAP).await {
+        Err(Error::InvalidResponse { .. }) => {
+            tracing::debug!("the body of an error answer is too large; only its status counts");
+            Ok(Zeroizing::new(Vec::new()))
+        }
+        read => read,
+    }
 }
 
 #[cfg(test)]

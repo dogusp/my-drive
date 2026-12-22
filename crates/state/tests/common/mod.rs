@@ -7,8 +7,9 @@
 )]
 
 use my_drive_state::{
-    AccountKey, Cursor, DeltaItem, DeltaLink, DeltaPage, DriveId, DriveKey, HashKind, ItemId,
-    ItemKind, PageLink, RemoteEntry, Store, Tombstone,
+    AccountKey, Certainty, Cursor, DeltaItem, DeltaLink, DeltaPage, DriveId, DriveKey, HashKind,
+    ItemId, ItemKind, ItemState, PageLink, Position, RemoteEntry, Store, Tombstone, Tree,
+    TreeSummary, fuzzing::all_items,
 };
 
 pub const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
@@ -100,7 +101,7 @@ pub fn last(items: Vec<DeltaItem>, token: &str) -> DeltaPage {
 
 /// A store in a temporary folder with one drive.
 pub fn store_in(dir: &std::path::Path) -> (Store, DriveKey) {
-    let mut store = Store::open(dir, &account()).unwrap().store;
+    let mut store = Store::open(dir, &account(), None).unwrap().store;
     let drive = store.add_drive(&drive_id(), HashKind::QuickXor).unwrap();
     (store, drive)
 }
@@ -115,6 +116,31 @@ pub fn apply(store: &mut Store, drive: DriveKey, page: &DeltaPage) -> my_drive_s
 pub fn cursor(store: &Store, drive: DriveKey) -> Cursor {
     store.cursor(drive).unwrap()
 }
+
+/// Where the drive's cursor points.
+pub fn position(store: &Store, drive: DriveKey) -> Position {
+    store.cursor(drive).unwrap().position().clone()
+}
+
+/// The present items without a path, by id.
+pub fn without_path(tree: &Tree<'_>) -> Vec<ItemId> {
+    all_items(tree)
+        .into_iter()
+        .filter(|item| {
+            item.state == ItemState::Present && tree.path_of(&item.id).unwrap().is_none()
+        })
+        .map(|item| item.id)
+        .collect()
+}
+
+pub fn summary(tree: &Tree<'_>) -> TreeSummary {
+    tree.outline().unwrap().summary()
+}
+
+/// Gone with its folder, not confirmed yet.
+pub const WITH_FOLDER: ItemState = ItemState::WentWithFolder(Certainty::Presumed);
+/// Not listed by a full enumeration, not confirmed yet.
+pub const MISSING: ItemState = ItemState::Missing(Certainty::Presumed);
 
 /// A path written as text, for comparisons.
 pub fn path(parts: &[&str]) -> Vec<String> {
