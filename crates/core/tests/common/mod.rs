@@ -877,16 +877,37 @@ pub async fn stored_sign_ins(keyring: &TestKeyring) -> HashMap<String, (String, 
 }
 
 /// Whether `text` appears anywhere under `folder`, in any file.
+///
+/// The daemon's core may be writing meanwhile: a file that is listed and then renamed (the
+/// temporary file of an atomic write) could be missed under both names, so the folder is read
+/// again until nothing moved during a whole pass.
 pub fn appears_under(folder: &Path, text: &str) -> bool {
-    std::fs::read_dir(folder).unwrap().any(|entry| {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            appears_under(&path, text)
-        } else {
-            std::fs::read(&path)
-                .unwrap()
-                .windows(text.len())
-                .any(|window| window == text.as_bytes())
+    for _ in 0..100 {
+        match scan(folder, text.as_bytes()) {
+            Ok(found) => return found,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("cannot read {}: {error}", folder.display()),
         }
-    })
+    }
+    panic!("{} kept changing while it was read", folder.display());
+}
+
+/// One pass of [`appears_under`]: `NotFound` when a listed file was gone before it was read.
+fn scan(folder: &Path, text: &[u8]) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        let found = if entry.file_type()?.is_dir() {
+            scan(&entry.path(), text)?
+        } else {
+            std::fs::read(entry.path())?
+                .windows(text.len())
+                .any(|window| window == text)
+        };
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
