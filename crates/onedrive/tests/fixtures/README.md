@@ -44,3 +44,9 @@ documents the codes, not the whole body, so they follow Graph's general error sh
 code in `innerError`; the parser looks for the codes anywhere in the chain. A copy of the
 delta and children pages with the links on Graph seeds the `drive_items` fuzz target
 (`../../fuzz/seeds/drive_items/`); regenerate it when these change.
+
+`item-*.json` are single items (`driveItem: get`, read 2026-12-22) with the fields delta is asked
+for. `graph-error-404-item.json` is the general error shape with the code Microsoft's error pages
+give for a missing item (`itemNotFound`), and `graph-error-403-malware.json` the one for malware
+(`malwareDetected`); the pages give the codes, not the status that goes with malware nor whole
+bodies, so the live tests have to confirm the first, and nobody uploads malware for the second.

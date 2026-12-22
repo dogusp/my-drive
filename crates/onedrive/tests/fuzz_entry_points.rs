@@ -1,6 +1,8 @@
 //! The fuzz targets' entry points (`fuzz/`) under `proptest`, so `cargo test` exercises them too.
 
-use my_drive_onedrive::fuzzing::{PORT, STATE, microsoft_json, redirect_request};
+use my_drive_onedrive::fuzzing::{
+    PORT, STATE, download_answers, microsoft_json, redirect_request, upload_answers,
+};
 use proptest::prelude::*;
 
 #[test]
@@ -36,6 +38,42 @@ proptest! {
             .map(|(key, value)| format!("\"{key}\":{value}"))
             .collect();
         microsoft_json(format!("{{{}}}", fields.join(",")).as_bytes());
+    }
+}
+
+proptest! {
+    #[test]
+    fn the_download_parsers_keep_their_rules(body in proptest::collection::vec(any::<u8>(), 0..512)) {
+        download_answers(&body);
+    }
+
+    #[test]
+    fn the_download_parsers_keep_their_rules_on_near_answers(
+        text in prop_oneof![
+            "(bytes|Bytes) [0-9*]{1,20}-?[0-9]{0,20}/[0-9*]{0,20}",
+            "https?://[a-z0-9.@:\\[\\]-]{0,30}/[!-~]{0,10}",
+            "(W/)?\"[!-~]{0,20}\"?",
+        ],
+    ) {
+        download_answers(text.as_bytes());
+    }
+}
+
+proptest! {
+    #[test]
+    fn the_upload_parsers_keep_their_rules(body in proptest::collection::vec(any::<u8>(), 0..512)) {
+        upload_answers(&body);
+    }
+
+    #[test]
+    fn the_upload_parsers_keep_their_rules_on_near_answers(
+        text in prop_oneof![
+            r#"\{"nextExpectedRanges":\["[0-9]{0,25}-[0-9]{0,5}"\]\}"#,
+            r#"\{"uploadUrl":"https://[a-z@.:]{0,9}(1drv|sharepoint)\.com[!#-\[\]-~]{0,9}"\}"#,
+            "https://[a-z@.:\\\\]{0,9}(1drv|onedrive)\\.com[!-~]{0,9}",
+        ],
+    ) {
+        upload_answers(text.as_bytes());
     }
 }
 

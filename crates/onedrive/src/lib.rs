@@ -59,6 +59,55 @@
 //! # }
 //! ```
 //!
+//! # Fetching a file
+//!
+//! ```no_run
+//! # async fn example(graph: my_drive_onedrive::Graph, drive: my_drive_onedrive::DriveId, item: my_drive_onedrive::DriveItem, temporary: std::fs::File) -> Result<(), Box<dyn std::error::Error>> {
+//! use my_drive_onedrive::{FileVersion, PartialFile, RemoteFile};
+//!
+//! let version = FileVersion::of(&item).ok_or("not a file")?;
+//! let remote = RemoteFile { drive: &drive, item: &item.id, version: &version, held: None };
+//! let mut partial = PartialFile::open(temporary).await?;
+//! let done = partial.download(&graph, remote, |_progress| {}, std::future::pending()).await?;
+//! let temporary = partial.into_file().await?;
+//! // Only now: check its length against `done.size`, sync it and rename it into place.
+//! # let _ = (done, temporary);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! After an error the same [`PartialFile`] is used again: it goes on or starts again as it has to.
+//! [`Checked`] says what the bytes were checked against, and [`Checked::AsServed`] comes with
+//! duties (ARCHITECTURE §5, "Files served otherwise than described").
+//!
+//! # Uploading a file
+//!
+//! ```no_run
+//! # async fn example(graph: my_drive_onedrive::Graph, drive: my_drive_onedrive::DriveId, upload: my_drive_onedrive::Upload) -> Result<(), Box<dyn std::error::Error>> {
+//! use my_drive_onedrive::{UploadEnd, UploadStart, WriteRefusal, Written};
+//!
+//! let file = std::sync::Arc::new(std::fs::File::open("report.pdf")?);
+//! // `upload` is recorded before anything is sent; after a restart the same call is safe.
+//! let written = match graph.start_upload(&drive, &upload).await? {
+//!     UploadStart::Ended(Written::Refused(WriteRefusal::NoSession)) => {
+//!         graph.upload_small(&drive, &upload, &file).await?
+//!     }
+//!     UploadStart::Ended(written) => written,
+//!     UploadStart::Session(mut session) => {
+//!         // Store `session.url()` and `session.record()` in the state database first, and the
+//!         // record again each time it is reported.
+//!         match graph.continue_upload(&mut session, &file, &|_record| {}).await? {
+//!             UploadEnd::Written(written) => written,
+//!             UploadEnd::StartAgain => return Ok(()), // forget the address and start again
+//!             UploadEnd::Later(_why) => return Ok(()), // keep the address, continue later
+//!         }
+//!     }
+//! };
+//! # let _ = written;
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # What this crate guarantees
 //!
 //! - **Public client, PKCE `S256`**: no client secret anywhere; a fresh verifier and `state`
@@ -80,6 +129,17 @@
 //!   leaves no safe reading (never trimmed, so nothing looks deleted); an expired delta link is
 //!   a typed [`DeltaAnswer::Resync`] and one Graph refuses a [`DeltaAnswer::LinkRefused`], never
 //!   an empty drive.
+//! - **One item**: [`Graph::item`] says [`ItemAnswer::Gone`] on proof alone (Graph's own
+//!   `itemNotFound` before and after it showed the drive, or the `deleted` facet); anything less is an error.
+//! - **Downloads**: a file is reported as fetched only when its size and `QuickXorHash` are
+//!   Graph's, or with [`Checked`] saying what else was checked; two versions are never joined;
+//!   the access token goes to Graph alone, never to an address it redirects to, and such an
+//!   address is never logged.
+//! - **Writes**: none is blind (`If-Match` for what exists, "fail when the name is taken" for
+//!   what is new) and none is repeated after its answer was lost without looking first; the same
+//!   call again is always safe ([`Written`]). Answers are checked (id, folder, name, size,
+//!   hash). Deleting is [`Graph::recycle`], to the recycle bin; there is no other call for it.
+//!   An upload's address ([`UploadUrl`]) is a secret, and only Microsoft's hosts get content.
 //!
 //! # The loopback listener
 //!
@@ -90,15 +150,18 @@
 //! read.
 
 mod cancel;
+mod download;
 mod endpoints;
 mod error;
 mod graph;
 mod guid;
 mod http;
 mod identity;
+mod item;
 mod items;
 mod listing;
 mod loopback;
+mod names;
 mod oauth;
 mod pkce;
 mod quickxor;
@@ -107,8 +170,14 @@ mod quickxor_reference;
 mod secret;
 mod session;
 mod timestamp;
+mod upload;
+mod write;
 
 pub use cancel::CancelHandle;
+pub use download::{
+    Checked, DownloadError, Downloaded, FileVersion, MAX_CONCURRENT_DOWNLOADS, MAX_RESTARTS,
+    Partial, PartialFile, Progress, Refusal, RemoteFile,
+};
 #[cfg(feature = "test-endpoints")]
 pub use endpoints::TestEndpoints;
 pub use error::{Error, ProviderDetails};
@@ -117,6 +186,7 @@ pub use guid::{BUILTIN_CLIENT_ID, ClientId, InvalidGuid, PERSONAL_ACCOUNTS_TENAN
 pub use identity::{
     AccountIdentity, AccountKind, DriveType, IdentityParts, InvalidIdentity, Quota, QuotaState,
 };
+pub use item::{GoneProof, ItemAnswer};
 pub use items::{
     DeletedItem, DriveId, DriveItem, FileHash, InvalidValue, ItemChange, ItemId, ItemKind,
     ItemName, MAX_ID_LEN, MAX_NAME_LEN, MAX_PAGE_ITEMS, ParentReference, RemoteKind, RemoteTarget,
@@ -126,6 +196,9 @@ pub use listing::{
     ChildrenFrom, ChildrenPage, DeltaAnswer, DeltaFrom, DeltaPage, DeltaPageLink, GraphLink,
     LinkRefusal, MAX_LINK_LEN, PAGE_BODY_CAP, PAGE_SIZE, ResyncKind,
 };
+pub use names::{
+    MAX_PATH_UNITS, NameFor, NameProblem, check_name, check_name_at_library_root, path_fits,
+};
 pub use oauth::{
     BrowserSignIn, BrowserSignInOptions, DeviceSignIn, OAuthClient, REDIRECT_URI, SCOPES,
     SignInUrl, TokenSet, VERIFICATION_ADDRESSES,
@@ -134,6 +207,16 @@ pub use quickxor::{InvalidQuickXorHash, QuickXorHash, QuickXorHasher};
 pub use secret::{AccessToken, RefreshToken};
 pub use session::Session;
 pub use timestamp::Timestamp;
+pub use upload::{
+    Cancelled, LARGEST_FILE, SMALL_UPLOAD_MAX, Upload, UploadEnd, UploadRecord, UploadSession,
+    UploadSource, UploadStart, UploadTo, UploadUrl,
+};
+#[cfg(feature = "test-endpoints")]
+#[doc(hidden)]
+pub use write::probing;
+pub use write::{
+    Destination, FileContent, KnownVersion, Recycled, Relocated, Relocation, WriteRefusal, Written,
+};
 
 /// Entry points for the fuzz targets (`fuzz/`) and the property tests: the parsers of input
 /// that comes from outside, each total (never panics) for any bytes; and `QuickXorHash` with the
@@ -272,6 +355,55 @@ pub mod fuzzing {
             let _ = crate::ItemId::new(text);
             if let Ok(link) = GraphLink::new(text) {
                 let _ = crate::listing::link_url(&link, &endpoints);
+            }
+        }
+    }
+
+    /// Runs every parser of a download's answers on `body`: as text, a `Content-Range`, an
+    /// `ETag` and a download address; and as Graph's answer for one item of each of [`DRIVES`].
+    ///
+    /// # Panics
+    ///
+    /// When something accepted breaks its rule (a range outside its content, an address that is
+    /// not `https` on a public name, an item other than the one asked for): that is a bug, and
+    /// the fuzz target's finding.
+    pub fn download_answers(body: &[u8]) {
+        if let Ok(text) = std::str::from_utf8(body) {
+            crate::download::fuzz_answer(text);
+        }
+        let Ok(asked) = crate::ItemId::new("A1B2C3D4E5F6A7B!101") else {
+            return;
+        };
+        for drive in DRIVES {
+            let Ok(drive) = crate::DriveId::new(drive) else {
+                return;
+            };
+            if let Ok(crate::ItemAnswer::Present(item)) =
+                crate::item::parse_item(body, &drive, &asked)
+            {
+                assert!(
+                    item.id.as_str().eq_ignore_ascii_case(asked.as_str()),
+                    "another item"
+                );
+            }
+        }
+    }
+
+    /// Runs every parser of an upload's answers on `body`: an upload session, its state, and as
+    /// text an upload address and a file's name; and the check of names on the raw bytes.
+    ///
+    /// # Panics
+    ///
+    /// When something accepted breaks its rule: that is a bug, and the fuzz target's finding.
+    pub fn upload_answers(body: &[u8]) {
+        crate::upload::fuzz_answer(body);
+        for kind in [crate::NameFor::File, crate::NameFor::Folder] {
+            if crate::check_name(body, kind).is_ok() {
+                let name = std::str::from_utf8(body);
+                assert!(
+                    name.is_ok_and(|name| !name.is_empty() && !name.contains(['/', '\\', ':'])),
+                    "a name OneDrive refuses"
+                );
             }
         }
     }

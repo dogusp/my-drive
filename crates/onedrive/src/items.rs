@@ -184,8 +184,16 @@ impl fmt::Display for DriveId {
 /// Control characters (line breaks, escape sequences) and bidirectional overrides pass through
 /// as they are, since they are part of the item's name. Wherever a name is shown, ARCHITECTURE
 /// §10's rule applies: "Text from content is plain text".
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+///
+/// `Debug` does not print it: names are the user's, and debug output ends up in logs.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ItemName(String);
+
+impl fmt::Debug for ItemName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ItemName({} bytes)", self.0.len())
+    }
+}
 
 impl ItemName {
     /// `name` as it is.

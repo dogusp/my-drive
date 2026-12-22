@@ -1,0 +1,25 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#drives('A1B2C3D4E5F6A7B')/items(id,name,size)/$entity",
+  "id": "A1B2C3D4E5F6A7B!101",
+  "name": "Report.pdf",
+  "size": 1048576,
+  "eTag": "\"{AAAAAAAA-0000-0000-0000-000000000101},3\"",
+  "cTag": "\"c:{AAAAAAAA-0000-0000-0000-000000000101},2\"",
+  "lastModifiedDateTime": "2026-12-01T09:30:00Z",
+  "fileSystemInfo": {
+    "createdDateTime": "2026-11-30T08:00:00Z",
+    "lastModifiedDateTime": "2026-12-01T09:29:58Z"
+  },
+  "parentReference": {
+    "driveType": "personal",
+    "driveId": "A1B2C3D4E5F6A7B",
+    "id": "A1B2C3D4E5F6A7B!100",
+    "path": "/drives/A1B2C3D4E5F6A7B/root:/Documents"
+  },
+  "file": {
+    "mimeType": "application/pdf",
+    "hashes": {
+      "quickXorHash": "AAECAwQFBgcICQoLDA0ODxAREhM="
+    }
+  }
+}

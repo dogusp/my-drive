@@ -145,6 +145,48 @@ the user about `Replaced`, `Lost` and `Exchanged`; call `Store::delete` when an 
 keep the `Outline` by revision and work it out off the D-Bus thread. **Live check added:** what delta
 lists when a folder is restored from the recycle bin, on both drive types.
 
+**M3, begun: downloads** (2026-12-22, waiting for live tests; ARCHITECTURE §5, "Downloads" and "One
+item by id"): `crates/onedrive` fetches a file's content with resume, checked by size and
+QuickXorHash, and asks for one item by id with proof when it is gone. It takes content from a redirect
+and from Graph itself, which work and school drives change to **on 1 April 2027**; the second form is
+tested against a fake only. **Still to do:** the engine's duties for files served otherwise than
+described and its limit of restarts; to be seen live, what Graph answers for an item in a locked
+Personal Vault and for one whose permission was taken away. The live tests need a few files
+in each test account (an Office file and a Live Photo among them), and the id of one deleted by
+hand in `MY_DRIVE_LIVE_DELETED_ITEM`.
+
+**M4, begun: the provider's writing side** (2026-12-22, waiting for live tests; ARCHITECTURE §5,
+"Writing to the drive"): `crates/onedrive` creates folders, uploads with sessions that go on after a
+restart, renames, moves, sets times and deletes to the recycle bin, each only for the version we
+knew and each safe to repeat after a lost answer; and checks names against OneDrive's rules. One
+review the same day; its findings are fixed, each with a test. **Still to do:** the engine; the upload
+address and its `UploadRecord` in the state database; the base's two contents for a file the service
+altered.
+
+**M4, a job of its own: a SharePoint token for uploads, before 1 April 2027** (recorded 2026-12-22).
+- **What Microsoft demands**
+  ([announcement of 2026-10-08](https://devblogs.microsoft.com/microsoft365dev/pre-authenticated-tempauth-urls-are-retiring-move-to-microsoft-entra-id-tokens-before-april-1-2027/)):
+  from that day SharePoint removes `tempauth` from the addresses Graph returns. `createUploadSession`
+  then gives a plain SharePoint address, and every part needs `Authorization: Bearer` with an Entra
+  token for the address's host (`https://{tenant}.sharepoint.com`), next to the Graph token. The app
+  registration needs the SharePoint permissions equal to its Graph ones. The page names OneDrive and
+  SharePoint Online; whether personal drives change too it does not say.
+- **No way around it through Graph addresses:** a tenant setting will offer those for some calls, but
+  only a SharePoint administrator can switch it on
+  ([Set-SPOTenantPreAuthSettings](https://learn.microsoft.com/powershell/module/microsoft.online.sharepoint.powershell/set-spotenantpreauthsettings)),
+  and the announcement's own example for upload sessions uses the SharePoint token.
+- **The permission:** the delegated SharePoint permission `MyFiles.Write`. Microsoft's
+  [file picker page](https://learn.microsoft.com/onedrive/developer/controls/file-pickers/) lists it for
+  writing to a user's OneDrive; that upload sessions accept it is **not verified**.
+- **An administrator's approval:** **not verified.** We found no page of Microsoft's that says whether
+  a user may consent to `MyFiles.Write`; an organisation can require approval for any permission.
+- **What the owner has to do:** in the app registration, add API permission, SharePoint, delegated,
+  `MyFiles.Write`. The portal's "Admin consent required" column answers the point above.
+- **For us:** a second access token per account from the same refresh token (not verified that this
+  works without a new sign-in), sent to the session's checked SharePoint host only; the rule "no token
+  to an upload address" then changes for `sharepoint.com` alone. An administrator can already switch
+  the old addresses off, so a tenant can show the new behaviour before the date.
+
 **Recorded for M3 and M4** (ARCHITECTURE §5 and §6): plan only against a settled tree and act on an
 absence only when `fate` says `Gone`; after a resync
 match missing and new items by path and hash before planning, and carry exclusions and sync roots

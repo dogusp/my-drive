@@ -20,13 +20,16 @@
 //!
 //! - `MY_DRIVE_LIVE_ACCOUNT`: `personal` or `work` (work or school), the test account to use.
 //! - `MY_DRIVE_LIVE_CLIENT_ID`: optional, a client id other than the built-in one.
+//! - `MY_DRIVE_LIVE_DELETED_ITEM`: optional, the id of an item deleted by hand; it has to be gone.
 //!
 //! The refresh token and the account's identity live in the Secret Service only, under the
 //! attributes `application=my-drive-live-tests`, `account={personal|work}` and
 //! `item={refresh-token|identity}`, read and written with `secret-tool` (libsecret).
 //! `live_browser_sign_in` stores both; the other tests use them and store every rotated token.
-//! Nothing is written to files, and no test changes anything in the account: they read the
-//! profile, the drive, its items (the whole delta and the root's children) and the quota. They
+//! Nothing is written to files. The tests of `live/writing.rs` (`writing::…`) write, in one folder
+//! of their own; no other test changes anything in the account: they read the
+//! profile, the drive, its items (the whole delta and the root's children), its small files' content
+//! and the quota. They
 //! print counts only, never a file name.
 
 #![allow(
@@ -37,6 +40,8 @@
 )]
 
 mod common;
+#[path = "live/writing.rs"]
+mod writing;
 
 use std::io::Write as _;
 use std::process::{Command, Stdio};
@@ -45,9 +50,11 @@ use std::sync::mpsc;
 use std::collections::BTreeMap;
 
 use my_drive_onedrive::{
-    AccountIdentity, AccountKind, BrowserSignInOptions, ChildrenFrom, ClientId, DeltaAnswer,
-    DeltaFrom, DeltaPageLink, DriveId, Error, FileHash, Graph, GraphLink, ItemChange, ItemId,
-    ItemKind, OAuthClient, RefreshToken, Session, VERIFICATION_ADDRESSES,
+    AccountIdentity, AccountKind, BrowserSignInOptions, Checked, ChildrenFrom, ClientId,
+    DeltaAnswer, DeltaFrom, DeltaPageLink, DownloadError, DriveId, DriveItem, Error, FileHash,
+    FileVersion, GoneProof, Graph, GraphLink, ItemAnswer, ItemChange, ItemId, ItemKind,
+    OAuthClient, Partial, QuickXorHasher, RefreshToken, RemoteFile, Session,
+    VERIFICATION_ADDRESSES,
 };
 
 const SECRET_APPLICATION: &str = "my-drive-live-tests";
@@ -571,4 +578,175 @@ async fn live_added_shared_folders_with_and_without_the_header() -> Live {
         );
     }
     Ok(())
+}
+
+/// The largest file the live tests fetch, and the most they fetch in all.
+const LIVE_FILE_CAP: u64 = 64 * 1024 * 1024;
+const LIVE_TOTAL_CAP: u64 = 256 * 1024 * 1024;
+
+/// The test account's files small enough to fetch, as delta lists them.
+async fn small_files(graph: &Graph, drive: &DriveId) -> Result<Vec<DriveItem>, String> {
+    let (items, _, _) = enumerate(graph, drive, false).await?;
+    let mut total = 0;
+    Ok(items
+        .into_values()
+        .filter_map(|item| match item {
+            ItemChange::Present(item) if matches!(item.kind, ItemKind::File { .. }) => Some(item),
+            _ => None,
+        })
+        .filter(|item| {
+            let size = item.size.unwrap_or(u64::MAX);
+            let fits = size <= LIVE_FILE_CAP && total + size <= LIVE_TOTAL_CAP;
+            if fits {
+                total += size;
+            }
+            fits
+        })
+        .collect())
+}
+
+/// Every small file of the account is fetched, whole and in two halves: Graph's hash is ours, the
+/// address Graph redirects to keeps to our rule, and a restart goes on where it stopped. A file
+/// whose content is not what Graph describes (Office files, Live Photos: ARCHITECTURE §5,
+/// "Downloads") is printed by id; were every file so, our hash would be wrong.
+#[tokio::test]
+#[ignore = "live: needs MY_DRIVE_LIVE=1, a stored test account sign-in and files in the account"]
+async fn live_downloads_match_graphs_hash_and_resume() -> Live {
+    let Some(kind) = live_account()? else {
+        return Ok(());
+    };
+    let (session, identity, _) = stored_session(kind)?;
+    let graph = Graph::new(session);
+    let drive = DriveId::new(identity.drive_id()).map_err(|error| error.to_string())?;
+    let files = small_files(&graph, &drive).await?;
+    if files.is_empty() {
+        return Err("the test account has no file to fetch: put a few in it".to_owned());
+    }
+    let (mut matched, mut unhashed, mut differing) = (0, 0, 0);
+    for item in &files {
+        let version = FileVersion::of(item).ok_or("not a file")?;
+        let file = RemoteFile {
+            drive: &drive,
+            item: &item.id,
+            version: &version,
+            held: None,
+        };
+        let mut whole = Vec::new();
+        let done = graph
+            .download(
+                file,
+                &mut Partial::new(),
+                &mut whole,
+                |_| {},
+                std::future::pending(),
+            )
+            .await;
+        match done {
+            Ok(done) if done.checked == Checked::Hash => matched += 1,
+            Ok(done) if matches!(done.checked, Checked::AsServed { .. }) => {
+                eprintln!(
+                    "item {}: served as {} bytes, described as {:?}",
+                    item.id, done.size, version.size
+                );
+                differing += 1;
+                continue;
+            }
+            Ok(_) => unhashed += 1,
+            Err(DownloadError::ContentDiffers { size, .. }) => {
+                eprintln!("item {}: the content differs (size {size:?})", item.id);
+                differing += 1;
+                continue;
+            }
+            Err(error) => return Err(format!("item {}: {error:?}", item.id)),
+        }
+        // As after a restart: the first half read back, the rest fetched with a range.
+        let mut again = whole[..whole.len() / 2].to_vec();
+        let mut hasher = QuickXorHasher::new();
+        hasher.update(&again);
+        graph
+            .download(
+                file,
+                &mut Partial::from_written(hasher),
+                &mut again,
+                |_| {},
+                std::future::pending(),
+            )
+            .await
+            .map_err(|error| format!("item {}, resumed: {error:?}", item.id))?;
+        if again != whole {
+            return Err(format!("item {}: resumed to other bytes", item.id));
+        }
+    }
+    eprintln!(
+        "{matched} files match Graph's hash, {unhashed} have none, {differing} differ from what \
+         Graph describes"
+    );
+    if matched == 0 {
+        return Err("no file matched Graph's hash".to_owned());
+    }
+    Ok(())
+}
+
+/// One item by id: a listed one is there and the same; a made-up one, near a real id, is gone; and
+/// in a made-up drive nothing is. Graph's codes for a missing item are documented, their use
+/// here is not: this settles them. (An id in use before, of an item deleted by hand, can be given
+/// in `MY_DRIVE_LIVE_DELETED_ITEM`; it has to be gone too.)
+#[tokio::test]
+#[ignore = "live: needs MY_DRIVE_LIVE=1, a stored test account sign-in and files in the account"]
+async fn live_one_item_is_there_or_gone() -> Live {
+    let Some(kind) = live_account()? else {
+        return Ok(());
+    };
+    let (session, identity, _) = stored_session(kind)?;
+    let graph = Graph::new(session);
+    let drive = DriveId::new(identity.drive_id()).map_err(|error| error.to_string())?;
+    let files = small_files(&graph, &drive).await?;
+    let listed = files.first().ok_or("the test account has no file")?;
+    match graph.item(&drive, &listed.id).await {
+        Ok(ItemAnswer::Present(item)) => {
+            let (ours, theirs) = (FileVersion::of(listed), FileVersion::of(&item));
+            let (Some(ours), Some(theirs)) = (ours, theirs) else {
+                return Err("a file by delta is not one by id".to_owned());
+            };
+            if item.id != listed.id || !ours.same_content(&theirs) {
+                return Err(format!("item {} differs from delta's", listed.id));
+            }
+            eprintln!(
+                "by id and by delta: the same eTag: {}, a cTag in delta: {}, the same cTag: {}",
+                ours.etag == theirs.etag,
+                ours.ctag.is_some(),
+                ours.ctag == theirs.ctag
+            );
+        }
+        other => return Err(format!("a listed item: {other:?}")),
+    }
+
+    // The last character changed: a well-formed id that no item has.
+    let text = listed.id.as_str();
+    let last = if text.ends_with('7') { '6' } else { '7' };
+    let near = format!("{}{last}", &text[..text.len() - 1]);
+    let mut missing = vec![];
+    if !files.iter().any(|file| file.id.as_str() == near) {
+        missing.push(near);
+    }
+    missing.extend(std::env::var("MY_DRIVE_LIVE_DELETED_ITEM"));
+    for id in missing {
+        let id = ItemId::new(&id).map_err(|error| error.to_string())?;
+        match graph.item(&drive, &id).await {
+            Ok(ItemAnswer::Gone(GoneProof::NotFound)) => {}
+            other => return Err(format!("missing item {id}: {other:?}")),
+        }
+    }
+
+    let text = identity.drive_id();
+    let last = if text.ends_with('7') { '6' } else { '7' };
+    let other_drive = DriveId::new(&format!("{}{last}", &text[..text.len() - 1]))
+        .map_err(|error| error.to_string())?;
+    match graph.item(&other_drive, &listed.id).await {
+        Err(error) => {
+            eprintln!("in a drive that is not there: {error:?}");
+            Ok(())
+        }
+        Ok(answer) => Err(format!("in a drive that is not there: {answer:?}")),
+    }
 }

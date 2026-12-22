@@ -1,6 +1,8 @@
 //! Microsoft Graph: the account's identity (`/me`, `/me/drive`, `/organization`) and its quota;
 //! the drive's items are read in `listing`, through the same requests.
 
+use std::time::SystemTime;
+
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderName, HeaderValue};
 use serde::Deserialize;
@@ -178,6 +180,18 @@ impl Graph {
         cap: usize,
         prefer: Option<&'static str>,
     ) -> Result<Answer, Error> {
+        let (answer, _) = self.get_url_dated(url, cap, prefer).await?;
+        Ok(answer)
+    }
+
+    /// As [`get_url`](Self::get_url), with Graph's own time of the answer (its `Date` header),
+    /// when it sent one that can be read.
+    pub(crate) async fn get_url_dated(
+        &self,
+        url: Url,
+        cap: usize,
+        prefer: Option<&'static str>,
+    ) -> Result<(Answer, Option<SystemTime>), Error> {
         let inner = &self.session.inner;
         let endpoints = &inner.oauth.inner.endpoints;
         // The semaphore is never closed; were it, the request would simply go without a slot.
@@ -206,8 +220,10 @@ impl Graph {
             )
             .await?;
             let status = response.status();
+            let date = http::date(response.headers());
             if status.is_success() {
-                return http::read_body_capped(response, cap).await.map(Answer::Ok);
+                let body = http::read_body_capped(response, cap).await?;
+                return Ok((Answer::Ok(body), date));
             }
             let error = GraphErrorBody::parse(&http::read_error_body(response).await?);
             let details = error.details(status.as_u16());
@@ -222,7 +238,7 @@ impl Graph {
                 refreshed = true;
                 continue;
             }
-            return Ok(Answer::Failed { details, error });
+            return Ok((Answer::Failed { details, error }, date));
         }
     }
 }
@@ -264,7 +280,7 @@ fn drive_failure(details: ProviderDetails, kind: AccountKind, email: Option<Stri
 
 /// `Authorization: Bearer …`, marked sensitive (HTTP/2 never indexes it, `Debug` hides it) and
 /// built in a buffer that is wiped when the client drops it.
-fn bearer(token: &AccessToken) -> Result<HeaderValue, Error> {
+pub(crate) fn bearer(token: &AccessToken) -> Result<HeaderValue, Error> {
     let mut value = Zeroizing::new(Vec::with_capacity(7 + token.expose_secret().len()));
     value.extend_from_slice(b"Bearer ");
     value.extend_from_slice(token.expose_secret().as_bytes());

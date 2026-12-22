@@ -24,6 +24,32 @@ impl Timestamp {
         parse_rfc3339(text.as_bytes()).map(|unix_millis| Self { unix_millis })
     }
 
+    /// The point in time `unix_millis` milliseconds after 1970-01-01 00:00:00 UTC; `None`
+    /// outside the years 0 to 9999, which Graph's format cannot write.
+    #[must_use]
+    pub const fn from_unix_millis(unix_millis: i64) -> Option<Self> {
+        if unix_millis < FIRST_MILLIS || unix_millis > LAST_MILLIS {
+            None
+        } else {
+            Some(Self { unix_millis })
+        }
+    }
+
+    /// The time as Graph reads it: `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+    #[must_use]
+    pub fn to_rfc3339(self) -> String {
+        let (year, month, day) = civil_from_days(self.unix_millis.div_euclid(DAY_MILLIS));
+        let millis = self.unix_millis.rem_euclid(DAY_MILLIS);
+        let seconds = millis / 1000;
+        format!(
+            "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60,
+            millis % 1000
+        )
+    }
+
     /// Milliseconds since 1970-01-01 00:00:00 UTC; negative before it.
     #[must_use]
     pub const fn unix_millis(self) -> i64 {
@@ -39,6 +65,12 @@ impl fmt::Debug for Timestamp {
 
 /// Milliseconds in a day.
 const DAY_MILLIS: i64 = 86_400_000;
+
+/// 0000-01-01T00:00:00.000Z.
+const FIRST_MILLIS: i64 = days_from_civil(0, 1, 1) * DAY_MILLIS;
+
+/// 9999-12-31T23:59:59.999Z.
+const LAST_MILLIS: i64 = days_from_civil(10_000, 1, 1) * DAY_MILLIS - 1;
 
 /// `count` ASCII digits at `bytes[at..]`, as a number.
 fn digits(bytes: &[u8], at: usize, count: usize) -> Option<i64> {
@@ -68,7 +100,7 @@ fn days_in_month(year: i64, month: i64) -> i64 {
 
 /// Days from 1970-01-01 to `year-month-day` of the proleptic Gregorian calendar (Howard
 /// Hinnant's `days_from_civil`). Only called with a checked date of years 0 to 9999.
-pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+pub(crate) const fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = year.div_euclid(400);
     let year_of_era = year - era * 400;
@@ -76,6 +108,26 @@ pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let day_of_year = (153 * month_from_march + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
+}
+
+/// The year, month and day of `days` after 1970-01-01: the inverse of [`days_from_civil`]
+/// (Howard Hinnant's `civil_from_days`).
+const fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_from_march = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+    let month = if month_from_march < 10 {
+        month_from_march + 3
+    } else {
+        month_from_march - 9
+    };
+    let year = year_of_era + era * 400 + if month <= 2 { 1 } else { 0 };
+    (year, month, day)
 }
 
 fn parse_rfc3339(bytes: &[u8]) -> Option<i64> {
@@ -228,7 +280,35 @@ mod tests {
         days + day - 1
     }
 
+    #[test]
+    fn times_are_written_as_graph_reads_them() {
+        let text = |millis| Timestamp::from_unix_millis(millis).map(Timestamp::to_rfc3339);
+        assert_eq!(text(0).as_deref(), Some("1970-01-01T00:00:00.000Z"));
+        assert_eq!(text(-1).as_deref(), Some("1969-12-31T23:59:59.999Z"));
+        assert_eq!(
+            text(951_782_400_000).as_deref(),
+            Some("2000-02-29T00:00:00.000Z")
+        );
+        assert_eq!(
+            text(FIRST_MILLIS).as_deref(),
+            Some("0000-01-01T00:00:00.000Z")
+        );
+        assert_eq!(
+            text(LAST_MILLIS).as_deref(),
+            Some("9999-12-31T23:59:59.999Z")
+        );
+        for outside in [FIRST_MILLIS - 1, LAST_MILLIS + 1, i64::MIN, i64::MAX] {
+            assert_eq!(text(outside), None);
+        }
+    }
+
     proptest! {
+        #[test]
+        fn written_times_read_back(millis in FIRST_MILLIS..=LAST_MILLIS) {
+            let time = Timestamp::from_unix_millis(millis).unwrap();
+            prop_assert_eq!(Timestamp::parse(&time.to_rfc3339()), Some(time));
+        }
+
         #[test]
         fn every_valid_date_time_reads_as_counted(
             year in 0i64..=9999,

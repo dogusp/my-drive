@@ -38,7 +38,7 @@ pub const MAX_LINK_LEN: usize = 16 * 1024;
 
 /// The fields asked for (`$select`): only what the tree and the sync engine use. Graph keeps
 /// the query in the links it returns, so later pages carry the same selection.
-const SELECT: &str = "id,name,size,eTag,cTag,lastModifiedDateTime,fileSystemInfo,parentReference,file,folder,package,remoteItem,root,deleted";
+pub(crate) const SELECT: &str = "id,name,size,eTag,cTag,lastModifiedDateTime,fileSystemInfo,parentReference,file,folder,package,remoteItem,root,deleted";
 
 /// A link of Graph's paging: an `@odata.nextLink` or `@odata.deltaLink`, kept as it is.
 ///
@@ -322,7 +322,7 @@ impl Graph {
     }
 }
 
-fn provider(details: ProviderDetails) -> Error {
+pub(crate) fn provider(details: ProviderDetails) -> Error {
     Error::Provider {
         details: Box::new(details),
     }
@@ -342,7 +342,7 @@ fn refused_link(refusal: LinkRefusal) -> DeltaAnswer {
 /// A path segment percent-encoded so it stays one segment: everything but ASCII letters,
 /// digits and `-._~!` is encoded (`/`, `%`, `?`, `#`, `:` and `\` included), so no id can add a
 /// segment, a query or Graph's `:path:` syntax.
-fn encode_segment(segment: &str) -> String {
+pub(crate) fn encode_segment(segment: &str) -> String {
     let mut encoded = String::with_capacity(segment.len() * 3);
     for byte in segment.bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~!".contains(&byte) {
@@ -356,9 +356,20 @@ fn encode_segment(segment: &str) -> String {
     encoded
 }
 
-/// `{graph}drives/{drive}/{rest…}?$select=…&$top=…`, each segment encoded, checked to be on
-/// Graph exactly as built.
+/// `{graph}drives/{drive}/{rest…}?$select=…&$top=…`: a listing's first page.
 fn drive_url(endpoints: &Endpoints, drive: &DriveId, rest: &[&str]) -> Result<Url, Error> {
+    let query = format!("$select={SELECT}&$top={PAGE_SIZE}");
+    drive_address(endpoints, drive, rest, Some(&query))
+}
+
+/// `{graph}drives/{drive}/{rest…}` with `query`, each segment encoded, checked to be on Graph
+/// exactly as built.
+pub(crate) fn drive_address(
+    endpoints: &Endpoints,
+    drive: &DriveId,
+    rest: &[&str],
+    query: Option<&str>,
+) -> Result<Url, Error> {
     let mut path = String::from(endpoints.graph.path());
     path.push_str("drives/");
     path.push_str(&encode_segment(drive.as_str()));
@@ -373,7 +384,7 @@ fn drive_url(endpoints: &Endpoints, drive: &DriveId, rest: &[&str]) -> Result<Ur
     }
     let mut url = endpoints.graph.clone();
     url.set_path(&path);
-    url.set_query(Some(&format!("$select={SELECT}&$top={PAGE_SIZE}")));
+    url.set_query(query);
     if url.path() != path || on_graph(&url, endpoints).is_err() {
         return Err(Error::InvalidResponse {
             reason: "a Graph address could not be built",
@@ -384,7 +395,7 @@ fn drive_url(endpoints: &Endpoints, drive: &DriveId, rest: &[&str]) -> Result<Ur
 
 /// Whether `url` is on Graph: the base's scheme, host and port, no user name or password, no
 /// fragment, and a path under the base's (`/v1.0/`).
-fn on_graph(url: &Url, endpoints: &Endpoints) -> Result<(), Error> {
+pub(crate) fn on_graph(url: &Url, endpoints: &Endpoints) -> Result<(), Error> {
     let base = &endpoints.graph;
     let refuse = Error::InvalidResponse {
         reason: "a link does not point at Microsoft Graph",

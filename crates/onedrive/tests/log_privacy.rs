@@ -11,7 +11,10 @@ use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
 use common::{Account, FakeMicrosoft, json};
-use my_drive_onedrive::{DeltaAnswer, DeltaFrom, DriveId, Error, Graph, GraphLink, LinkRefusal};
+use my_drive_onedrive::{
+    DeltaAnswer, DeltaFrom, DriveId, Error, FileHash, FileVersion, Graph, GraphLink, ItemId,
+    LinkRefusal, Partial, QuickXorHash, RemoteFile,
+};
 use tracing::field::{Field, Visit};
 use tracing::span;
 use wiremock::matchers::{method, path, query_param};
@@ -46,6 +49,48 @@ impl tracing::Subscriber for Lines {
     }
     fn enter(&self, _: &span::Id) {}
     fn exit(&self, _: &span::Id) {}
+}
+
+/// Fetches item `ID1` past an expired address and a server error, both with a talkative body.
+async fn download_through_a_secret_address(fake: &FakeMicrosoft, graph: &Graph, drive: &DriveId) {
+    let item = ItemId::new("ID1").unwrap();
+    let version = FileVersion {
+        size: Some(4),
+        hash: FileHash::Known(QuickXorHash::of(b"data")),
+        etag: None,
+        ctag: None,
+    };
+    Mock::given(method("GET"))
+        .and(path(format!("/v1.0/drives/{DRIVE}/items/ID1/content")))
+        .respond_with(ResponseTemplate::new(302).insert_header(
+            "location",
+            format!("{}/SECRETLINK", fake.server.uri()).as_str(),
+        ))
+        .mount(&fake.server)
+        .await;
+    for (status, body) in [(403, "PRIVATE"), (500, "PRIVATE"), (200, "data")] {
+        Mock::given(method("GET"))
+            .and(path("/SECRETLINK"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body))
+            .up_to_n_times(1)
+            .mount(&fake.server)
+            .await;
+    }
+    graph
+        .download(
+            RemoteFile {
+                drive,
+                item: &item,
+                version: &version,
+                held: None,
+            },
+            &mut Partial::new(),
+            &mut Vec::new(),
+            |_| {},
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -121,6 +166,15 @@ async fn reading_a_drive_logs_ids_never_names_links_or_tokens() {
         for private in ["PRIVATE", "SECRETLINK", "fake-access-token"] {
             assert!(!lines.contains(private), "{index}: {lines}");
         }
+    }
+
+    // A download logs its item, never the address it comes from, whatever happens to it.
+    logged.lock().unwrap().clear();
+    download_through_a_secret_address(&fake, &graph, &drive).await;
+    let lines = logged.lock().unwrap().clone();
+    assert!(lines.contains("ID1"), "{lines}");
+    for private in ["PRIVATE", "SECRETLINK", "fake-access-token"] {
+        assert!(!lines.contains(private), "{lines}");
     }
 
     // A refused link says why, not which.

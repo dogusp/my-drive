@@ -8,12 +8,19 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, Semaphore};
 use tokio::time::Instant;
 
+use crate::download::MAX_CONCURRENT_DOWNLOADS;
 use crate::error::Error;
 use crate::guid::{PERSONAL_ACCOUNTS_TENANT, TenantId};
 use crate::http::Throttle;
 use crate::identity::{AccountIdentity, AccountKind};
 use crate::oauth::{IdClaims, OAuthClient, TokenSet};
 use crate::secret::{AccessToken, RefreshToken};
+
+/// The most parts of files one account uploads at a time.
+const MAX_CONCURRENT_UPLOADS: usize = 4;
+
+/// The most renames and moves one account has under way at a time.
+const MAX_CONCURRENT_MOVES: usize = 2;
 
 /// The most Graph requests one account has in flight at a time.
 pub(crate) const MAX_CONCURRENT_REQUESTS: usize = 4;
@@ -58,6 +65,16 @@ pub(crate) struct SessionInner {
     /// The token endpoint's throttle for this account.
     token_throttle: Throttle,
     pub(crate) permits: Semaphore,
+    /// One for each file being fetched, apart from `permits`: a long transfer must not hold up
+    /// the account's other requests.
+    pub(crate) transfers: Semaphore,
+    /// One for each part being uploaded, apart from `permits` for the same reason. A request of
+    /// `permits` never waits for one of these, so an upload may look at the drive while it holds one.
+    pub(crate) uploads: Semaphore,
+    /// One for each rename or move, held from its look at the drive to its answer. Apart from
+    /// `permits`, which the looks need: holding one of those while asking for another could wait
+    /// for ever.
+    pub(crate) moves: Semaphore,
 }
 
 struct Tokens {
@@ -157,6 +174,9 @@ impl Session {
                 throttle: Throttle::default(),
                 token_throttle: Throttle::default(),
                 permits: Semaphore::new(MAX_CONCURRENT_REQUESTS),
+                transfers: Semaphore::new(MAX_CONCURRENT_DOWNLOADS),
+                uploads: Semaphore::new(MAX_CONCURRENT_UPLOADS),
+                moves: Semaphore::new(MAX_CONCURRENT_MOVES),
             }),
         }
     }

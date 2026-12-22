@@ -58,11 +58,51 @@ caller as `Throttled`, never slept on.
   `live_root_children_agree_with_delta` and `live_added_shared_folders_with_and_without_the_header`.
 
 ## Content
-- Download: `GET /me/drive/items/{id}/content` (follows a redirect to a pre-authenticated URL);
-  ranged requests for resume.
-- Upload: small files with `PUT /me/drive/items/{parent-id}:/{name}:/content`; large ones with
-  `createUploadSession`, chunks a multiple of 320 KiB, resumable after restart.
-- Conflicts on upload: `@microsoft.graph.conflictBehavior` = `fail`, then the engine decides.
+- One item (2026-12-22): `Graph::item(&DriveId, &ItemId) -> Result<ItemAnswer, Error>`, `ItemAnswer::{Present,
+  Unusable, Gone(GoneProof)}`. `Gone` only for a `404` with exactly `itemNotFound`, then a
+  successful read of the drive's root (Graph has the same code for a missing drive), then the same `404` again; or a real
+  `deleted` facet. Every other failure is an error: delete nothing. Unknown until live: a locked
+  Personal Vault, a permission taken away. Never ask it about the root.
+- Download (2026-12-22, ARCHITECTURE §5, "Downloads"): `PartialFile::open(std::fs::File)`, then
+  `download(&graph, RemoteFile, progress, cancel)`; below it `Graph::download` with a `Partial` and any writer.
+  `GET /drives/{drive-id}/items/{id}/content` gives a `302`, or the content itself (work and school drives from
+  2027-04-01): both are taken. A redirect's address gets no `Authorization` and is never logged or
+  stored; `https` on a public DNS name, no host list. `Range` goes there, and to `/content` only in the
+  second form.
+- Never join a range that does not prove its place: wrong `Content-Range`, another `ETag`, or no hash
+  and no strong tag means asking for the whole content and comparing its start.
+- `Ok` says what was checked (`Checked`). `Checked::AsServed` is a file Graph serves otherwise
+  than it describes, twice the same (protected files, Live Photos): not hash-checked, and with duties
+  for the engine (ARCHITECTURE). It needs a last change at least an hour
+  before Graph's `Date`, and a hash other than `RemoteFile::held` (what we hold of an older version): a lagging
+  host sends the old one. `ContentDiffers`: never write into place, never upload over it; `try_later`
+  says whether to wait or to report.
+  After an error only `can_continue()` decides; at most `MAX_RESTARTS` new starts for one version.
+- Tests: `tests/downloads.rs` (with `tests/content_host`, a fake that cuts, stalls and lies; the property test runs the
+  caller's whole protocol), `tests/item.rs`, fuzz target `download_answers`, live tests
+  `live_downloads_match_graphs_hash_and_resume` and `live_one_item_is_there_or_gone`.
+- Writing (2026-12-22, ARCHITECTURE §5, "Writing to the drive"): new things with
+  `conflictBehavior=fail` (a `PUT`'s default is `replace`), everything else with `If-Match` (`cTag` for
+  content, `eTag` for the rest), deletes with `DELETE` only (recycle bin), never `permanentDelete`.
+- Never repeat a write whose answer was lost: make the same `Graph` call again, which looks first and
+  answers `AlreadyThere`/`AlreadyGone`. Record the operation before sending it. `Err` means not known
+  to be done; `Written::Refused(WriteRefusal)` is for the engine to act on.
+- Upload: `start_upload`, store the `UploadUrl` with its `UploadRecord`, `continue_upload` (also after a
+  restart; store the record again each time it is reported, before returning). `StartAgain`: forget the
+  address. `Later` (locked, full): keep it. Every non-empty file; `upload_small` (up to 250 MB) only for
+  empty files and after `NoSession`. A part answered `416` ends the session; never go on from where
+  such a server says it stands. No `Authorization` to the address, which is a secret and goes to
+  Microsoft's hosts only. SharePoint's addresses need a token of their own from 2027-04-01 (ROADMAP).
+- The request that makes a file goes out through `http::send_once`, right after a look at the item and
+  with the queue's permit held since before it. Never put a wait or a retry between the two. A rename's
+  `PATCH` (`write_once`) follows the same rule after its look at the name. Work
+  drives commit with an empty `POST` (`deferCommit`); personal drives do not, ARCHITECTURE says why.
+- `Done`, `AlreadyThere` and `Altered` count as uploaded; `Misplaced` does not. For `Altered` the base
+  gets the returned item as its remote side and the sent file as its local side. `Relocated::OtherContent`:
+  record name and folder, never the content.
+- `check_name` / `path_fits`: the names OneDrive refuses. Tests: `tests/writing.rs` with the stateful
+  `tests/fake_drive` (loses answers, crashes, edits meanwhile), `tests/log_privacy_writing.rs`, fuzz
+  target `upload_answers`, live tests `writing::…` in `tests/live/writing.rs`, in one folder of their own.
 - Hash: `quickXorHash`, the only hash guaranteed on every drive type, and even it "if
   available": a missing hash is unknown, never equal or different. On items it is `FileHash`
   (`Known`, `Missing`, `Malformed`; only `Known` compares, a malformed one is logged with the

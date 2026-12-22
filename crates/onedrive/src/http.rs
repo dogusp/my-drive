@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use reqwest::header::{HeaderMap, RETRY_AFTER};
+use reqwest::header::{DATE, HeaderMap, RETRY_AFTER};
 use reqwest::{RequestBuilder, Response, StatusCode};
 use rustls_platform_verifier::BuilderVerifierExt as _;
 use zeroize::Zeroizing;
@@ -22,10 +22,12 @@ pub(crate) const BODY_CAP: usize = 1024 * 1024;
 pub(crate) const ERROR_BODY_CAP: usize = 64 * 1024;
 
 /// How many times one request is sent at most (the first try and three retries).
-const MAX_ATTEMPTS: u32 = 4;
+pub(crate) const MAX_ATTEMPTS: u32 = 4;
 
-/// The `User-Agent`: the program and its version, nothing about the user or the machine.
-const USER_AGENT: &str = concat!("my-drive/", env!("CARGO_PKG_VERSION"));
+/// The `User-Agent`: the program and its version, nothing about the user or the machine, in the
+/// form Microsoft asks for (`NONISV|company|app/version`; decorated traffic goes first when it
+/// throttles). There is no company: the project's name stands in both places.
+const USER_AGENT: &str = concat!("NONISV|my-drive|my-drive/", env!("CARGO_PKG_VERSION"));
 
 /// Builds the HTTP client: rustls with the aws-lc-rs provider (post-quantum hybrid key exchange
 /// preferred) and the system's root store
@@ -85,7 +87,14 @@ impl Throttle {
             .filter(|left| !left.is_zero())
     }
 
-    fn push_back(&self, until: Instant) {
+    /// The wait that is left, and how long to sleep for it: a little longer, by chance, so that
+    /// all the requests that wait do not go out at the same moment.
+    pub(crate) fn pause(&self, timing: &Timing) -> Option<(Duration, Duration)> {
+        let left = self.remaining()?;
+        Some((left, left + jitter(timing.retry_base)))
+    }
+
+    pub(crate) fn push_back(&self, until: Instant) {
         let mut guard = self
             .until
             .lock()
@@ -121,19 +130,24 @@ pub(crate) async fn send(
     throttle: &Throttle,
     timing: &Timing,
 ) -> Result<Response, Error> {
+    send_within(REQUEST_TIMEOUT, build, idempotent, throttle, timing).await
+}
+
+/// As [`send`], with `limit` instead of [`REQUEST_TIMEOUT`] for each time the request is sent:
+/// uploads carry megabytes.
+pub(crate) async fn send_within(
+    limit: Duration,
+    build: impl Fn() -> RequestBuilder,
+    idempotent: Idempotent,
+    throttle: &Throttle,
+    timing: &Timing,
+) -> Result<Response, Error> {
     let mut attempt = 0;
     loop {
         attempt += 1;
-        if let Some(left) = throttle.remaining() {
-            if left > timing.max_retry_after {
-                return Err(Error::Throttled {
-                    retry_after: Some(left),
-                });
-            }
-            tokio::time::sleep(left).await;
-        }
+        wait_out(throttle, timing).await?;
         let last = attempt >= MAX_ATTEMPTS;
-        let response = match build().timeout(REQUEST_TIMEOUT).send().await {
+        let response = match build().timeout(limit).send().await {
             Ok(response) => response,
             Err(error) => {
                 if idempotent == Idempotent::Yes
@@ -149,20 +163,7 @@ pub(crate) async fn send(
         };
         let status = response.status();
         if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE {
-            let asked = retry_after(response.headers(), SystemTime::now());
-            let wait = asked
-                .unwrap_or(Duration::ZERO)
-                .max(backoff(timing, attempt))
-                .max(timing.min_retry_wait);
-            tracing::debug!(
-                status = status.as_u16(),
-                wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
-                attempt,
-                "Microsoft asked to wait"
-            );
-            // The account's other requests wait too, but never longer than this crate waits
-            // by itself: a longer wait is the caller's to schedule.
-            throttle.push_back(Instant::now() + wait.min(timing.max_retry_after));
+            let wait = asked_to_wait(&response, throttle, timing, attempt);
             if wait > timing.max_retry_after {
                 return Err(Error::Throttled {
                     retry_after: Some(wait),
@@ -192,9 +193,72 @@ pub(crate) async fn send(
     }
 }
 
+/// Waits as long as Microsoft asked the account to; [`Error::Throttled`] at once when that is
+/// longer than this crate waits by itself.
+pub(crate) async fn wait_out(throttle: &Throttle, timing: &Timing) -> Result<(), Error> {
+    if let Some((left, wait)) = throttle.pause(timing) {
+        if left > timing.max_retry_after {
+            return Err(Error::Throttled {
+                retry_after: Some(left),
+            });
+        }
+        tokio::time::sleep(wait).await;
+    }
+    Ok(())
+}
+
+/// Takes note of a `429` or `503`; how long to wait.
+fn asked_to_wait(
+    response: &Response,
+    throttle: &Throttle,
+    timing: &Timing,
+    attempt: u32,
+) -> Duration {
+    let wait = retry_after(response.headers(), SystemTime::now())
+        .unwrap_or(Duration::ZERO)
+        .max(backoff(timing, attempt))
+        .max(timing.min_retry_wait);
+    tracing::debug!(
+        status = response.status().as_u16(),
+        wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+        attempt,
+        "Microsoft asked to wait"
+    );
+    // The account's other requests wait too, but never longer than this crate waits by itself: a
+    // longer wait is the caller's to schedule.
+    throttle.push_back(Instant::now() + wait.min(timing.max_retry_after));
+    wait
+}
+
+/// Sends `request` now or not at all, and once: for a request that is right only because of what
+/// was read a moment ago. [`Error::Throttled`] when a wait is pending (nothing was sent then) or
+/// Microsoft asks for one with its answer: the caller waits ([`wait_out`]) and reads again.
+pub(crate) async fn send_once(
+    limit: Duration,
+    request: RequestBuilder,
+    throttle: &Throttle,
+    timing: &Timing,
+    attempt: u32,
+) -> Result<Response, Error> {
+    if let Some(left) = throttle.remaining() {
+        return Err(Error::Throttled {
+            retry_after: Some(left),
+        });
+    }
+    let sent = request.timeout(limit).send().await;
+    let response = sent.map_err(Error::offline)?;
+    let status = response.status();
+    if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE {
+        return Err(Error::Throttled {
+            retry_after: Some(asked_to_wait(&response, throttle, timing, attempt)),
+        });
+    }
+    Ok(response)
+}
+
 /// Exponential back-off with full jitter: a random wait up to `base · 2^(attempt-1)`, at most
 /// `cap`.
-fn backoff(timing: &Timing, attempt: u32) -> Duration {
+pub(crate) fn backoff(timing: &Timing, attempt: u32) -> Duration {
     let factor = 1u32 << attempt.saturating_sub(1).min(16);
     jitter(
         timing
@@ -219,6 +283,11 @@ pub(crate) fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Durati
         date.duration_since(now).unwrap_or(Duration::ZERO)
     };
     Some(wait.min(RETRY_AFTER_CAP))
+}
+
+/// The server's own time of its answer (`Date`), when there is one that can be read.
+pub(crate) fn date(headers: &HeaderMap) -> Option<SystemTime> {
+    httpdate::parse_http_date(headers.get(DATE)?.to_str().ok()?.trim()).ok()
 }
 
 /// Reads the whole body into a zeroising buffer, refusing more than [`BODY_CAP`] bytes.
@@ -339,6 +408,22 @@ mod tests {
         let left = throttle.remaining().unwrap();
         assert!(left > Duration::from_secs(9) && left <= Duration::from_secs(10));
         assert_eq!(Throttle::default().remaining(), None);
+    }
+
+    #[test]
+    fn those_who_wait_do_not_wake_together() {
+        let throttle = Throttle::default();
+        throttle.push_back(Instant::now() + Duration::from_secs(10));
+        let mut timing = timing();
+        timing.retry_base = Duration::from_secs(1);
+        let extra: Vec<_> = (0..32)
+            .map(|_| {
+                let (left, wait) = throttle.pause(&timing).unwrap();
+                wait.checked_sub(left).unwrap()
+            })
+            .collect();
+        assert!(extra.iter().all(|extra| *extra <= timing.retry_base));
+        assert!(extra.iter().any(|other| *other != extra[0]));
     }
 
     fn timing() -> Timing {

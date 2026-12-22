@@ -589,8 +589,8 @@ and quota. The engine knows nothing provider-specific.
 - Changes: `GET /drives/{drive-id}/root/delta`, keeping the delta link per account. Personal and
   work drives differ in details (deleted items, what a delta page carries); both are tested.
   "Reading the drive" below has the decisions.
-- Uploads: simple `PUT` for small files, an **upload session** for large ones (chunks a multiple of
-  320 KiB), resumed after a restart. An upload session's `uploadUrl` and a download URL are
+- Uploads: an **upload session** for every file that is not empty (parts a multiple of 320 KiB),
+  resumed after a restart; "Writing to the drive" below says why small ones too. An upload session's `uploadUrl` and a download URL are
   pre-authenticated, so they are secrets: never logged; `uploadUrl` is kept only in the state
   database and deleted when the session ends; download URLs are never stored.
 - Hash: **QuickXorHash** (`hashes.quickXorHash`), the only hash Microsoft guarantees on both
@@ -945,8 +945,8 @@ and the [OneDrive error codes](https://learn.microsoft.com/onedrive/developer/re
   ([#1934](https://github.com/OneDrive/onedrive-api-docs/issues/1934), not checked by us) says that
   uploading a file named like `v1.0.0` by path to a personal drive answers `201` but creates
   `_api/v2.0.0`, with another name and parent. So an upload is recorded as done only when the
-  returned item has the name and the parent that were asked for; anything else is an error to
-  report, the wrong item is left where it is, and the local file still counts as not uploaded.
+  returned item has the name and the parent that were asked for; anything else (`Misplaced`) is to
+  be reported, the wrong item is left where it is, and the local file still counts as not uploaded.
   The live tests upload such names.
 
 **Later:** Dropbox, Box, Nextcloud/WebDAV, others, each as one more `Remote`.
@@ -1024,6 +1024,273 @@ and the [OneDrive error codes](https://learn.microsoft.com/onedrive/developer/re
   files are created with `O_CREAT | O_EXCL | O_NOFOLLOW`. A folder swapped for a symbolic link
   between the scan and a write cannot send the write outside the root. Local paths are built by
   joining checked single components under the root, never from a remote path string.
+**One item by id** (`crates/onedrive`, `Graph::item`, decided 2026-12-22), for what delta merely left
+out (§6, "Silence is not a deletion"). Contract:
+[driveItem: get](https://learn.microsoft.com/graph/api/driveitem-get),
+[Graph errors](https://learn.microsoft.com/graph/errors) and the
+[OneDrive error codes](https://learn.microsoft.com/onedrive/developer/rest-api/concepts/errors), read
+that day.
+- **The request** is `GET /drives/{drive-id}/items/{item-id}` with delta's `$select`, not
+  `/me/drive/…`, for the reason above ("Addresses"): after a user's OneDrive was replaced,
+  `/me/drive` is another drive, in which every item of the old one is missing.
+- **`Gone` is said on proof alone**, since a local copy goes to the trash because of it. Graph has one
+  code, `itemNotFound` ("the resource could not be found"), for an item and for a drive that is
+  not there. So proof is a `404` whose code is exactly `itemNotFound`, with no inner code that says
+  anything else, **then** the drive's root read successfully and shown to be this drive's, **and
+  then** the same `itemNotFound` for the item once more: a drive that was away for the first request
+  alone looks like a missing item otherwise. When the last answer has the item, it is there. A
+  `404` with another code, an empty, unreadable or oversized body, a `410` (documented only as
+  "no longer available at the server"), `400`, `403`, throttling, being offline, and an answer
+  about another item are errors, and delete nothing. The error pages say to rely on codes and
+  never on messages, so the message is not looked at. The two further requests are made only for
+  items that are missing.
+- **An item that comes back with the `deleted` facet is `Gone` too** (`GoneProof::Deleted`): it is
+  Graph's positive statement about this id, the one delta makes and the engine already acts on. As
+  in delta only an object counts, and one said of another drive's item is `Unusable`. Graph
+  documents deleted items here only with `includeDeletedItems=true`, which is not sent.
+- **Not known until it is seen live:** what Graph answers for an item inside a locked Personal Vault,
+  and for one whose permission was taken away. Were either an `itemNotFound` while the root can be
+  read, `Gone` would be said of an item that exists. Until then the engine must not take the
+  Vault's items for deleted.
+- **Unusable items and shortcuts are there**, as in delta. Ids are matched without regard to letter
+  case.
+
+**Downloads** (`crates/onedrive`, `Graph::download` and `PartialFile`, decided 2026-12-22 with M3). Contract:
+[download driveItem content](https://learn.microsoft.com/graph/api/driveitem-get-content), the
+[driveItem](https://learn.microsoft.com/graph/api/resources/driveitem) and
+[hashes](https://learn.microsoft.com/graph/api/resources/hashes) resources and the
+[OneDrive error codes](https://learn.microsoft.com/onedrive/developer/rest-api/concepts/errors), read
+that day.
+- **Two forms of the answer.** `GET /drives/{drive-id}/items/{item-id}/content` with the access token
+  answers `302` with a pre-authenticated address on another host, valid "for a limited time". That
+  address is asked without `Authorization`; it is never logged, stored or part of an error. **From
+  1 April 2027** work and school drives give no redirect: the content comes from Graph itself, in
+  the one request with the same token
+  ([Microsoft's announcement of 2026-10-08](https://devblogs.microsoft.com/microsoft365dev/pre-authenticated-tempauth-urls-are-retiring-move-to-microsoft-entra-id-tokens-before-april-1-2027/);
+  a tenant can switch it on earlier). Both forms are taken, whichever comes, and a `200` or `206` from
+  Graph goes through the same rules as the host's. The token goes to Graph alone, never to where a
+  redirect points. `Range` goes to `/content` only once Graph has answered with content itself,
+  since the page forbids it for redirects; so after a restart the first answer is dropped at its
+  head and asked for again with the range.
+- **The rule for the address:** absolute, `https` on port 443, a public DNS name (no IP address, no
+  single label, no `localhost`, `.local`, `.internal`, `.home.arpa`, `.lan`, `.home`, `.corp`,
+  `.test`), no user name, password or
+  fragment, at most 16 KiB. **There is no list of allowed hosts:** Microsoft names none in the
+  contract (its example is on `files.1drv.com`; `sharepoint.com` and
+  `microsoftpersonalcontent.com` are in use too), so a list would stop every download the day a
+  host is added, and would protect little: the address comes from Graph over TLS, which
+  gives the hash as well, nothing secret of ours goes to the host, its certificate must be valid
+  for its name, and the bytes are checked. The host's own redirects are not followed: an expired
+  address may lead to a sign-in page.
+- **Which version.** The caller names the version it wants (size, hash, tags from delta) and gets
+  that one or an error. With a size and a hash the bytes prove themselves, and no further request
+  is made. Without a hash the item is read before and after, and its `cTag` (else `eTag`) must stay
+  the same. Two versions are the same content when their sizes agree and the first of hash, `cTag`
+  and `eTag` that both have is equal.
+- **Going on after a break** is a `Range` request to where the content comes from. Its answer is joined
+  to what is there only when `Content-Range` begins at the byte asked for with the file's size as the total, and the host's `ETag` is not another one; without a
+  hash to settle it at the end, only when both answers have the same strong `ETag`. In every other
+  case (the page says a range may be ignored) the whole content is asked for, its start compared
+  with what is written, and only the rest written. So no answer has to be trusted for a resume,
+  and a server without ranges only costs time. A range nobody asked for is a failed try.
+- **What is written belongs to a version.** `Partial` keeps the one it was fetched as; for another
+  version its bytes are compared with the source before they count, and are `PartialUnusable` when
+  they are not its start. It is used up once the download is done.
+- **After a restart** the caller reads its temporary file back through the hasher. With a hash, the
+  range follows and the end proves everything; without one, the file's bytes are always compared
+  with the source first, since a power cut can leave zeros in a file of the right length.
+- **The end.** Size and QuickXorHash must be Graph's. When there is no usable hash the answer says
+  `SizeOnlyHashMissing` or `SizeOnlyHashMalformed`, never "checked". A wrong hash is `PartialUnusable`
+  (start again, at most `MAX_RESTARTS` times) unless everything came in one unbroken answer with a
+  length: a connection that broke once must not make a healthy file look refused. One unbroken
+  answer is judged by the next rule.
+- **Files served otherwise than described** (`Checked::AsServed`, decided 2026-12-22). For some files
+  Graph serves other bytes than its size and hash say, always the same ones: protected files, some
+  SharePoint and old `.doc` files, Live Photos (`.heic`, of which only the still picture is sent;
+  [rclone's notes](https://rclone.org/onedrive/)). Refusing them would leave healthy files
+  unavailable for ever. They are accepted only when **all** of this holds, otherwise `ContentDiffers`:
+  - the bytes came in one unbroken `200` with a `Content-Length`, received in full, nothing joined;
+  - a second full fetch from a fresh address, hashed and not written, has the same length and hash;
+  - the item, read before and after that second fetch, is the version wanted, with the same `cTag`
+    (which it must have), size and hash;
+  - its `lastModifiedDateTime` is there and at least an hour before the `Date` header of Graph's
+    answer that gave it. A content host behind Graph sends the version **before**, twice the same,
+    while the item already describes the new one; an hour is our choice, Microsoft names no limit.
+    This machine's clock is never used; without a readable `Date` nothing is accepted;
+  - the hash is not that of the bytes the caller holds of another version (`RemoteFile::held`): that
+    is the old version again;
+  - it is not empty when Graph's size is not, and not `text/html` unless the item is HTML by its type
+    or name: that is what a fault looks like.
+
+  Such a file is **not** hash-checked, and nothing may say that it is: a server that damages it the
+  same way twice would not be noticed, nor would a host more than an hour behind when the caller holds
+  no earlier version. To be seen live: whether a client that sets a file's times can move
+  `lastModifiedDateTime` into the past, which would defeat the hour. `ContentDiffers::try_later` is
+  true when waiting may help (changed less than an hour ago, or not known; the held bytes sent
+  again; a change seen in between), false when only a change of the item can. A size that differs is asked for once more before any of
+  this. The ordinary Office files of SharePoint are mostly another matter: they are changed
+  **after an upload**, and then size and hash describe what is served.
+- **The engine's duties for `AsServed`:** keep Graph's description and the served size and hash apart
+  in the base; compare the local file with the served hash, the remote item with the description;
+  never upload because those two differ; make a local edit a conflict copy, since an upload would
+  replace what we never saw; when a folder is excluded, do not count such a file as proven to be in
+  the cloud; tell the user, and for `.heic` that only the still picture is sent. When a new version of a
+  file is fetched, give the hash of the bytes held of the old one as `RemoteFile::held` (after
+  `AsServed` the **served** hash); leave it out when the same version is fetched again. For
+  `ContentDiffers`: leave what is there and never upload over it; with `try_later` try again in an
+  hour, then ever more rarely, and report the file if it stays so; without, report it and try again
+  when the item changes.
+- **Errors.** `400`, `401`, `403`, `404`, `410` and redirects from the host mean an expired address
+  (the status is not documented): a fresh one is asked for, twice in a row at most. `429`, `503`
+  and `509` wait as Graph's do and hold back the account's other requests; `408`, `500`, `502`,
+  `504`, broken, short and silent answers (60 seconds without a byte; a whole transfer has no
+  limit, from Graph neither) back off, never without a pause. Four tries in a row without a new byte end the call, and the partial is kept.
+  Another length than the file's is refused before a byte is written, tried once more with a fresh
+  address, then judged as above. `malwareDetected`, an item that is not a file, and a `403` of
+  Graph's are `Refused`. A `404` for the content is `Gone` only with the proof above.
+- **Limits.** Four transfers per account, counted apart from the four Graph requests, so long
+  transfers cannot hold up delta; the limit is the session's, whoever starts them. Memory does not
+  depend on the file's size. Less than 180 KiB in three minutes (writing, waits asked for, and waiting
+  for a request slot or a new token not counted) ends the call as `Interrupted`, the partial kept: a host that sends a byte now and then
+  is never silent and never done.
+- **The caller's side.** `PartialFile` takes a plain `std::fs::File` and does it: reads it back after a
+  restart, empties it and moves to its start when it cannot go on, and compares its length with
+  `Downloaded::size`. Syncing and renaming stay the caller's. One version is started again at most
+  three times (`MAX_RESTARTS`, for the engine to count); then the file is reported.
+- **Checked live** (waiting for the test accounts): that our hash is Graph's for real files, the
+  hosts on both drive types against the rule, which form each drive type answers with, which files
+  are `AsServed`, ranges and whether `ETag` is strong, whether delta
+  and the item have the same tags, and what a missing item and a missing drive are answered with
+  (`live_downloads_match_graphs_hash_and_resume`, `live_one_item_is_there_or_gone`). Not covered by
+  a live test: the status of an expired address and the answer for malware.
+
+**Writing to the drive** (`crates/onedrive`, `Graph::{create_folder, relocate, set_modified, recycle,
+start_upload, continue_upload, cancel_upload, upload_small}`, decided 2026-12-22 for M4). Contract,
+read that day: driveItem
+[createUploadSession](https://learn.microsoft.com/graph/api/driveitem-createuploadsession),
+[put content](https://learn.microsoft.com/graph/api/driveitem-put-content),
+[create folder](https://learn.microsoft.com/graph/api/driveitem-post-children),
+[update](https://learn.microsoft.com/graph/api/driveitem-update),
+[move](https://learn.microsoft.com/graph/api/driveitem-move),
+[delete](https://learn.microsoft.com/graph/api/driveitem-delete) and the
+[OneDrive error codes](https://learn.microsoft.com/onedrive/developer/rest-api/concepts/errors).
+- **No blind write.** What is new is sent with `conflictBehavior=fail` (the default for a `PUT` is
+  `replace`, so it is always said); what exists is changed only with `If-Match`: the `cTag` for
+  content, when we know it, because public reports show the `eTag` moving by itself shortly after an
+  upload ([#800](https://github.com/OneDrive/onedrive-api-docs/issues/800)); the `eTag` for a name, a
+  place, a time and a delete. A weak tag (`W/"…"`) counts as none: it never matches in `If-Match`
+  (RFC 9110 §13.1.1). When a session is refused although the item still has the content we knew
+  (size and QuickXorHash), it is asked for once more with the `eTag` just read.
+- **Every non-empty file goes through an upload session**, small ones too. Graph documents
+  `If-Match`, the conflict behaviour and the file's time for the session, and documents neither of
+  the first two for `PUT …/content`. `upload_small` (`PUT`, up to Graph's 250 MB) is for empty files,
+  which no session takes, and for a session whose address cannot be used. It sends both conditions
+  anyway, reads the file while it sends it, and holds back the last 64 KiB until the connection took
+  everything before them, the content's hash is right and the drive has been looked at again;
+  otherwise it breaks the request off, and a request without its promised length makes no file.
+  **Its window is larger than a session's** (2026-12-22): "took" means the HTTP library and the
+  kernel's socket buffer, not the server. What waits there (some 400 KiB in the library over
+  HTTP/1.1, 1 MiB over HTTP/2; up to the third value of `net.ipv4.tcp_wmem`, usually 4 MiB, in the
+  socket) goes out after the look, before the last bytes: moments on a fast connection, a minute or
+  more on a very slow one. The pieces of the last 2 MiB are 64 KiB each, so that no large one adds
+  to it. A change made elsewhere in that time could be replaced if the service does not honour
+  `If-Match` here, which the live tests ask; the replaced version stays in the version history.
+- **Parts** are 10 MiB (32 × 320 KiB; Graph allows less than 60 MiB): what is held in memory and
+  what a broken connection sends again; half as large after a part timed out, down to 320 KiB,
+  within one call of `continue_upload` only: the next call begins with 10 MiB again. Where a
+  restarted upload goes on is the server's to say (`nextExpectedRanges`). An account sends at most
+  four parts at a time, apart from its four slots for other Graph requests. Every answer with a new
+  `expirationDateTime` moves the record's `expires`, so a long upload keeps its live session.
+- **The request that makes the file goes out right after a look at the drive.** For new content the
+  item is read once more, because Graph does not say that `If-Match` is checked again at the end.
+  The place in the queue is taken before that look; nothing waits or repeats after it, and a `429` or
+  `503` means looking again (corrected 2026-12-22 after review: it could be 20 minutes old). It is a
+  last part of 320 KiB at most, and on work and school drives (`deferCommit`) an empty `POST` after
+  it. **What remains:** a change made elsewhere during that one short request could be replaced;
+  OneDrive then keeps it in the file's version history.
+- **`deferCommit` on personal drives is not used** (2026-12-22). Graph's page says the empty `POST` is
+  "currently only supported on OneDrive for Business and SharePoint", and for personal drives points
+  to a `PUT` with `@microsoft.graph.sourceUrl` (its example 7, "handle upload errors"). The strongest
+  reason against it is its address: the **parent's path** with the file's name in the body, and no
+  form by the item's id, so after a rename elsewhere the content could go to another file. The page
+  also does not say whether `If-Match` is compared with the parent or with the file. Compared with the
+  parent, the file's tag would most likely not match, and the commit would fail safely; but the call
+  needs `conflictBehavior=replace`, so we want to have seen it. The live test
+  `live_a_deferred_session_makes_no_file_before_its_commit` asks the service; until then personal
+  drives keep the short last part. A new file needs neither: the page documents that a name taken
+  meanwhile stops the last part.
+- **One session, one content** (2026-12-22, after review). The address is stored with an
+  `UploadRecord`: drive, target, size and hash, the hash of the beginning the server has, and the hash
+  up to the end of the part on its way, stored before that part goes out. A session goes on only when
+  the server stands at one of those two places and the local file has that beginning; otherwise it is
+  ended and the upload starts again (`StartAgain`). The same end comes when a part is answered `416`
+  (the server holds what this run did not send), and when the file changed between two tries to send
+  the same part, since the first one may still arrive. The session object is changed by the call and
+  cannot be copied, so no old state of it is used twice. Within a run the hash is of the bytes that were
+  sent, not of what the file holds by then. So neither a file saved during its upload
+  (`LocalChanged`) nor another file can become a mix.
+- **Ends that are not the end.** `Locked` and `QuotaFull` keep the session (`UploadEnd::Later`: keep the
+  address, continue later). When every byte was sent and the server then fails or wants nothing more,
+  the drive is asked four times with back-off before the session is given up.
+- **Lost answers.** A write is never sent again by itself after its answer was lost: the drive is
+  asked what it shows. Nothing is marked on the server; each operation is recognised by its own
+  condition: the same call with the same parameters does the work, finds it done (`AlreadyThere`,
+  `AlreadyGone`), or finds something else and refuses. So the engine records the operation before it
+  sends it (place and name or id, the known version, size and hash) and after a crash makes the same
+  call again. A file that somebody else gave the same name and the same content counts as ours, which
+  loses nothing.
+- **Answers are checked:** id, folder, name, and size and hash. `Misplaced` is an item that is not what
+  was asked for (the `v1.0.0` report above); it is left alone and is not recorded as uploaded.
+- **`Altered` is a finished upload** (corrected 2026-12-22 after review; SharePoint writes into Office
+  files, [#935](https://github.com/OneDrive/onedrive-api-docs/issues/935)). The engine records it as
+  synced: **the returned item is the remote side of the base, the file that was sent (its size and
+  hash) is the local side**, and nothing is transferred until one side differs from what is recorded
+  for it. The base therefore holds two contents for such a file. Treated as a failure it would end in
+  a new conflict copy with every cycle. It is said only of the version the upload itself made: from
+  the server's own answer, or from the item read again while it still has a tag of that answer. Other
+  content found by reading again is somebody's later edit, and is `Changed` or `NameTaken`. Where no
+  answer has a hash the sizes have to do, but never for an item that no longer has a tag the answer
+  gave: that is not known to be ours.
+- **A rename, a move or a time says nothing about content.** `Relocated::Done` and `AlreadyThere` mean
+  that the item holds the known version's content. `OtherContent` means that this is not known:
+  record the name and folder, never the content; it is a change made in the drive.
+- **Moving onto a taken name:** Graph documents the refusal for new items, not for `PATCH`, so the
+  destination is looked up first, and again after every wait: like the last part, the `PATCH` has its
+  turn (two at a time for an account, apart from the other slots) since before the looks, and is
+  never repeated without them. The live test `live_a_rename_onto_a_taken_name_is_refused_by_the_service`
+  asks the service.
+- **Deleting is `DELETE` with `If-Match`**, which Graph documents as moving to the recycle bin; the
+  crate has no call for `permanentDelete`. Recycling a folder takes everything in it, and a
+  folder's tags are not known to change with all of that, so the engine looks at the folder's content
+  first (§6). Gone is said on `Graph::item`'s proof alone. `ParentGone` deletes
+  nothing: a root whose id changed gives it too, so the engine reads the drive's changes first.
+- **The upload address is a right to write without signing in** (`UploadUrl`). It is sent no access
+  token (Graph's page: it may cause a `401`), never logged, and no error holds it or its host's text. It is stored only in the
+  state database (0600, `secure_delete`), with its upload, before the first part is sent; it is
+  deleted when the upload ends in any way or the expiry Graph gave has passed. Each use checks it:
+  `https`, no port, no user name, and a host under `1drv.com`, `onedrive.com`,
+  `microsoftpersonalcontent.com` or `sharepoint.com`. A list, unlike for downloads, because the
+  user's files go there; an unknown host gets nothing (`NoSession`), and small files still
+  go through Graph.
+- **From 1 April 2027 this is not enough for work and school drives.** Microsoft
+  [announced on 2026-10-08](https://devblogs.microsoft.com/microsoft365dev/pre-authenticated-tempauth-urls-are-retiring-move-to-microsoft-entra-id-tokens-before-april-1-2027/)
+  that SharePoint's upload addresses will then need an Entra token for the SharePoint host. Until it
+  is built, such a session ends as `NoSession`: files up to 250 MB go through Graph in one request, and
+  larger ones cannot be uploaded and are reported (ROADMAP, M4).
+- **Names** (`check_name`, `path_fits`): what OneDrive refuses and Linux allows, from Microsoft's
+  [restrictions page](https://support.microsoft.com/office/restrictions-and-limitations-in-onedrive-and-sharepoint-64883a5d-228e-48f5-b3d2-eb39e07630fa),
+  each with a reason to show; refused before anything is sent. The 400 characters
+  for a whole path are from the
+  [SharePoint limits](https://learn.microsoft.com/office365/servicedescriptions/sharepoint-online-service-description/sharepoint-online-limits).
+  `forms` is refused at the root of a library, that is directly in a work or school drive's root
+  (`check_name_at_library_root`): the caller knows where the root is. The service's own refusal is typed too.
+- **Times:** only `lastModifiedDateTime` is sent; Linux's birth time is not the document's.
+- **Checked live** (`crates/onedrive/tests/live/writing.rs`, waiting for the test accounts): that both
+  tags are accepted by each call; that `PUT …/content` honours the two conditions Graph does not
+  document; whether making a session moves the tags and whether its end checks `If-Match`; what commits a
+  deferred session; whether a `PATCH` onto a taken name is refused; names like
+  `v1.0.0`; that our hash is the service's.
+
 - **Ignored files:** temporary and lock files of common editors, and a user-editable ignore list.
 - **Names one side cannot hold** are reported, never silently changed or dropped:
   - from Linux to the provider: names that are not valid UTF-8; names that differ only in case

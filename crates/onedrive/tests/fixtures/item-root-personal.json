@@ -1,0 +1,14 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#drives('A1B2C3D4E5F6A7B')/root(id,name,size)/$entity",
+  "id": "A1B2C3D4E5F6A7B!100",
+  "name": "root",
+  "size": 2097152,
+  "parentReference": {
+    "driveType": "personal",
+    "driveId": "A1B2C3D4E5F6A7B"
+  },
+  "folder": {
+    "childCount": 3
+  },
+  "root": {}
+}

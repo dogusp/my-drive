@@ -45,3 +45,17 @@ path = "fuzz_targets/drive_items.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "download_answers"
+path = "fuzz_targets/download_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "upload_answers"
+path = "fuzz_targets/upload_answers.rs"
+test = false
+doc = false
+bench = false
