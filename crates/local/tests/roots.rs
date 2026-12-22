@@ -211,9 +211,15 @@ fn system_and_other_peoples_folders_are_refused() {
     let home = dir.path().join("home");
     let mut places = places(dir.path());
     assert!(matches!(refusal("/proc/self", &places), Refusal::Remote(_)));
-    assert_eq!(refusal("/usr", &places), Refusal::NotYours);
-    // The tests do not run as root.
-    assert_eq!(refusal("/usr/new", &places), Refusal::NotWritable);
+    // The tests do not run as root. In a container `/usr` is on an overlay, which is refused first.
+    match refusal("/usr", &places) {
+        Refusal::Unsuitable(system) => assert_eq!(system, "OverlayFS"),
+        refusal => assert_eq!(refusal, Refusal::NotYours),
+    }
+    match refusal("/usr/new", &places) {
+        Refusal::Unsuitable(system) => assert_eq!(system, "OverlayFS"),
+        refusal => assert_eq!(refusal, Refusal::NotWritable),
+    }
 
     fs::create_dir_all(home.join("open/inside")).unwrap();
     let mode = |path: &str, mode| {

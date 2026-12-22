@@ -52,7 +52,11 @@ jobs:
   debian-13:
     name: Debian 13 (Qt 6.8)
     runs-on: ubuntu-24.04
-    container: docker.io/library/debian:trixie
+    container:
+      image: docker.io/library/debian:trixie
+      # crates/local's tests: see MY_DRIVE_LOCAL_TEST_DIR.
+      volumes:
+        - local-tests:/srv/local-tests
     timeout-minutes: 60
     env:
       # Rust lives outside root's home so the unprivileged user can own and use it.
@@ -62,6 +66,10 @@ jobs:
       QT_QPA_PLATFORM: offscreen
       # The images default to the C locale; Qt wants UTF-8 and warns on every start without it.
       LC_ALL: C.UTF-8
+      # A sync root is refused below a folder of another user, as the checkout is (it lies in the
+      # runner's), and on the container's overlay. So these tests get a folder of `ci`'s own on a
+      # volume that belongs to root, like a home folder.
+      MY_DRIVE_LOCAL_TEST_DIR: /srv/local-tests/ci
     defaults:
       run:
         # Every step runs as the unprivileged user `ci` unless it says `shell: bash`.
@@ -123,7 +131,10 @@ jobs:
       # The checkout, the toolchain and the restored cache belong to root; the build runs as `ci`.
       - name: Hand the tree and the toolchain to the unprivileged user
         shell: bash
-        run: chown -R ci:ci "$GITHUB_WORKSPACE" "$CARGO_HOME" "$RUSTUP_HOME"
+        run: |
+          chown -R ci:ci "$GITHUB_WORKSPACE" "$CARGO_HOME" "$RUSTUP_HOME"
+          chown root:root /srv/local-tests
+          install --directory --owner=ci --group=ci "$MY_DRIVE_LOCAL_TEST_DIR"
 
       - name: Format
         run: cargo fmt --all --check
@@ -148,13 +159,18 @@ jobs:
     # The current numbered release, not `latest`: a red build then always comes from a change in
     # this repository or from the deliberate bump to the next release (each April and October,
     # see the release skill), never from a base image that moved overnight.
-    container: registry.fedoraproject.org/fedora:45
+    container:
+      image: registry.fedoraproject.org/fedora:45
+      # crates/local's tests: see MY_DRIVE_LOCAL_TEST_DIR.
+      volumes:
+        - local-tests:/srv/local-tests
     timeout-minutes: 60
     env:
       CARGO_HOME: /opt/cargo
       RUSTUP_HOME: /opt/rustup
       QT_QPA_PLATFORM: offscreen
       LC_ALL: C.UTF-8
+      MY_DRIVE_LOCAL_TEST_DIR: /srv/local-tests/ci  # see the debian-13 job
     defaults:
       run:
         # Every step runs as the unprivileged user `ci` unless it says `shell: bash`.
@@ -199,7 +215,10 @@ jobs:
 
       - name: Hand the tree and the toolchain to the unprivileged user
         shell: bash
-        run: chown -R ci:ci "$GITHUB_WORKSPACE" "$CARGO_HOME" "$RUSTUP_HOME"
+        run: |
+          chown -R ci:ci "$GITHUB_WORKSPACE" "$CARGO_HOME" "$RUSTUP_HOME"
+          chown root:root /srv/local-tests
+          install --directory --owner=ci --group=ci "$MY_DRIVE_LOCAL_TEST_DIR"
 
       - name: Format
         run: cargo fmt --all --check
