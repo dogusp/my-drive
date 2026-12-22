@@ -573,7 +573,7 @@ async fn a_queued_sign_in_never_found_stays_queued() {
     let (world, service) = fake_world().await;
     let account = format!("{:032x}", 1);
     let file = serde_json::json!({
-        "version": 2,
+        "version": 3,
         "accounts": [],
         "pending_key_deletions": [{ "account": account }],
     });

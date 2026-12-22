@@ -101,11 +101,23 @@ fn escape_length(text: &str) -> Option<usize> {
         .then_some(end + 4)
 }
 
+/// `text` with everything escaped that a log line escapes (see the crate's documentation), for a
+/// program that prints a name from outside to a terminal: it cannot move the cursor, change the
+/// text's direction, hide or pass for something else. Text longer than [`LINE_CAP`] once escaped
+/// is cut and marked.
+#[must_use]
+pub fn escape(text: &str) -> String {
+    let mut line = Line::default();
+    line.text(text);
+    line.into_text()
+}
+
 /// Whether `character` is always written as a `\u{…}` escape (or `\n`, `\r`, `\t`): every C0
 /// control, DEL, every C1 control, the line and paragraph separators, every code point of
-/// [`INVISIBLE`] and every enclosing mark ([`ENCLOSING_MARKS`]). Combining marks are escaped
-/// by where they stand; see [`Line`].
-pub(crate) fn must_escape(character: char) -> bool {
+/// `General_Category` `Cf` or `Default_Ignorable_Code_Point`, and every enclosing mark (`Me`).
+/// Combining marks are escaped by where they stand ([`escape`]).
+#[must_use]
+pub fn must_escape(character: char) -> bool {
     let code = u32::from(character);
     if code < 0x80 {
         return code < 0x20 || code == 0x7f;
@@ -568,9 +580,7 @@ mod tests {
     use proptest::prelude::*;
 
     fn escaped(text: &str) -> String {
-        let mut line = Line::default();
-        line.text(text);
-        line.into_text()
+        escape(text)
     }
 
     fn quoted_value(text: &str) -> String {

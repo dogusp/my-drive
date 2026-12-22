@@ -92,6 +92,18 @@ pub struct Timing {
     pub retry_max: Duration,
     /// How long Microsoft's `Throttled` without a time is waited out.
     pub throttled: Duration,
+    /// How often a drive's changes are read when nobody asks. Five minutes: a check without
+    /// changes is one small request, well below what Microsoft throttles, and until local
+    /// folders are synced nothing waits for it.
+    pub changes: Duration,
+    /// How long the change feed rests once a drive's changes could not be followed several times
+    /// in a row, or keep asking for the whole drive again (6 hours): each try may list the whole
+    /// drive.
+    pub rest: Duration,
+    /// How soon after the feed began to rest `CheckNow` may end the rest (5 minutes).
+    pub rest_gap: Duration,
+    /// The least time between two signals of a folder tree that only grew (1 second).
+    pub tree_signal_gap: Duration,
 }
 
 impl Default for Timing {
@@ -103,6 +115,10 @@ impl Default for Timing {
             retry_min: Duration::from_secs(60),
             retry_max: Duration::from_secs(30 * 60),
             throttled: Duration::from_secs(5 * 60),
+            changes: Duration::from_secs(5 * 60),
+            rest: Duration::from_secs(6 * 60 * 60),
+            rest_gap: Duration::from_secs(5 * 60),
+            tree_signal_gap: Duration::from_secs(1),
         }
     }
 }

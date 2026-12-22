@@ -58,6 +58,15 @@
 //! password store out of reach for thousands of sign-outs. What must be queued without asking
 //! (an addition cut short, a sign-out that found nothing) still is; there is room for that.
 //!
+//! # The queue of state databases to delete
+//!
+//! The database of an account that is removed is deleted after the account is gone from this
+//! file, or is marked there as signing out, never before: the write that removes the record puts
+//! its id in the queue, so a crash
+//! in between leaves neither an account without its database nor a database nobody remembers.
+//! A record a crash left marked puts its id in both queues. A record that is dropped because it
+//! cannot be read does not: its database, like its sign-in, may be a newer my-drive's.
+//!
 //! # Formats
 //!
 //! - 1 (2026-12-15): `signed_out` is the reason alone, `previous_client_id` one id, the queue a
@@ -66,6 +75,12 @@
 //!   details** (DESIGN §5.2); `other_client_ids` a list; an account's `prompts`; the queue's
 //!   entries `{account, prompts}`. Reading format 1: a reason has no details, one previous id
 //!   becomes the list, and there are no prompts.
+//! - 3 (2026-12-22): an account's `database_id`, the state database it last used
+//!   (`crates/state`), so one that is lost or exchanged is noticed; `tree_notice`, what
+//!   happened to it, until the user dismisses it; `replaced_drives`, the drives it had before,
+//!   whose trees are still to be removed from that database; and `pending_database_deletions`, the ids of
+//!   removed accounts whose state databases are still to delete. Reading formats 1 and 2: no
+//!   account has a database, and none is to delete.
 
 use std::{
     collections::HashSet,
@@ -74,7 +89,7 @@ use std::{
     path::PathBuf,
 };
 
-use my_drive_ipc::types::{StatusReason, check_name, is_id};
+use my_drive_ipc::types::{StatusReason, TreeNotice, check_name, is_id};
 use my_drive_onedrive::{AccountIdentity, ClientId, IdentityParts, Quota};
 use my_drive_secrets::PromptOwner;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
@@ -90,7 +105,7 @@ use crate::{
 pub(crate) const FILE: &str = "accounts.json";
 
 /// The format this version writes and the newest it reads.
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
 
 /// The largest file read, in bytes: far beyond any real number of accounts, so a file grown by
 /// mistake cannot exhaust memory.
@@ -133,6 +148,8 @@ pub(crate) struct Stored {
     pub(crate) accounts: Vec<AccountRecord>,
     /// The sign-ins still to be deleted from the password store, the oldest first.
     pub(crate) pending_key_deletions: Vec<QueuedDeletion>,
+    /// The removed accounts whose state databases are still to delete, the oldest first.
+    pub(crate) pending_database_deletions: Vec<String>,
 }
 
 /// A sign-in to delete from the password store.
@@ -236,6 +253,17 @@ pub(crate) struct AccountRecord {
     /// The last storage figures and when they were read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) storage: Option<StoredStorage>,
+    /// The id of the state database it last used ([`my_drive_state::DatabaseId`]): given to
+    /// every opening of it, which then notices one that was lost or exchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) database_id: Option<String>,
+    /// What happened to its state database, until the user dismisses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tree_notice: Option<TreeNoticeRecord>,
+    /// The drives it had before another one was put in their place, while the state database may
+    /// still know them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) replaced_drives: Vec<String>,
     /// A change cut short if the daemon stops now (see the module documentation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pending: Option<Pending>,
@@ -254,11 +282,46 @@ impl PartialEq for AccountRecord {
             && self.prompts == other.prompts
             && self.signed_out == other.signed_out
             && self.storage == other.storage
+            && self.database_id == other.database_id
+            && self.tree_notice == other.tree_notice
+            && self.replaced_drives == other.replaced_drives
             && self.pending == other.pending
     }
 }
 
 impl Eq for AccountRecord {}
+
+/// Something that happened to an account's state database, and when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TreeNoticeRecord {
+    pub(crate) what: DatabaseEvent,
+    /// Seconds since 1970.
+    pub(crate) at: i64,
+}
+
+/// What can happen to a state database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DatabaseEvent {
+    /// It could not be read, was set aside, and a new one was made.
+    Replaced,
+    /// It was gone, and a new one was made.
+    Lost,
+    /// Another one of the account was in its place.
+    Exchanged,
+}
+
+impl DatabaseEvent {
+    /// The notice the interface gives.
+    pub(crate) fn notice(self) -> TreeNotice {
+        match self {
+            Self::Replaced => TreeNotice::Replaced,
+            Self::Lost => TreeNotice::Lost,
+            Self::Exchanged => TreeNotice::Exchanged,
+        }
+    }
+}
 
 /// Why an account is signed out, and what Microsoft said.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -382,6 +445,8 @@ struct OnDisk {
     accounts: Vec<serde_json::Value>,
     #[serde(default)]
     pending_key_deletions: Vec<serde_json::Value>,
+    #[serde(default)]
+    pending_database_deletions: Vec<serde_json::Value>,
 }
 
 /// Why the account file cannot be used.
@@ -535,12 +600,16 @@ impl AccountFile {
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
             rustix::fs::renameat(&folder, temporary.as_str(), &folder, FILE)?;
-            rustix::fs::fsync(&folder)?;
             Ok::<_, io::Error>(())
         })();
         if let Err(error) = written {
             let _ = rustix::fs::unlinkat(&folder, temporary.as_str(), AtFlags::empty());
             return Err(write_error(error));
+        }
+        // The new file is in place: calling this a failure would have the caller undo in memory what
+        // the file says. Only a power cut now could still bring the old one back.
+        if let Err(error) = rustix::fs::fsync(&folder) {
+            warn!(%error, "the account file was written, but its folder could not be synced");
         }
         debug!("the account file was written");
         Ok(())
@@ -874,6 +943,7 @@ struct Rendered<'a> {
     version: u32,
     accounts: &'a [AccountRecord],
     pending_key_deletions: &'a [QueuedDeletion],
+    pending_database_deletions: &'a [String],
 }
 
 /// The file's text for `stored`.
@@ -882,6 +952,7 @@ fn render(stored: &Stored) -> io::Result<String> {
         version: VERSION,
         accounts: &stored.accounts,
         pending_key_deletions: &stored.pending_key_deletions,
+        pending_database_deletions: &stored.pending_database_deletions,
     })
     .map_err(io::Error::other)?;
     text.push('\n');
@@ -968,8 +1039,9 @@ pub(crate) fn parse(bytes: &[u8]) -> Parsed {
     }
 }
 
-/// Turns the parts of a file of format 1 that changed into format 2's (see "Formats"). What is
-/// not of format 1's shape is left as it is, for the rules to refuse.
+/// Turns the parts of a file of format 1 that changed into this format's (see "Formats"); format
+/// 2 only lacks what format 3 added. What is not of format 1's shape is left as it is, for the
+/// rules to refuse.
 fn convert(parsed: &mut OnDisk) {
     for entry in &mut parsed.pending_key_deletions {
         if entry.is_string() {
@@ -1018,33 +1090,61 @@ impl Queue {
     }
 }
 
-/// Applies the rules of the module documentation to a parsed file.
-fn clean(parsed: OnDisk) -> (Stored, Cleaned) {
-    /// Something other than a cut-short change was removed or changed.
-    fn dropped(cleaned: &mut Cleaned) {
-        cleaned.changed = true;
-        cleaned.set_aside = true;
-    }
-    let mut cleaned = Cleaned::default();
+/// Something other than a cut-short change was removed or changed.
+fn dropped(cleaned: &mut Cleaned) {
+    cleaned.changed = true;
+    cleaned.set_aside = true;
+}
+
+/// The queue of sign-ins to delete, without what breaks the rules.
+fn key_queue(values: Vec<serde_json::Value>, cleaned: &mut Cleaned) -> Queue {
     let mut queue = Queue::default();
-    for value in parsed.pending_key_deletions {
+    for value in values {
         let mut entry = match QueuedDeletion::deserialize(value) {
             Ok(entry) if is_id(&entry.account) => entry,
             _ => {
                 warn!("dropped an entry of the deletion queue that cannot be read");
-                dropped(&mut cleaned);
+                dropped(cleaned);
                 continue;
             }
         };
         if LeftPrompts::tidy(&mut entry.prompts) {
             warn!("an entry of the deletion queue held something it may not; it was set right");
-            dropped(&mut cleaned);
+            dropped(cleaned);
         }
         if !queue.push(entry) {
             warn!("dropped a second entry of the deletion queue for the same account");
-            dropped(&mut cleaned);
+            dropped(cleaned);
         }
     }
+    queue
+}
+
+/// The queue of state databases to delete, without what breaks the rules.
+fn database_queue(values: Vec<serde_json::Value>, cleaned: &mut Cleaned) -> Vec<String> {
+    let mut databases = Vec::new();
+    let mut known = HashSet::new();
+    for value in values {
+        match value.as_str() {
+            Some(id)
+                if is_id(id) && databases.len() < QUEUE_LIMIT && known.insert(id.to_owned()) =>
+            {
+                databases.push(id.to_owned());
+            }
+            _ => {
+                warn!("dropped an entry of the queue of databases to delete that cannot be read");
+                dropped(cleaned);
+            }
+        }
+    }
+    databases
+}
+
+/// Applies the rules of the module documentation to a parsed file.
+fn clean(parsed: OnDisk) -> (Stored, Cleaned) {
+    let mut cleaned = Cleaned::default();
+    let mut queue = key_queue(parsed.pending_key_deletions, &mut cleaned);
+    let mut databases = database_queue(parsed.pending_database_deletions, &mut cleaned);
     let mut accounts: Vec<AccountRecord> = Vec::new();
     let mut seen = HashSet::new();
     for value in parsed.accounts {
@@ -1080,6 +1180,7 @@ fn clean(parsed: OnDisk) -> (Stored, Cleaned) {
         }
         if let Some(pending) = record.pending {
             debug!(account = %record.id, ?pending, "finishing a change cut short: the account is removed and its sign-in queued for deletion");
+            queue_database(&mut databases, &record.id);
             queue.push(QueuedDeletion {
                 prompts: pending.left_prompts(record.prompts),
                 account: record.id,
@@ -1112,6 +1213,12 @@ fn clean(parsed: OnDisk) -> (Stored, Cleaned) {
         warn!("dropped deletions queued for accounts that still exist");
         dropped(&mut cleaned);
     }
+    let before = databases.len();
+    databases.retain(|id| !live.contains(id.as_str()));
+    if databases.len() != before {
+        warn!("dropped database deletions queued for accounts that still exist");
+        dropped(&mut cleaned);
+    }
     if queue.entries.len() > QUEUE_LIMIT {
         warn!(
             "dropped the entries of the deletion queue past its limit; their sign-ins stay in the password store"
@@ -1123,6 +1230,7 @@ fn clean(parsed: OnDisk) -> (Stored, Cleaned) {
         Stored {
             accounts,
             pending_key_deletions: queue.entries,
+            pending_database_deletions: databases,
         },
         cleaned,
     )
@@ -1141,11 +1249,23 @@ fn tidy(record: &mut AccountRecord) -> bool {
         changed |= tidied != *details;
         *details = tidied;
     }
+    if record.database_id.as_deref().is_some_and(|id| !is_id(id)) {
+        record.database_id = None;
+        changed = true;
+    }
     let count = record.other_client_ids.len();
     let mut seen = HashSet::from([record.client_id]);
     record.other_client_ids.retain(|id| seen.insert(*id));
     record.other_client_ids.truncate(MAX_OTHER_CLIENT_IDS);
     changed | (record.other_client_ids.len() != count)
+}
+
+/// Queues the state database of the removed account `id` for deletion; one queued already is not
+/// queued twice.
+pub(crate) fn queue_database(queue: &mut Vec<String>, id: &str) {
+    if !queue.iter().any(|known| known == id) {
+        queue.push(id.to_owned());
+    }
 }
 
 /// Queues the sign-in of account `id` for deletion, which the password store may still save
@@ -1198,6 +1318,9 @@ pub(crate) mod tests {
             prompts: Vec::new(),
             signed_out: None,
             storage: None,
+            database_id: None,
+            tree_notice: None,
+            replaced_drives: Vec::new(),
             pending: None,
         }
     }
@@ -1282,13 +1405,14 @@ pub(crate) mod tests {
                     ..queued(9)
                 },
             ],
+            pending_database_deletions: vec![format!("{:032x}", 9)],
         };
         file.save(&stored).unwrap();
         assert_eq!(file.load().unwrap(), clean_load(stored));
         let mode = std::fs::metadata(file.path()).unwrap().permissions().mode();
         assert_eq!(mode & 0o7777, 0o600);
         let text = std::fs::read_to_string(file.path()).unwrap();
-        assert!(text.contains("\"version\": 2"), "{text}");
+        assert!(text.contains("\"version\": 3"), "{text}");
     }
 
     #[test]
@@ -1301,6 +1425,7 @@ pub(crate) mod tests {
         file.save(&Stored {
             accounts: vec![adding, leaving, record(3)],
             pending_key_deletions: vec![],
+            pending_database_deletions: vec![],
         })
         .unwrap();
         let (stored, cleaned) = file.load().unwrap();
@@ -1310,16 +1435,63 @@ pub(crate) mod tests {
             queued_ids(&stored),
             [format!("{:032x}", 1), format!("{:032x}", 2)]
         );
+        // Their state databases go with them.
+        assert_eq!(
+            stored.pending_database_deletions,
+            [format!("{:032x}", 1), format!("{:032x}", 2)]
+        );
+    }
+
+    /// The queue of databases: never one of an account that is there, nothing that is no id, none
+    /// twice; and a record that is dropped as unreadable queues nothing.
+    #[test]
+    fn only_databases_of_removed_accounts_are_queued() {
+        let (_dir, file) = folder();
+        file.save(&Stored::default()).unwrap();
+        let gone = format!("{:032x}", 9);
+        let mut unreadable = serde_json::to_value(record(2)).unwrap();
+        unreadable["something"] = "new".into();
+        let mut odd = serde_json::to_value(record(3)).unwrap();
+        odd["database_id"] = "../etc".into();
+        let text = serde_json::json!({
+            "version": VERSION,
+            "accounts": [record(1), unreadable, odd],
+            "pending_key_deletions": [],
+            "pending_database_deletions": [record(1).id, gone, gone, "../x", 5],
+        });
+        std::fs::write(file.path(), text.to_string()).unwrap();
+        let (stored, cleaned) = file.load().unwrap();
+        assert!(cleaned.changed);
+        assert_eq!(stored.accounts, [record(1), record(3)]);
+        assert_eq!(stored.pending_database_deletions, [gone]);
+    }
+
+    /// Format 2 only lacks what format 3 added.
+    #[test]
+    fn a_file_of_format_2_is_read_as_it_is() {
+        let (_dir, file) = folder();
+        file.save(&Stored::default()).unwrap();
+        let text = serde_json::json!({
+            "version": 2,
+            "accounts": [record(1)],
+            "pending_key_deletions": [queued(9)],
+        });
+        std::fs::write(file.path(), text.to_string()).unwrap();
+        let (stored, _) = file.load().unwrap();
+        assert_eq!(stored.accounts, [record(1)]);
+        assert_eq!(stored.pending_key_deletions, [queued(9)]);
+        assert_eq!(stored.pending_database_deletions, Vec::<String>::new());
+        assert_eq!(set_aside(&file), Vec::<String>::new());
     }
 
     #[test]
     fn a_newer_file_is_left_alone_and_an_unreadable_one_set_aside() {
         let (_dir, file) = folder();
         file.save(&Stored::default()).unwrap();
-        std::fs::write(file.path(), "{\"version\": 3, \"accounts\": []}").unwrap();
+        std::fs::write(file.path(), "{\"version\": 4, \"accounts\": []}").unwrap();
         assert!(matches!(
             file.load(),
-            Err(FileError::Newer { found: 3, .. })
+            Err(FileError::Newer { found: 4, .. })
         ));
         assert!(file.path().exists());
 
@@ -1437,7 +1609,7 @@ pub(crate) mod tests {
         // An unknown field at the top: the whole file is set aside.
         std::fs::write(
             file.path(),
-            r#"{"version": 2, "accounts": [], "pending_key_deletions": [], "groups": []}"#,
+            r#"{"version": 3, "accounts": [], "pending_key_deletions": [], "groups": []}"#,
         )
         .unwrap();
         assert_eq!(file.load().unwrap(), clean_load(Stored::default()));
@@ -1588,6 +1760,7 @@ pub(crate) mod tests {
         let text = render(&Stored {
             accounts: vec![one],
             pending_key_deletions: vec![entry],
+            pending_database_deletions: vec![],
         })
         .unwrap();
         let Parsed::Read(stored, cleaned) = parse(text.as_bytes()) else {
@@ -1611,6 +1784,7 @@ pub(crate) mod tests {
         let text = render(&Stored {
             accounts: vec![leaving, adding],
             pending_key_deletions: Vec::new(),
+            pending_database_deletions: Vec::new(),
         })
         .unwrap();
         let Parsed::Read(stored, cleaned) = parse(text.as_bytes()) else {
@@ -1923,6 +2097,7 @@ pub(crate) mod tests {
                         account: format!("f{round:031x}"),
                         prompts: Vec::new(),
                     }],
+                    pending_database_deletions: Vec::new(),
                 })
                 .unwrap();
             }
@@ -1971,9 +2146,17 @@ pub(crate) mod tests {
                 any::<i64>(),
             )),
             "[A-Za-z0-9 ]{1,20}",
+            any::<Option<(u128, Option<i64>)>>(),
         )
-            .prop_map(|(n, signed_out, others, storage, name)| {
+            .prop_map(|(n, signed_out, others, storage, name, database)| {
                 let mut record = record(n);
+                if let Some((id, notice)) = database {
+                    record.database_id = Some(format!("{id:032x}"));
+                    record.tree_notice = notice.map(|at| TreeNoticeRecord {
+                        what: DatabaseEvent::Exchanged,
+                        at,
+                    });
+                }
                 record.name = name.trim().to_owned();
                 if record.name.is_empty() {
                     record.name = "x".to_owned();
@@ -2006,6 +2189,7 @@ pub(crate) mod tests {
         fn any_saved_state_loads_back_the_same(
             records in proptest::collection::vec(any_record(), 0..6),
             queued in proptest::collection::vec((any::<u128>(), 0_u32..3), 0..4),
+            databases in proptest::collection::vec(any::<u128>(), 0..4),
         ) {
             let mut seen = HashSet::new();
             let accounts: Vec<AccountRecord> = records
@@ -2022,7 +2206,16 @@ pub(crate) mod tests {
                     });
                 }
             }
-            let stored = Stored { accounts, pending_key_deletions };
+            let pending_database_deletions = databases
+                .into_iter()
+                .map(|n| format!("{n:032x}"))
+                .filter(|id| seen.insert(id.clone()))
+                .collect();
+            let stored = Stored {
+                accounts,
+                pending_key_deletions,
+                pending_database_deletions,
+            };
             let (_dir, file) = folder();
             file.save(&stored).unwrap();
             prop_assert_eq!(file.load().unwrap(), clean_load(stored));

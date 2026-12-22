@@ -1,0 +1,36 @@
+[package]
+name = "my-drive-cli"
+description = "The my-drive command line: a client of the my-drive daemon that needs no desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[features]
+# A development build that may use a daemon started by hand, as the window's (docs/DEVELOPMENT.md).
+# Not a default feature; no package enables it.
+dev-unchecked-daemon = ["my-drive-ipc/dev-unchecked-daemon"]
+
+[dependencies]
+my-drive-ipc.workspace = true
+# Error chains, and the escaping of names from outside.
+my-drive-log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
+
+[dev-dependencies]
+# A fake core behind the daemon's own interface, and the owner check's development bypass: the
+# tests run the program against a private bus.
+my-drive-ipc = { workspace = true, features = ["test-support", "dev-unchecked-daemon"] }
+my-drive-test-bus.workspace = true
+proptest.workspace = true
+tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread", "time"] }
+zbus.workspace = true
+
+[lints]
+workspace = true

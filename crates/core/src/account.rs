@@ -66,13 +66,14 @@ use my_drive_onedrive::{
 use my_drive_secrets::{
     AccountKey, Availability, Error as StoreError, ExposeSecret as _, ItemLabel, SecretString,
 };
-use tokio::sync::{Notify, watch};
+use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use crate::{
     cancel::{Cancel, either},
     details::Known,
     errors::{self, missing_reason},
+    feed,
     file::{AccountRecord, SignedOut, SignedOutRecord, StoredStorage},
     saving,
     shared::{Live, Runtime, Shared},
@@ -167,22 +168,24 @@ fn hold(
 /// checked under the state lock, so a sign-out that begins at the same time either sees the new
 /// task (and stops it) or prevents it.
 pub(crate) fn start(shared: &Arc<Shared>, id: &str, signed_in: Option<SignedIn>) {
-    let runtime = Runtime {
-        wake: Arc::new(Notify::new()),
-        stop: Cancel::new(),
-    };
+    let runtime = Runtime::new();
     let started = shared.update(id, |live| {
-        let startable = live.startable();
-        if startable {
+        live.startable().then(|| {
             end_task(live);
             live.runtime = Some(runtime.clone());
-        }
-        startable
+            Arc::clone(&live.tree)
+        })
     });
-    if started != Some(true) {
+    let Some(tree) = started.flatten() else {
         debug!(account = %id, "an account's task is not started: it is being added, signed out or removed");
         return;
-    }
+    };
+    shared.spawn(feed::run(
+        Arc::clone(shared),
+        id.to_owned(),
+        runtime.clone(),
+        tree,
+    ));
     let held = signed_in.map(|signed_in| hold(shared, id, signed_in, true, &runtime.stop));
     shared.spawn(run(Arc::clone(shared), id.to_owned(), runtime, held));
 }
@@ -284,6 +287,7 @@ impl Task {
             };
             let next = if record.signed_out.is_some() {
                 self.held = None;
+                self.take_back();
                 Next::Wait(None)
             } else if self.held.is_some() {
                 self.check(&record).await
@@ -315,6 +319,29 @@ impl Task {
                 (!self.runtime.stop.is_cancelled()).then(|| f(live))
             })
             .flatten()
+    }
+
+    /// Lets the change feed use the session, whose identity check passed.
+    fn hand_over(&self, session: &Session) {
+        let given = self.runtime.session.send_if_modified(|given| {
+            let new = given.is_none();
+            if new {
+                *given = Some(session.clone());
+            }
+            new
+        });
+        if given {
+            // Until now what was wrong with the check was what the tree showed.
+            self.shared
+                .emit(my_drive_ipc::Event::FolderTreeChanged(self.id.clone()));
+        }
+    }
+
+    /// Takes the session back from the change feed: it is given up.
+    fn take_back(&self) {
+        self.runtime
+            .session
+            .send_if_modified(|given| given.take().is_some());
     }
 
     /// The wait after one more failure.
@@ -392,7 +419,6 @@ impl Task {
         let session = held.session.clone();
         let verified = held.verified.clone();
         let mut access = Known::default();
-        let id = self.id.clone();
         let begun = self.update(|live| {
             live.store_answered();
             live.checking = true;
@@ -404,18 +430,21 @@ impl Task {
             outcome = check(&session, &record.identity, &verified, &mut access) => outcome,
             () = either(&self.runtime.stop, &self.shared.stop) => return Next::Stop,
         };
-        let error = match outcome {
-            Ok((identity, quota)) => {
-                if let Some(identity) = &identity
-                    && !identity.same_account(&record.identity)
-                {
-                    info!(account = %id, "the account's OneDrive was replaced; an account without a folder takes the new one");
+        // The identity first, whatever became of the quota: the feed reads its drive.
+        let quota = match outcome {
+            Ok((None, quota)) => quota,
+            Ok((Some(identity), quota)) => {
+                if !self.take_identity(record, identity).await {
+                    return Next::Stop;
                 }
+                quota
+            }
+            Err(error) => Err(error),
+        };
+        let error = match quota {
+            Ok(quota) => {
                 let now = crate::unix_now();
                 let written = self.update(|live| {
-                    if let Some(identity) = identity {
-                        live.record.identity = identity;
-                    }
                     live.record.storage = Some(StoredStorage::new(&quota, now));
                     live.record.other_client_ids.clear();
                     live.last_error = None;
@@ -425,6 +454,7 @@ impl Task {
                 if written.is_none() {
                     return Next::Stop;
                 }
+                self.hand_over(&session);
                 self.shared.persist_or_log().await;
                 self.failures = 0;
                 self.tried_others = 0;
@@ -436,15 +466,36 @@ impl Task {
         // A personal account has no organisation to approve anything.
         let error = error.with_known_account(&record.identity);
         let Some(reason) = stops(&error, session.is_stopped().await) else {
+            if *verified.borrow() {
+                self.hand_over(&session);
+            }
             return self.wait_out(&error, ended);
         };
         // Taken now, so it knows what the session rotated to in this check.
         let mut known = access;
+        self.take_back();
         if let Some(held) = self.held.take() {
             known.extend(held.known());
         }
         let refusal = SignedOutRecord::new(reason, &errors::signed_out(&error, &known));
         self.refused(record, &error, refusal).await
+    }
+
+    /// Stores the identity Microsoft gives the account now; `false` when the task was stopped.
+    async fn take_identity(&self, record: &AccountRecord, identity: AccountIdentity) -> bool {
+        if !identity.same_account(&record.identity) {
+            info!(account = %self.id, "the account's OneDrive was replaced; an account without a folder takes the new one");
+        }
+        let Some(moved) = self.update(|live| live.set_identity(identity)) else {
+            return false;
+        };
+        if moved {
+            self.runtime.feed_wake.notify_one();
+            self.shared
+                .emit(my_drive_ipc::Event::FolderTreeChanged(self.id.clone()));
+        }
+        self.shared.persist_or_log().await;
+        true
     }
 
     /// Microsoft's answer `error` stopped the session, for the reason in `refusal`: another client
@@ -558,14 +609,14 @@ fn stops(error: &ProviderError, stopped: bool) -> Option<SignedOut> {
 
 /// Renews the access token when due, reads the identity, compares it, then reads the storage.
 /// Adds the access token it uses to `known`, and marks the session `verified` once the identity
-/// matched. Returns the identity when Microsoft gives it differently from the stored one (the same account with a changed e-mail address or
+/// matched. Returns the storage, or why it could not be read, and the identity when Microsoft gives it differently from the stored one (the same account with a changed e-mail address or
 /// name, or the same person with a new drive).
 async fn check(
     session: &Session,
     stored: &AccountIdentity,
     verified: &watch::Sender<bool>,
     known: &mut Known,
-) -> Result<(Option<AccountIdentity>, Quota), ProviderError> {
+) -> Result<(Option<AccountIdentity>, Result<Quota, ProviderError>), ProviderError> {
     known.add(session.access_token().await?.expose_secret());
     let graph = Graph::new(session.clone());
     let identity = graph.account_identity().await?;
@@ -574,7 +625,7 @@ async fn check(
         Err(other) => return Err(other),
     }
     verified.send_replace(true);
-    let quota = graph.quota().await?;
+    let quota = graph.quota().await;
     let changed = IdentityParts::from(identity.clone()) != IdentityParts::from(stored.clone());
     Ok((changed.then_some(identity), quota))
 }
@@ -890,14 +941,12 @@ mod tests {
             crate::file::Stored {
                 accounts: vec![record],
                 pending_key_deletions: Vec::new(),
+                pending_database_deletions: Vec::new(),
             },
             None,
             events,
         ));
-        let runtime = Runtime {
-            wake: Arc::new(Notify::new()),
-            stop: Cancel::new(),
-        };
+        let runtime = Runtime::new();
         shared.update(&id, |live| live.runtime = Some(runtime.clone()));
         let mut task = Task {
             shared: Arc::clone(&shared),

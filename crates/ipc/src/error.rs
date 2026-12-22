@@ -113,7 +113,8 @@ pub enum DaemonError {
     /// choice, a text too long.
     InvalidArgument(String),
     /// The account is signing in or signing out already; or the sign-in's page is not ready
-    /// yet (`SignInAddress`).
+    /// yet (`SignInAddress`); or the folder tree is being written on a disk that does not let it
+    /// be read meanwhile (a home folder on a network): ask again in a moment.
     Busy(String),
     /// `BeginSignIn`: my-drive keeps as many accounts as it can (1,000); one has to be removed
     /// first (DESIGN §7.3).
@@ -122,6 +123,11 @@ pub enum DaemonError {
     /// my-drive allows (4), for all windows and the command line together; one has to end first
     /// (DESIGN §7.3).
     TooManySignIns(String),
+    /// The account's tree has no folder with this id: it was deleted, it is not a folder, or it
+    /// never existed.
+    UnknownFolder(String),
+    /// Nothing of the account's folder tree was read yet: `FolderTreeStatus` says why.
+    TreeNotReady(String),
     /// Something on the daemon's side failed (its account list could not be written).
     Failed(String),
 }
@@ -142,6 +148,8 @@ impl DaemonError {
             "Busy" => Self::Busy(message),
             "TooManyAccounts" => Self::TooManyAccounts(message),
             "TooManySignIns" => Self::TooManySignIns(message),
+            "UnknownFolder" => Self::UnknownFolder(message),
+            "TreeNotReady" => Self::TreeNotReady(message),
             "Failed" => Self::Failed(message),
             _ => return None,
         })
@@ -203,6 +211,8 @@ mod tests {
             DaemonError::Busy(text()),
             DaemonError::TooManyAccounts(text()),
             DaemonError::TooManySignIns(text()),
+            DaemonError::UnknownFolder(text()),
+            DaemonError::TreeNotReady(text()),
             DaemonError::Failed(text()),
         ];
         let mut names = std::collections::HashSet::new();

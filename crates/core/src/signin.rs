@@ -365,6 +365,9 @@ async fn add(
             signed_out: None,
             prompts: Vec::new(),
             storage: None,
+            database_id: None,
+            tree_notice: None,
+            replaced_drives: Vec::new(),
             pending: Some(Pending::Adding),
         }));
         None
@@ -478,7 +481,7 @@ async fn again(
                     if !live.startable() {
                         return true;
                     }
-                    live.record.identity = identity;
+                    live.set_identity(identity);
                     live.record.signed_out = None;
                     live.record.client_id = client_id;
                     live.record.other_client_ids.clear();

@@ -25,8 +25,10 @@ use crate::{
     error::DaemonError,
     types::{
         AccountDetails, AccountProblem, AccountStatus, AccountStorage, AccountSummary,
-        PROVIDER_ONEDRIVE, PROVIDER_ONEDRIVE_NAME, Page, RenameResult, SecretStoreState,
-        SignInStep, SignOutData, SignOutStep, StepData, WhenStoreUnreachable, is_id,
+        EXCLUDED_MAX, FolderTreeStatus, FolderTreeSummary, FoundFolder, ITEM_NAME_MAX, PAGE_MAX,
+        PATH_BYTES_MAX, PATH_LEVELS_MAX, PROVIDER_ONEDRIVE, PROVIDER_ONEDRIVE_NAME, Page,
+        RemoteFolderPage, RenameResult, SecretStoreState, Selection, SignInStep, SignOutData,
+        SignOutStep, StepData, UnusableItemPage, WhenStoreUnreachable, is_id, is_item_id,
     },
 };
 
@@ -135,6 +137,84 @@ pub trait Backend: Send + Sync + 'static {
         page: Page,
         focused: bool,
     ) -> BoxFuture<'_, Result<(), DaemonError>>;
+
+    // The folder tree. These answer "failed" unless a backend has a tree, so that a stand-in
+    // for tests of something else need not; the daemon's core implements all of them, and its
+    // tests call each.
+
+    /// How far the account's folder tree can be trusted.
+    fn folder_tree_status(
+        &self,
+        account: String,
+    ) -> BoxFuture<'_, Result<FolderTreeStatus, DaemonError>> {
+        let _ = account;
+        no_tree()
+    }
+    /// The tree's size and what of it is kept.
+    fn folder_tree_summary(
+        &self,
+        account: String,
+    ) -> BoxFuture<'_, Result<FolderTreeSummary, DaemonError>> {
+        let _ = account;
+        no_tree()
+    }
+    /// A folder (`None`: the top level) and at most `limit` of its subfolders (1 to
+    /// [`PAGE_MAX`]) after the one with this name and id (`None`: from the first).
+    fn list_remote_folders(
+        &self,
+        account: String,
+        folder: Option<String>,
+        after: Option<(String, String)>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<RemoteFolderPage, DaemonError>> {
+        let _ = (account, folder, after, limit);
+        no_tree()
+    }
+    /// The folder at `path`, as a person types it.
+    fn find_remote_folder(
+        &self,
+        account: String,
+        path: Vec<String>,
+    ) -> BoxFuture<'_, Result<FoundFolder, DaemonError>> {
+        let _ = (account, path);
+        no_tree()
+    }
+    /// At most `limit` of the items without a place in the tree, after the one with this id.
+    fn list_unusable_items(
+        &self,
+        account: String,
+        after: Option<String>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<UnusableItemPage, DaemonError>> {
+        let _ = (account, after, limit);
+        no_tree()
+    }
+    /// The excluded folders.
+    fn selection(&self, account: String) -> BoxFuture<'_, Result<Selection, DaemonError>> {
+        let _ = account;
+        no_tree()
+    }
+    /// Replaces the list of excluded folders; at most [`EXCLUDED_MAX`].
+    fn set_selection(
+        &self,
+        account: String,
+        excluded: Vec<String>,
+    ) -> BoxFuture<'_, Result<(), DaemonError>> {
+        let _ = (account, excluded);
+        no_tree()
+    }
+    /// The user has seen the tree's notice.
+    fn dismiss_tree_notice(&self, account: String) -> BoxFuture<'_, Result<(), DaemonError>> {
+        let _ = account;
+        no_tree()
+    }
+}
+
+/// The answer of a backend without a folder tree.
+fn no_tree<'a, T: Send + 'a>() -> BoxFuture<'a, Result<T, DaemonError>> {
+    Box::pin(std::future::ready(Err(DaemonError::Failed(
+        "this daemon keeps no folder tree".to_owned(),
+    ))))
 }
 
 /// The constants the object serves as properties.
@@ -379,6 +459,43 @@ fn account_id(account: &str) -> Result<String, DaemonError> {
             "no account has this id".to_owned(),
         ))
     }
+}
+
+/// Checks a folder id's shape; empty is `None`.
+fn item_id(id: &str) -> Result<Option<String>, DaemonError> {
+    if id.is_empty() {
+        Ok(None)
+    } else if is_item_id(id) {
+        Ok(Some(id.to_owned()))
+    } else {
+        Err(DaemonError::UnknownFolder(
+            "no folder has this id".to_owned(),
+        ))
+    }
+}
+
+/// Checks how many entries a list call asks for.
+fn page_limit(limit: u32) -> Result<u32, DaemonError> {
+    if (1..=PAGE_MAX).contains(&limit) {
+        Ok(limit)
+    } else {
+        Err(DaemonError::InvalidArgument(format!(
+            "a list gives 1 to {PAGE_MAX} entries at a time"
+        )))
+    }
+}
+
+/// Checks a path's bounds; what it names is the core's to find out.
+fn folder_path(path: Vec<String>) -> Result<Vec<String>, DaemonError> {
+    let bytes = path
+        .iter()
+        .fold(0_usize, |sum, name| sum.saturating_add(name.len()));
+    if path.len() > PATH_LEVELS_MAX || bytes > PATH_BYTES_MAX {
+        return Err(DaemonError::InvalidArgument(
+            "that path is too long".to_owned(),
+        ));
+    }
+    Ok(path)
 }
 
 /// Checks a client id's length; its form is checked by the core. Empty means the built-in one.
@@ -684,6 +801,143 @@ impl DaemonInterface {
         Ok(())
     }
 
+    /// How far the account's folder tree can be trusted. Any admitted caller: it names nothing
+    /// that is on the drive.
+    async fn folder_tree_status(
+        &self,
+        account: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<FolderTreeStatus, DaemonError> {
+        self.admit(connection, &header, false).await?;
+        self.backend.folder_tree_status(account_id(account)?).await
+    }
+
+    /// The size of the account's folder tree and what of it is kept. Own: it speaks of what is
+    /// only on OneDrive.
+    async fn folder_tree_summary(
+        &self,
+        account: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<FolderTreeSummary, DaemonError> {
+        self.admit(connection, &header, true).await?;
+        self.backend.folder_tree_summary(account_id(account)?).await
+    }
+
+    /// A folder (empty: the top level) with at most `limit` of its subfolders, after the one
+    /// named (both empty: from the first) (DESIGN §8.8). Own.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "two of them are zbus's, not the caller's"
+    )]
+    async fn list_remote_folders(
+        &self,
+        account: &str,
+        folder: &str,
+        after_name: &str,
+        after_id: &str,
+        limit: u32,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<RemoteFolderPage, DaemonError> {
+        self.admit(connection, &header, true).await?;
+        let account = account_id(account)?;
+        let folder = item_id(folder)?;
+        let limit = page_limit(limit)?;
+        let after = match (after_name, item_id(after_id)?) {
+            ("", None) => None,
+            (name, Some(id)) if !name.is_empty() && name.len() <= ITEM_NAME_MAX => {
+                Some((name.to_owned(), id))
+            }
+            _ => {
+                return Err(DaemonError::InvalidArgument(
+                    "the entry to go on after needs its name and its id".to_owned(),
+                ));
+            }
+        };
+        self.backend
+            .list_remote_folders(account, folder, after, limit)
+            .await
+    }
+
+    /// The folder at `path`, one name per level: byte for byte, or where nothing has the name,
+    /// whatever its case. Own.
+    async fn find_remote_folder(
+        &self,
+        account: &str,
+        path: Vec<String>,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<FoundFolder, DaemonError> {
+        self.admit(connection, &header, true).await?;
+        self.backend
+            .find_remote_folder(account_id(account)?, folder_path(path)?)
+            .await
+    }
+
+    /// At most `limit` of the items OneDrive describes in a way no tree can hold, after the one
+    /// named (empty: from the first). Own.
+    async fn list_unusable_items(
+        &self,
+        account: &str,
+        after_id: &str,
+        limit: u32,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<UnusableItemPage, DaemonError> {
+        self.admit(connection, &header, true).await?;
+        self.backend
+            .list_unusable_items(account_id(account)?, item_id(after_id)?, page_limit(limit)?)
+            .await
+    }
+
+    /// The folders the user excluded (DESIGN §8.8). Own: they are only on OneDrive.
+    async fn selection(
+        &self,
+        account: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<Selection, DaemonError> {
+        self.admit(connection, &header, true).await?;
+        self.backend.selection(account_id(account)?).await
+    }
+
+    /// Replaces the list of excluded folders (DESIGN §8.8); each must be a folder of the
+    /// account's tree, and one that is not refuses the whole list. Own.
+    async fn set_selection(
+        &self,
+        account: &str,
+        excluded: Vec<String>,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(), DaemonError> {
+        self.admit(connection, &header, true).await?;
+        let account = account_id(account)?;
+        if excluded.len() > EXCLUDED_MAX {
+            return Err(DaemonError::InvalidArgument(format!(
+                "at most {EXCLUDED_MAX} folders can be excluded"
+            )));
+        }
+        if !excluded.iter().all(|id| is_item_id(id)) {
+            return Err(DaemonError::UnknownFolder(
+                "no folder has this id".to_owned(),
+            ));
+        }
+        self.backend.set_selection(account, excluded).await
+    }
+
+    /// The user has seen what `FolderTreeStatus` gives as `notice`. Own.
+    async fn dismiss_tree_notice(
+        &self,
+        account: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(), DaemonError> {
+        self.admit(connection, &header, true).await?;
+        self.backend.dismiss_tree_notice(account_id(account)?).await
+    }
+
     /// The list of accounts changed: one was added, removed, renamed or changed state. Ids
     /// only (none here); read `ListAccounts` again.
     #[zbus(signal)]
@@ -692,6 +946,11 @@ impl DaemonInterface {
     /// The status, storage or details of `account` changed. Ids only.
     #[zbus(signal)]
     async fn account_changed(emitter: &SignalEmitter<'_>, account: &str) -> zbus::Result<()>;
+
+    /// The folder tree of `account`, its status or its excluded folders changed. Ids only: read
+    /// what is shown again. At most about once a second while a drive is being listed.
+    #[zbus(signal)]
+    async fn folder_tree_changed(emitter: &SignalEmitter<'_>, account: &str) -> zbus::Result<()>;
 
     /// A step of the sign-in `id`; sent only to the connection that started it.
     #[zbus(signal)]
@@ -719,6 +978,8 @@ pub enum Event {
     AccountsChanged,
     /// `AccountChanged(account)`, to every listener: ids only.
     AccountChanged(String),
+    /// `FolderTreeChanged(account)`, to every listener: ids only.
+    FolderTreeChanged(String),
     /// `SignInProgress`, only to the connection `to`: it may carry e-mail addresses and
     /// Microsoft's messages, which are own-only (DESIGN §4.5).
     SignInProgress {
@@ -751,6 +1012,9 @@ pub async fn emit(connection: &Connection, event: Event) -> zbus::Result<()> {
         Event::AccountsChanged => DaemonInterface::accounts_changed(&emitter).await,
         Event::AccountChanged(account) => {
             DaemonInterface::account_changed(&emitter, &account).await
+        }
+        Event::FolderTreeChanged(account) => {
+            DaemonInterface::folder_tree_changed(&emitter, &account).await
         }
         Event::SignInProgress { to, id, step } => {
             let emitter = emitter.set_destination(BusName::from(to));
@@ -1019,6 +1283,22 @@ mod tests {
         assert!(choice::<Page>(&"a".repeat(100), "page").is_err());
     }
 
+    #[test]
+    fn folder_arguments_are_bounded() {
+        assert_eq!(super::item_id("").unwrap(), None);
+        assert_eq!(super::item_id("A!1").unwrap().as_deref(), Some("A!1"));
+        assert!(super::item_id("A 1").is_err());
+        assert!(super::page_limit(0).is_err());
+        assert_eq!(super::page_limit(500).unwrap(), 500);
+        assert!(super::page_limit(501).is_err());
+        let path = |levels: usize, bytes: usize| vec!["a".repeat(bytes); levels];
+        assert!(super::folder_path(Vec::new()).is_ok());
+        assert!(super::folder_path(path(super::PATH_LEVELS_MAX, 1)).is_ok());
+        assert!(super::folder_path(path(super::PATH_LEVELS_MAX + 1, 1)).is_err());
+        assert!(super::folder_path(path(1, super::PATH_BYTES_MAX)).is_ok());
+        assert!(super::folder_path(path(2, super::PATH_BYTES_MAX / 2 + 1)).is_err());
+    }
+
     /// The standard interface of property reads and writes.
     const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
@@ -1052,6 +1332,14 @@ mod tests {
         "SignOut",
         "CancelSignOut",
         "ReportView",
+        "FolderTreeStatus",
+        "FolderTreeSummary",
+        "ListRemoteFolders",
+        "FindRemoteFolder",
+        "ListUnusableItems",
+        "Selection",
+        "SetSelection",
+        "DismissTreeNotice",
     ];
 
     #[test]
@@ -1074,6 +1362,7 @@ mod tests {
             [
                 "AccountChanged",
                 "AccountsChanged",
+                "FolderTreeChanged",
                 "SignInProgress",
                 "SignOutProgress"
             ],
@@ -1099,7 +1388,15 @@ mod tests {
             | "CancelSignIn"
             | "SignInAddress"
             | "ReauthenticateAccount"
-            | "CancelSignOut" => send(&(id,)).await,
+            | "CancelSignOut"
+            | "FolderTreeStatus"
+            | "FolderTreeSummary"
+            | "Selection"
+            | "DismissTreeNotice" => send(&(id,)).await,
+            "ListRemoteFolders" => send(&(id, "", "", "", 10_u32)).await,
+            "FindRemoteFolder" => send(&(id, ["Documents"].as_slice())).await,
+            "ListUnusableItems" => send(&(id, "", 10_u32)).await,
+            "SetSelection" => send(&(id, ["A!1"].as_slice())).await,
             "BeginSignIn" => send(&("onedrive", "")).await,
             "SetClientId" => send(&(id, "")).await,
             "RenameAccount" => send(&(id, "Personal")).await,

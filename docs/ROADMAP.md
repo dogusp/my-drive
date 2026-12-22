@@ -10,7 +10,7 @@ and this file says so.
 | --- | --- | --- |
 | M0 | **Skeleton** (done 2026-12-15) | Cargo workspace builds; `my-drived` owns its D-Bus name and is started by D-Bus activation or by hand; `my-drive` opens a Qt Quick window through `cxx-qt` and shows the daemon's version over D-Bus; CI runs fmt, clippy and tests |
 | M1 | **Sign-in** | add and remove OneDrive accounts (personal, work, school); refresh token in the Secret Service; quota shown; the window is a single instance (it owns `io.github.dogusp.MyDrive`) and remembers its size and maximised state (DESIGN §4.1); the window and CLI check who owns the daemon's name before sending anything (ARCHITECTURE §4) |
-| M2 | **Folder tree** | the account's remote folders read from Graph, kept in the state database and served over the daemon's D-Bus interface as the tree selective sync will use; `my-drive-cli folders` prints it; QuickXorHash implemented and tested; live tests against the test accounts passed. No file browser in the app: browsing files is the file manager's job |
+| M2 | **Folder tree** (built 2026-12-22, waiting for live tests) | the account's remote folders read from Graph, kept in the state database and served over the daemon's D-Bus interface as the tree selective sync will use; `my-drive-cli folders` prints it; QuickXorHash implemented and tested; live tests against the test accounts passed. No file browser in the app: browsing files is the file manager's job |
 | M3 | **Download sync** | one-way: the remote tree mirrored into a local folder, with the state database, atomic writes and resume after a restart |
 | M4 | **Two-way sync** | local changes watched (inotify, with scans behind it) and uploaded (upload sessions for large files); renames and moves on both sides; deletes to recycle bin and trash; conflicts keep both; the safety limits; names Linux allows and OneDrive does not reported |
 | M5 | **Selective sync** | choose which folders come down; unchecking one removes the local copy (to the trash) and stops syncing it |
@@ -45,7 +45,7 @@ systemd container against the real one (35 checks: the packaged unit passes; a d
 hand, a transient unit, a user's drop-in, a user's copy of the unit, a process moved into the
 unit's cgroup and a user manager the system's systemd does not vouch for are refused). Both
 reviews' findings are fixed, each with a regression test. Still to come
-in M1: the CLI's use of it and the dialog for calls the daemon refuses with `NotAllowed`; the
+in M1: the dialog for calls the daemon refuses with `NotAllowed`; the
 daemon's own checks of its callers are built (below); the Flatpak handshake comes with the
 Flatpak.
 
@@ -82,9 +82,9 @@ a store's prompt accepted after the sign-out leaves no sign-in behind, no queued
 age or clock, the user's own work never waits behind a background prompt, error details are
 tidied wherever they are built, and the call that starts the daemon is never lost on a busy
 machine. Still to come in M1: the window's pages on this
-interface, the CLI, the live tests against the test accounts, and the app on GNOME and KDE Plasma.
+interface, the live tests against the test accounts, and the app on GNOME and KDE Plasma.
 
-**M2, in progress.** QuickXorHash is implemented and tested (2026-12-15, ARCHITECTURE §5):
+**M2, built, waiting for live tests.** QuickXorHash is implemented and tested (2026-12-15, ARCHITECTURE §5):
 `crates/onedrive` hashes content in pieces of any size and files through a bounded buffer, and
 reads and writes Graph's `quickXorHash` text. It agrees with a port of Microsoft's reference C#,
 a naive bit-by-bit implementation and rclone's 70 published vectors; our own vectors (around the
@@ -105,8 +105,7 @@ tables M3 and M4 build on. An unreadable database is set aside, never deleted or
 Tested with scripted scenarios, property tests against a model drive (10,000 cases; they found a
 deleted folder's tombstone arriving before a move out of it, now handled), a writer killed at
 random moments, corruption, permission and migration tests, and the `delta_sequence` fuzz target.
-Still to come in M2: the engine mapping Graph's delta (`crates/onedrive`) into it, the daemon
-applying it and serving the tree over D-Bus, `my-drive-cli folders`, and the live tests.
+The daemon applies Graph's delta to it (below); the live tests are still to come.
 
 The provider side of the folder tree is built (2026-12-15, waiting for live tests; ARCHITECTURE
 §5, "Reading the drive"): `crates/onedrive` reads the drive's delta and a folder's children page
@@ -121,8 +120,7 @@ of each shape, the three resyncs, throttling, the `401` refresh, links off Graph
 refused pages), and the `drive_items` fuzz target. Its live tests
 (`live_delta_enumerates_the_whole_drive`, `live_root_children_agree_with_delta`) are written and
 wait for the test accounts; they also settle what ARCHITECTURE §5 lists under "Checked live".
-Still to come in M2: the state database's use of these pages, the daemon's D-Bus interface for
-the tree, `my-drive-cli folders`.
+The daemon reads them into the state database (below).
 
 Both were reviewed again and hardened on 2026-12-22 (ARCHITECTURE §5 and §6, the points of that
 date), waiting for live tests: an item with an unusable name or parent is reported and no longer
@@ -146,8 +144,20 @@ the user about `Replaced`, `Lost` and `Exchanged`; call `Store::delete` when an 
 keep the `Outline` by revision and work it out off the D-Bus thread; ask the drive about
 `SettledTree::questions` by id and give what it says to `Store::record_answers`, all of it in one
 call, with the change feed waiting meanwhile, and again until there are no questions left; call
-`Store::remove_drive` for a drive that was replaced and has no folder. **Live
+`Store::remove_drive` for a drive that was replaced and has no folder. All of it is done
+(2026-12-22, `crates/core`, ARCHITECTURE §4, "The folder tree in M2"). **Live
 check added:** what delta lists when a folder is restored from the recycle bin, on both drive types.
+
+The daemon and the command line are built (2026-12-22, waiting for live tests; ARCHITECTURE §4, "The
+folder tree in M2"): `crates/core` runs the change feed of every account into its state database,
+with the way out of each failure, rests, sign-out and shutdown at any step, and the databases'
+identities in the account file (format 3); the tree, its totals, the items that can't be synced
+and the excluded folders are on D-Bus; `my-drive-cli accounts` and `folders` print them, in text
+or JSON. Tested against a fake Microsoft (paging, resync, refused pages, restart in mid-sequence,
+sign-out during a fetch, databases lost, replaced and newer, large folders) and the CLI as a
+program on a private bus. **Still to do before the first release:** the window's wording for the
+new states; a rest after a given-up feed ends with a
+restart; shell completions.
 
 **M3, begun: downloads** (2026-12-22, waiting for live tests; ARCHITECTURE §5, "Downloads" and "One
 item by id"): `crates/onedrive` fetches a file's content with resume, checked by size and
@@ -264,6 +274,12 @@ changed, once"). They are closed together before the first release.
   The account then shows as signed out; signing in again repairs it.
 - **A stall seen once** (2026-12-22): a window took over 30 s to start in one of 20 loaded test runs
   and never again in thousands. The cause is unknown; the test now records the threads' state.
+- **`ListRemoteFolders` waits for the totals** (2026-12-22), once after each change of the tree: 0.13 s
+  measured at 500,000 items, longer on a slow disk. It could answer the names at once and the sizes
+  when they are ready.
+- **State databases without an account** (2026-12-22): when the account file is unreadable and set
+  aside, its accounts' databases stay in the state folder for good; delete them once the copy set
+  aside has gone, never before.
 - **Autostart asked, then the daemon quit** (2026-12-22): a later "Allow" is not learned, so the stored
   value says off while the autostart entry exists. When the daemon is wired: store "asked, not
   answered" and don't show it as a certain "off" (`crates/desktop/src/autostart.rs`).

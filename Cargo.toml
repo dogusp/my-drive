@@ -11,6 +11,7 @@ members = [
     "crates/state",
     "crates/test-bus",
     "crates/watch",
+    "cli",
     "daemon",
     "app",
     "app/qml-tests",
@@ -35,6 +36,7 @@ my-drive-ipc = { path = "crates/ipc" }
 my-drive-log = { path = "crates/log" }
 my-drive-onedrive = { path = "crates/onedrive" }
 my-drive-secrets = { path = "crates/secrets" }
+my-drive-state = { path = "crates/state" }
 my-drive-test-bus = { path = "crates/test-bus" }
 my-drive = { path = "app" }
 my-drived = { path = "daemon" }

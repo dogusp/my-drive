@@ -15,10 +15,11 @@ use std::io::Write as _;
 use futures_util::StreamExt;
 use my_drive_ipc::{
     BUS_NAME, DaemonInterface, DaemonProxy, Event, NOT_ALLOWED, emit, serve,
-    testing::{FakeAccount, FakeBackend, FakeState},
+    testing::{FakeAccount, FakeBackend, FakeState, FakeTree},
     types::{
         AccountDetails, AccountKind, AccountProblem, AccountState, AccountStatus, AccountStorage,
-        AccountSummary, SignInStep, SignOutResult, SignOutStep, StorageLevel,
+        AccountSummary, RemoteFolderPage, RemoteSubfolder, SignInStep, SignOutResult, SignOutStep,
+        StorageLevel,
     },
 };
 use my_drive_test_bus::TestBus;
@@ -63,6 +64,20 @@ async fn daemon() -> (TestBus, zbus::Connection, Arc<FakeBackend>) {
     let connection = bus.connect().await.unwrap();
     let fake = Arc::new(FakeBackend::new(FakeState {
         accounts: vec![account()],
+        tree: FakeTree {
+            folders: vec![RemoteFolderPage {
+                id: "A!1".to_owned(),
+                subfolders: ["A!2", "A!3"]
+                    .map(|id| RemoteSubfolder {
+                        id: id.to_owned(),
+                        name: format!("Folder {id}"),
+                        ..RemoteSubfolder::default()
+                    })
+                    .to_vec(),
+                ..RemoteFolderPage::default()
+            }],
+            ..FakeTree::default()
+        },
         ..FakeState::default()
     }));
     let registration = serve(&connection, DaemonInterface::with_fake("1", fake.clone()))
@@ -75,17 +90,29 @@ async fn daemon() -> (TestBus, zbus::Connection, Arc<FakeBackend>) {
 /// Set when this test binary runs as a caller for the tests below: what the child does.
 const CHILD: &str = "MY_DRIVE_IPC_CALLER_CHILD";
 
-/// Every method, whether it is own-only, and a call with arguments of the right types.
-async fn call_every_method(proxy: &DaemonProxy<'_>) -> Vec<(&'static str, bool, String)> {
-    fn outcome<T>(result: zbus::Result<T>) -> String {
-        match result {
-            Ok(_) => "ok".to_owned(),
-            Err(zbus::Error::MethodError(name, message, _)) => {
-                format!("{name}: {}", message.unwrap_or_default())
-            }
-            Err(other) => format!("{other}"),
+/// What a call came to, as text.
+fn outcome<T>(result: zbus::Result<T>) -> String {
+    match result {
+        Ok(_) => "ok".to_owned(),
+        Err(zbus::Error::MethodError(name, message, _)) => {
+            format!("{name}: {}", message.unwrap_or_default())
         }
+        Err(other) => format!("{other}"),
     }
+}
+
+/// A method, whether it is own-only, and what a call with arguments of the right types came to.
+type Called = (&'static str, bool, String);
+
+/// Calls every method.
+async fn call_every_method(proxy: &DaemonProxy<'_>) -> Vec<Called> {
+    let mut called = call_account_methods(proxy).await;
+    called.extend(call_folder_methods(proxy).await);
+    called
+}
+
+/// The accounts, the password store and what the window shows.
+async fn call_account_methods(proxy: &DaemonProxy<'_>) -> Vec<Called> {
     vec![
         ("ListAccounts", false, outcome(proxy.list_accounts().await)),
         (
@@ -167,6 +194,48 @@ async fn call_every_method(proxy: &DaemonProxy<'_>) -> Vec<(&'static str, bool, 
     ]
 }
 
+/// The folder tree.
+async fn call_folder_methods(proxy: &DaemonProxy<'_>) -> Vec<Called> {
+    vec![
+        (
+            "FolderTreeStatus",
+            false,
+            outcome(proxy.folder_tree_status(ACCOUNT).await),
+        ),
+        (
+            "FolderTreeSummary",
+            true,
+            outcome(proxy.folder_tree_summary(ACCOUNT).await),
+        ),
+        (
+            "ListRemoteFolders",
+            true,
+            outcome(proxy.list_remote_folders(ACCOUNT, "", "", "", 1).await),
+        ),
+        (
+            "FindRemoteFolder",
+            true,
+            outcome(proxy.find_remote_folder(ACCOUNT, &["Documents"]).await),
+        ),
+        (
+            "ListUnusableItems",
+            true,
+            outcome(proxy.list_unusable_items(ACCOUNT, "", 1).await),
+        ),
+        ("Selection", true, outcome(proxy.selection(ACCOUNT).await)),
+        (
+            "SetSelection",
+            true,
+            outcome(proxy.set_selection(ACCOUNT, &["A!2"]).await),
+        ),
+        (
+            "DismissTreeNotice",
+            true,
+            outcome(proxy.dismiss_tree_notice(ACCOUNT).await),
+        ),
+    ]
+}
+
 /// What the child does when this binary runs as one: calls every method on the bus in its
 /// environment (after making itself non-dumpable for `undumpable`) and prints one line per call.
 async fn run_child(mode: &str) {
@@ -215,7 +284,7 @@ async fn call_from_another_program(bus: &TestBus, test: &str, mode: &str) -> Vec
         .filter_map(|line| line.split_once(" = "))
         .map(|(method, outcome)| (method.to_owned(), outcome.to_owned()))
         .collect();
-    assert_eq!(outcomes.len(), 17, "{stdout}");
+    assert_eq!(outcomes.len(), 25, "{stdout}");
     outcomes
 }
 
@@ -280,13 +349,26 @@ async fn our_own_program_may_make_every_call() {
     proxy.sign_out(ACCOUNT, "defer").await.unwrap();
     proxy.cancel_sign_out(&id).await.unwrap();
     proxy.report_view("", "welcome", false).await.unwrap();
+    proxy.folder_tree_status(ACCOUNT).await.unwrap();
+    proxy.folder_tree_summary(ACCOUNT).await.unwrap();
+    let top = proxy
+        .list_remote_folders(ACCOUNT, "", "", "", 1)
+        .await
+        .unwrap();
+    assert_eq!((top.subfolders.len(), top.more), (1, true));
+    let found = proxy.find_remote_folder(ACCOUNT, &[]).await.unwrap();
+    assert_eq!(found.id.as_deref(), Some("A!1"));
+    proxy.list_unusable_items(ACCOUNT, "", 500).await.unwrap();
+    proxy.set_selection(ACCOUNT, &["A!2"]).await.unwrap();
+    assert_eq!(proxy.selection(ACCOUNT).await.unwrap().excluded, ["A!2"]);
+    proxy.dismiss_tree_notice(ACCOUNT).await.unwrap();
     assert_eq!(
         proxy.providers().await.unwrap(),
         [("onedrive".to_owned(), "OneDrive".to_owned())]
     );
 
     let state = fake.state();
-    assert_eq!(state.calls.len(), 17, "{:?}", state.calls);
+    assert_eq!(state.calls.len(), 25, "{:?}", state.calls);
     // The name was trimmed before the core saw it, and every own call names its caller.
     assert!(
         state
@@ -389,7 +471,7 @@ async fn another_program_of_the_user_may_only_read_and_ask_for_checks() {
         }
     }
     // Only the "any" calls reached the core.
-    assert_eq!(fake.state().calls.len(), 7, "{:?}", fake.state().calls);
+    assert_eq!(fake.state().calls.len(), 8, "{:?}", fake.state().calls);
 }
 
 #[tokio::test]
@@ -411,7 +493,7 @@ async fn a_caller_whose_process_cannot_be_read_may_not_call_at_all() {
 }
 
 /// The methods only our own window and CLI may call.
-const OWN_ONLY: [&str; 10] = [
+const OWN_ONLY: [&str; 17] = [
     "AccountProblem",
     "BeginSignIn",
     "CancelSignIn",
@@ -422,6 +504,13 @@ const OWN_ONLY: [&str; 10] = [
     "SignOut",
     "CancelSignOut",
     "ReportView",
+    "FolderTreeSummary",
+    "ListRemoteFolders",
+    "FindRemoteFolder",
+    "ListUnusableItems",
+    "Selection",
+    "SetSelection",
+    "DismissTreeNotice",
 ];
 
 #[tokio::test]
@@ -469,6 +558,30 @@ async fn arguments_are_checked_before_the_core_sees_them() {
         name(proxy.cancel_sign_out("x").await),
         "io.github.dogusp.MyDrive.Error.UnknownSignOut"
     );
+    let unknown_folder = "io.github.dogusp.MyDrive.Error.UnknownFolder";
+    for (folder, after_name, after_id, limit, expected) in [
+        ("", "", "", 0, invalid),
+        ("", "", "", 501, invalid),
+        ("a b", "", "", 1, unknown_folder),
+        // The entry to go on after needs both of its parts.
+        ("", "Documents", "", 1, invalid),
+        ("", "", "A!1", 1, invalid),
+        ("", &*"x".repeat(2049), "A!1", 1, invalid),
+    ] {
+        let call = proxy.list_remote_folders(ACCOUNT, folder, after_name, after_id, limit);
+        assert_eq!(name(call.await.map(drop)), expected, "{folder} {limit}");
+    }
+    let call = proxy.list_unusable_items(ACCOUNT, "", 501);
+    assert_eq!(name(call.await.map(drop)), invalid);
+    let long = "x".repeat(70_000);
+    let path = [long.as_str()];
+    let call = proxy.find_remote_folder(ACCOUNT, &path);
+    assert_eq!(name(call.await.map(drop)), invalid);
+    let many = vec!["A!1"; 10_001];
+    assert_eq!(name(proxy.set_selection(ACCOUNT, &many).await), invalid);
+    let call = proxy.set_selection(ACCOUNT, &["A!1", "a\nb"]);
+    assert_eq!(name(call.await), unknown_folder);
+    assert_eq!(name(proxy.dismiss_tree_notice("x").await), unknown_account);
     let refused = proxy
         .rename_account(ACCOUNT, &"x".repeat(100_000))
         .await
@@ -561,4 +674,27 @@ async fn progress_reaches_only_the_connection_it_is_for() {
             .is_err(),
         "the other connection saw the sign-in's progress"
     );
+}
+
+/// Every connection hears that an account's folder tree changed: the signal names the account and
+/// nothing on its drive.
+#[tokio::test]
+async fn a_changed_folder_tree_is_told_to_everyone() {
+    let (bus, daemon, _fake) = daemon().await;
+    let other = bus.connect().await.unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tests the daemon's own interface, on a private bus"
+    )]
+    let proxy = DaemonProxy::new(&other, BUS_NAME).await.unwrap();
+    let mut changes = proxy.receive_folder_tree_changed().await.unwrap();
+    emit(&daemon, Event::FolderTreeChanged(ACCOUNT.to_owned()))
+        .await
+        .unwrap();
+    let signal = tokio::time::timeout(TIMEOUT, changes.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(signal.message().body().signature().to_string(), "s");
+    assert_eq!(signal.args().unwrap().account, ACCOUNT);
 }

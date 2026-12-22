@@ -50,7 +50,7 @@ use tracing_subscriber::{
     util::{SubscriberInitExt, TryInitError},
 };
 
-pub use format::{LINE_CAP, VALUE_CAP};
+pub use format::{LINE_CAP, VALUE_CAP, escape, must_escape};
 
 /// The environment variable that says what to log: a level (`off`, `error`, `warn`, `info`,
 /// `debug`, `trace`) or `tracing` directives such as `info,my_drived=debug`. Directives without

@@ -14,8 +14,8 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    Account, Daemon, OWN_CLIENT_ID, QuotaAnswer, RefreshAnswer, World, caller, eventually,
-    stored_sign_ins,
+    Account, Daemon, OWN_CLIENT_ID, QuotaAnswer, RefreshAnswer, Unwritable, World, caller,
+    eventually, stored_sign_ins,
 };
 use my_drive_ipc::{
     Backend as _, DaemonError, Event,
@@ -568,12 +568,7 @@ async fn failed_renames_undo_only_themselves() {
     let mut daemon = world.core().await;
     let account = add(&world, &mut daemon, Account::Personal).await;
     let original = daemon.core.list_accounts().await.unwrap()[0].name.clone();
-    // A link in place of the state folder: every write is refused (the daemon never follows
-    // one).
-    let folder = world.state_folder();
-    let moved = folder.with_file_name("moved");
-    std::fs::rename(&folder, &moved).unwrap();
-    std::os::unix::fs::symlink(&moved, &folder).unwrap();
+    let unwritable = Unwritable::new(&world);
     let (one, two) = tokio::join!(
         daemon
             .core
@@ -582,8 +577,7 @@ async fn failed_renames_undo_only_themselves() {
             .core
             .rename_account(account.clone(), "Second".to_owned()),
     );
-    std::fs::remove_file(&folder).unwrap();
-    std::fs::rename(&moved, &folder).unwrap();
+    drop(unwritable);
     assert!(matches!(one, Err(DaemonError::Failed(_))), "{one:?}");
     assert!(matches!(two, Err(DaemonError::Failed(_))), "{two:?}");
     assert_eq!(daemon.core.list_accounts().await.unwrap()[0].name, original);

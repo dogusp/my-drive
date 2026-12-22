@@ -40,7 +40,7 @@ use my_drive_ipc::{
     types::{SignOutResult, SignOutStep, StatusReason, WhenStoreUnreachable},
 };
 use my_drive_secrets::{AccountKey, Availability, Error as StoreError};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use zbus::names::OwnedUniqueName;
 
 use crate::{
@@ -104,8 +104,8 @@ pub(crate) async fn run(
     });
 }
 
-/// The record's position and the record, removed from the state; with `queue`, its sign-in and
-/// the prompts left open for it are queued.
+/// The record's position and the record, removed from the state; its state database is queued for
+/// deletion and, with `queue`, so are its sign-in and the prompts left open for it.
 fn remove(shared: &Shared, account: &str, queue: bool) -> Option<(usize, crate::shared::Live)> {
     shared.with(|state| {
         let index = state
@@ -113,11 +113,24 @@ fn remove(shared: &Shared, account: &str, queue: bool) -> Option<(usize, crate::
             .iter()
             .position(|live| live.record.id == account)?;
         let live = state.accounts.remove(index);
+        crate::file::queue_database(&mut state.pending_databases, account);
         if queue {
             Shared::queue_deletion(state, account, live.record.prompts.clone());
         }
         Some((index, live))
     })
+}
+
+/// Closes the state database of the removed account `live`, then lets the worker delete it. Called
+/// once nothing can bring the account back.
+fn delete_database(shared: &Arc<Shared>, live: &crate::shared::Live) {
+    let (tree, shared_after) = (Arc::clone(&live.tree), Arc::clone(shared));
+    let id = live.record.id.clone();
+    shared.spawn(async move {
+        tree.close(crate::tree::Closed::Removed).await;
+        shared_after.with(|state| state.deletable_databases.push(id));
+        shared_after.databases.notify_one();
+    });
 }
 
 fn failed(what: &str, error: &str) -> Outcome {
@@ -155,10 +168,14 @@ async fn sign_out(
                 state
                     .pending_deletions
                     .retain(|queued| queued.account != account);
+                state.pending_databases.retain(|queued| queued != account);
                 state.accounts.insert(index.min(state.accounts.len()), live);
             });
+            // Whatever the file holds after the failure, it gets the account back.
+            shared.persist_until_written();
             return not_written(&error);
         }
+        delete_database(shared, &live);
         shared.deletions.notify_one();
         shared.accounts_changed();
         debug!(account = %account, "an account was removed; its sign-in is queued for deletion");
@@ -176,7 +193,12 @@ async fn sign_out(
                 live.record.pending = None;
             }
         });
-        shared.persist_or_log().await;
+        // With the mark left in the file, the next start would finish the sign-out and take the
+        // account's database too.
+        if let Err(error) = shared.persist().await {
+            warn!(error = %my_drive_log::chain(&error), "cannot take a sign-out back in the account file; trying again");
+            shared.persist_until_written();
+        }
     };
     if let Err(error) = shared.persist().await {
         unmark().await;
@@ -229,13 +251,16 @@ async fn delete<F: Future<Output = ()>>(
                     }
                 });
                 // Removed before the lock is let go: see the module documentation.
-                remove(shared, account, queue);
+                let removed = remove(shared, account, queue);
                 drop(guard);
                 drop(lock);
                 // Should this write fail, the file still marks the account as signing out, and
                 // the next start finishes it.
                 shared.persist_or_log().await;
                 shared.release_secret_lock(account);
+                if let Some((_, live)) = removed {
+                    delete_database(shared, &live);
+                }
                 if queue {
                     shared.deletions.notify_one();
                 }

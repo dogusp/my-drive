@@ -6,7 +6,7 @@ use proptest::prelude::*;
 
 /// A file as the daemon writes it, with one account.
 const WRITTEN: &str = r#"{
-  "version": 2,
+  "version": 3,
   "accounts": [
     {
       "id": "0123456789abcdef0123456789abcdef",
@@ -24,14 +24,17 @@ const WRITTEN: &str = r#"{
       "prompts": [
         { "bus": "0123456789abcdef0123456789abcdef", "service": ":1.42", "open": 2 }
       ],
-      "signed_out": { "reason": "ended", "details": "my-drive error: sign_in_again\n" }
+      "signed_out": { "reason": "ended", "details": "my-drive error: sign_in_again\n" },
+      "database_id": "00112233445566778899aabbccddeeff",
+      "tree_notice": { "what": "replaced", "at": 1797000000 }
     }
   ],
   "pending_key_deletions": [
     { "account": "fedcba9876543210fedcba9876543210", "prompts": [
       { "bus": "0123456789abcdef0123456789abcdef", "service": ":1.7", "open": 1 }
     ] }
-  ]
+  ],
+  "pending_database_deletions": ["fedcba9876543210fedcba9876543210"]
 }"#;
 
 /// The same account in the file format 1 wrote.

@@ -4,6 +4,7 @@
 use std::{
     io::{self, Write as _},
     process::ExitCode,
+    time::Duration,
 };
 
 use my_drived::{
@@ -14,6 +15,10 @@ use my_drived::{
     service::{self, Stop},
 };
 use tracing::{error, info};
+
+/// How long the process waits, once everything has stopped, for work that still blocks a thread. The
+/// core's own limit for stopping is over by then.
+const LAST_WAIT: Duration = Duration::from_millis(500);
 
 fn main() -> ExitCode {
     // First, before any thread or secret exists (ARCHITECTURE §12).
@@ -59,7 +64,9 @@ fn main() -> ExitCode {
         }
     };
 
-    match runtime.block_on(service::run()) {
+    let ended = runtime.block_on(service::run());
+    end(runtime);
+    match ended {
         Ok(Stop::Terminate | Stop::Interrupt | Stop::BusClosed) => {
             info!("stopped");
             Status::Success.into()
@@ -71,10 +78,40 @@ fn main() -> ExitCode {
     }
 }
 
+/// Ends the runtime. Dropping it would wait without a limit for work that still blocks a thread (a
+/// home folder on a network that went away).
+fn end(runtime: tokio::runtime::Runtime) {
+    runtime.shutdown_timeout(LAST_WAIT);
+}
+
 /// Writes `text` to standard output; a closed or full output is a failure.
 fn print(text: &str) -> ExitCode {
     match io::stdout().lock().write_all(text.as_bytes()) {
         Ok(()) => Status::Success.into(),
         Err(_) => Status::Failure.into(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "a panic is how a test fails")]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn blocked_work_does_not_keep_the_process() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (started, starting) = std::sync::mpsc::channel();
+        let (_hold, held) = std::sync::mpsc::channel::<()>();
+        runtime.spawn_blocking(move || {
+            started.send(()).unwrap();
+            // Until the test is over.
+            let _ = held.recv_timeout(Duration::from_secs(60));
+        });
+        starting.recv().unwrap();
+        let begun = Instant::now();
+        end(runtime);
+        assert!(begun.elapsed() < Duration::from_secs(30));
     }
 }

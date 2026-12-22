@@ -2,7 +2,7 @@
 """Write THIRD-PARTY-LICENSES: the notices of everything built into my-drive's programs.
 
 The file lists the Rust crates compiled into the programs we ship (every workspace member with a
-binary target: today `my-drive` and `my-drived`) and the fonts and icons the window bundles, each
+binary target: today `my-drive`, `my-drived` and `my-drive-cli`) and the fonts and icons the window bundles, each
 with the full text of its licence. Packages install it next to `LICENSE`, and the window's About
 page shows it (DESIGN §9.5).
 
@@ -93,7 +93,7 @@ HEADER = """\
 Third-party licences of my-drive
 
 my-drive is free software under the GNU General Public License, version 3 or
-later (the file LICENSE). Its programs, my-drive and my-drived, are built with
+later (the file LICENSE). Its programs, my-drive, my-drived and my-drive-cli, are built with
 the work of others: the fonts, icons, Wayland protocol and Rust crates listed
 below, each under the licence whose full text follows in this file.
 

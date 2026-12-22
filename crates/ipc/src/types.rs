@@ -616,6 +616,277 @@ pub enum RenameResult {
     Unknown,
 }
 
+/// How far the account's remote folder tree can be trusted: `FolderTreeStatus`' answer. It says
+/// nothing of what is in the tree, so any admitted caller may read it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}")]
+pub struct FolderTreeStatus {
+    /// The drive was listed whole at least once: there is a whole tree to show. While false the
+    /// tree is what the first listing has brought so far (perhaps nothing).
+    pub complete: bool,
+    /// The tree is what the last check found. While false with `complete`, it is being listed
+    /// again or changes are being applied, and it may be a mixture of old and new.
+    pub up_to_date: bool,
+    /// Whether the daemon is reading the drive now.
+    pub reading: bool,
+    /// When a check last found the tree up to date, in seconds since 1970; absent when none has
+    /// since the daemon started.
+    pub checked_at: Option<i64>,
+    /// Why the last check failed or cannot run.
+    pub problem: Option<TreeProblem>,
+    /// When the daemon tries again by itself, in seconds since 1970, while it waits because of
+    /// `problem`.
+    pub retry_at: Option<i64>,
+    /// Something happened to what my-drive kept about the drive, which the user has not
+    /// dismissed yet (`DismissTreeNotice`).
+    pub notice: Option<TreeNotice>,
+    /// When that was, in seconds since 1970.
+    pub notice_at: Option<i64>,
+    /// Counts the tree's changes: equal numbers, equal trees.
+    pub revision: u64,
+}
+
+/// Why the folder tree cannot be read now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[zbus(signature = "s")]
+#[serde(rename_all = "snake_case")]
+pub enum TreeProblem {
+    /// Microsoft could not be reached.
+    Offline,
+    /// Microsoft asked to wait; the daemon tries again by itself.
+    Throttled,
+    /// Microsoft answered with an error.
+    Provider,
+    /// Microsoft says the drive is not there.
+    DriveNotFound,
+    /// Microsoft's list of changes could not be followed to its end several times in a row; the
+    /// daemon rests for hours before it tries again, or until `CheckNow`.
+    ChangesUnreadable,
+    /// The changes keep asking for the whole drive to be listed again; the daemon rests for
+    /// hours before it does, or until `CheckNow`.
+    ListedTooOften,
+    /// The state database on this computer cannot be used (a full disk, a permission); its log
+    /// says why.
+    Database,
+    /// A newer my-drive wrote the state database.
+    DatabaseNewer,
+    /// The account is signed out.
+    NeedsSignIn,
+    /// The keyring is locked.
+    KeyringLocked,
+    /// The password store is missing, not answering or cannot encrypt.
+    NoSecretStore,
+    /// The password store has no default keyring.
+    NoDefaultKeyring,
+    /// A reason this version does not know (sent by a newer daemon).
+    #[serde(other)]
+    Unknown,
+}
+
+/// What happened to the account's state database. After each, the folders the user excluded are
+/// not known any more; nothing on OneDrive or in a synced folder changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[zbus(signature = "s")]
+#[serde(rename_all = "snake_case")]
+pub enum TreeNotice {
+    /// It could not be read: it was set aside beside the new one, not deleted.
+    Replaced,
+    /// It was gone, and a new one was made.
+    Lost,
+    /// Another one was in its place (a copy put there by hand).
+    Exchanged,
+    /// Something this version does not know (sent by a newer daemon).
+    #[serde(other)]
+    Unknown,
+}
+
+/// The whole tree's size and what of it is kept on this computer: `FolderTreeSummary`'s answer.
+/// Every figure is absent until the drive was listed whole once; the kept ones also after the
+/// excluded folders changed while the tree is not up to date, until it is again.
+#[derive(Debug, Clone, PartialEq, Eq, Default, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}")]
+pub struct FolderTreeSummary {
+    /// Folders, the top level's own not counted.
+    pub folders: Option<u64>,
+    /// Of those, the ones that are not excluded.
+    pub kept_folders: Option<u64>,
+    /// Files.
+    pub files: Option<u64>,
+    /// Of those, the ones not in an excluded folder.
+    pub kept_files: Option<u64>,
+    /// The files' bytes.
+    pub bytes: Option<u64>,
+    /// Of those, the bytes not in an excluded folder.
+    pub kept_bytes: Option<u64>,
+    /// How many entries `ListUnusableItems` has.
+    pub unusable: Option<u64>,
+    /// The tree's revision the figures are of; it may be behind [`FolderTreeStatus::revision`]
+    /// while the tree is not up to date.
+    pub revision: Option<u64>,
+}
+
+/// One folder of the drive with a page of its subfolders: `ListRemoteFolders`' answer.
+#[derive(Debug, Clone, PartialEq, Eq, Default, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}")]
+pub struct RemoteFolderPage {
+    /// The folder's id (the top level's too).
+    pub id: String,
+    /// Its path from the top level, one name per level; empty for the top level. Names are
+    /// OneDrive's, unchanged: show them as plain text.
+    pub path: Vec<String>,
+    /// Whether it or a folder above it is excluded.
+    pub excluded: bool,
+    /// The files directly in it.
+    pub files: u64,
+    /// Their bytes.
+    pub file_bytes: u64,
+    /// Everything below it; absent until the drive was listed whole once.
+    pub contents: Option<FolderContents>,
+    /// A page of its subfolders, ordered by name (byte order), then id.
+    pub subfolders: Vec<RemoteSubfolder>,
+    /// Whether more follow: ask again with the last one's name and id.
+    pub more: bool,
+}
+
+/// What is below a folder, at any depth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}")]
+pub struct FolderContents {
+    /// Folders.
+    pub folders: u64,
+    /// Files.
+    pub files: u64,
+    /// The files' bytes.
+    pub bytes: u64,
+}
+
+/// A subfolder in a [`RemoteFolderPage`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}")]
+pub struct RemoteSubfolder {
+    /// Its id.
+    pub id: String,
+    /// Its name as OneDrive has it, unchanged: show it as plain text.
+    pub name: String,
+    /// Whether it has subfolders of its own.
+    pub has_subfolders: bool,
+    /// Whether it, or a folder above it, is excluded.
+    pub excluded: bool,
+    /// Everything below it; absent while that is not known.
+    pub contents: Option<FolderContents>,
+}
+
+/// What a path names: `FindRemoteFolder`'s answer.
+#[derive(Debug, Clone, PartialEq, Eq, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}")]
+pub struct FoundFolder {
+    /// What was found.
+    pub result: FindResult,
+    /// The folder's id, for [`FindResult::Found`].
+    pub id: Option<String>,
+}
+
+/// Whether a path names a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[zbus(signature = "s")]
+#[serde(rename_all = "snake_case")]
+pub enum FindResult {
+    /// One folder.
+    Found,
+    /// Nothing.
+    NotFound,
+    /// Something that is not a folder.
+    NotAFolder,
+    /// Several items whose names differ only in upper and lower case, none of them exactly as
+    /// asked.
+    Ambiguous,
+    /// A result this version does not know (sent by a newer daemon).
+    #[serde(other)]
+    Unknown,
+}
+
+/// A page of what cannot be synced because of how OneDrive describes it: `ListUnusableItems`'
+/// answer.
+#[derive(Debug, Clone, PartialEq, Eq, Default, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}")]
+pub struct UnusableItemPage {
+    /// The items, ordered by id.
+    pub items: Vec<UnusableItem>,
+    /// Whether more follow: ask again with the last one's id.
+    pub more: bool,
+}
+
+/// Something on OneDrive that has no place in the tree, with everything below it.
+#[derive(Debug, Clone, PartialEq, Eq, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}")]
+pub struct UnusableItem {
+    /// Its id.
+    pub id: String,
+    /// Its name, when OneDrive gave one. It may hold any character, `/` included: show it as
+    /// plain text and never use it as a path.
+    pub name: Option<String>,
+    /// The path of the folder it is in, when that is known.
+    pub parent_path: Option<Vec<String>>,
+    /// What is wrong.
+    pub reason: UnusableReason,
+    /// How many items are below it and held back with it.
+    pub below: u64,
+}
+
+/// Why an item has no place in the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[zbus(signature = "s")]
+#[serde(rename_all = "snake_case")]
+pub enum UnusableReason {
+    /// Its name is missing, too long or holds `/` or NUL.
+    Name,
+    /// OneDrive does not say, or not in a usable way, which folder it is in.
+    Folder,
+    /// OneDrive says it is in another drive.
+    OtherDrive,
+    /// The folder it is in was deleted, or OneDrive never listed it.
+    FolderMissing,
+    /// The folders above it contain each other.
+    Loop,
+    /// It is too many folders deep.
+    TooDeep,
+    /// A reason this version does not know (sent by a newer daemon).
+    #[serde(other)]
+    Unknown,
+}
+
+/// The folders the user excluded: `Selection`'s answer. Everything else is kept.
+#[derive(Debug, Clone, PartialEq, Eq, Default, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}")]
+pub struct Selection {
+    /// Their ids, in no meaningful order.
+    pub excluded: Vec<String>,
+}
+
+/// The most entries a list call gives at once.
+pub const PAGE_MAX: u32 = 500;
+
+/// The most folders that can be excluded.
+pub const EXCLUDED_MAX: usize = 10_000;
+
+/// The longest item id accepted, in bytes (what the state database keeps at most).
+pub const ITEM_ID_MAX: usize = 512;
+
+/// The longest item name accepted, in bytes (the longest my-drive takes from OneDrive).
+pub const ITEM_NAME_MAX: usize = 2048;
+
+/// The most levels a path may have.
+pub const PATH_LEVELS_MAX: usize = 2048;
+
+/// The longest path accepted, all names together, in bytes. OneDrive allows 400 characters.
+pub const PATH_BYTES_MAX: usize = 64 * 1024;
+
+/// Whether `id` has the shape of a drive item's id: 1 to [`ITEM_ID_MAX`] bytes of visible ASCII.
+#[must_use]
+pub fn is_item_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= ITEM_ID_MAX && id.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
 /// The longest account name, in characters (DESIGN §9.4).
 pub const NAME_MAX: usize = 64;
 
@@ -680,10 +951,76 @@ mod tests {
         assert_eq!(SignInError::SIGNATURE, "a{sv}");
         assert_eq!(StepData::SIGNATURE, "a{sv}");
         assert_eq!(SignOutData::SIGNATURE, "a{sv}");
+        assert_eq!(FolderTreeStatus::SIGNATURE, "a{sv}");
+        assert_eq!(FolderTreeSummary::SIGNATURE, "a{sv}");
+        assert_eq!(RemoteFolderPage::SIGNATURE, "a{sv}");
+        assert_eq!(FoundFolder::SIGNATURE, "a{sv}");
+        assert_eq!(UnusableItemPage::SIGNATURE, "a{sv}");
+        assert_eq!(Selection::SIGNATURE, "a{sv}");
+        assert_eq!(TreeProblem::SIGNATURE, "s");
         assert_eq!(AccountState::SIGNATURE, "s");
         assert_eq!(Page::SIGNATURE, "s");
         assert_eq!(WhenStoreUnreachable::SIGNATURE, "s");
         assert_eq!(RenameResult::SIGNATURE, "s");
+    }
+
+    #[test]
+    fn a_folder_page_survives_the_bus() {
+        let contents = Some(FolderContents {
+            folders: 1,
+            files: 2,
+            bytes: 3,
+        });
+        let page = RemoteFolderPage {
+            id: "A!1".to_owned(),
+            path: vec!["Work".to_owned(), "\u{202e}x".to_owned()],
+            excluded: true,
+            files: 4,
+            file_bytes: 5,
+            contents,
+            subfolders: vec![
+                RemoteSubfolder {
+                    id: "A!2".to_owned(),
+                    name: "a\nb".to_owned(),
+                    has_subfolders: true,
+                    excluded: true,
+                    contents,
+                },
+                RemoteSubfolder::default(),
+            ],
+            more: true,
+        };
+        assert_eq!(round_trip(&page), page);
+        let empty = RemoteFolderPage::default();
+        assert_eq!(round_trip(&empty), empty);
+        let items = UnusableItemPage {
+            items: vec![UnusableItem {
+                id: "A!3".to_owned(),
+                name: Some("a/b".to_owned()),
+                parent_path: Some(Vec::new()),
+                reason: UnusableReason::FolderMissing,
+                below: 7,
+            }],
+            more: false,
+        };
+        assert_eq!(round_trip(&items), items);
+        let status = FolderTreeStatus {
+            problem: Some(TreeProblem::ChangesUnreadable),
+            notice: Some(TreeNotice::Replaced),
+            notice_at: Some(1),
+            revision: u64::MAX,
+            ..FolderTreeStatus::default()
+        };
+        assert_eq!(round_trip(&status), status);
+    }
+
+    #[test]
+    fn item_ids_are_visible_ascii_and_bounded() {
+        assert!(is_item_id("A1B2C3D4E5F6A7B!101"));
+        assert!(is_item_id(&"a".repeat(ITEM_ID_MAX)));
+        for bad in ["", "a b", "a\n", "é", &"a".repeat(ITEM_ID_MAX + 1)] {
+            assert!(!is_item_id(bad), "{bad:?}");
+        }
     }
 
     #[test]

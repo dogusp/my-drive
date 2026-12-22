@@ -348,6 +348,87 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
   - `ListAccounts` fails with `Failed` like every other call when the core could not start: an
     empty list would say "no accounts".
   - Not built yet: `Quitting` (with `Quit`, M6) and the Flatpak handshake (`Hello`, `Prove`).
+- **The folder tree on the interface** (M2, decided 2026-12-22). Signatures in the member table of
+  `crates/ipc/src/lib.rs`, records in `types.rs`; still `Daemon1`.
+
+  | Member | Callers | What |
+  | --- | --- | --- |
+  | `FolderTreeStatus(account)` | any | `complete` (one listing was read whole), `up_to_date`, `reading`, `checked_at`, `problem` with `retry_at`, `notice` with `notice_at`, `revision` |
+  | `FolderTreeSummary(account)` | own | folders, files and bytes, and what of them is kept; the number of items that can't be synced |
+  | `ListRemoteFolders(account, folder, after_name, after_id, limit)` | own | one level: at most 500 subfolders with what each holds, and `more`; `""` is the top level |
+  | `FindRemoteFolder(account, path)` | own | the folder at a path, one name per level: `found`, `not_found`, `not_a_folder`, `ambiguous` |
+  | `ListUnusableItems(account, after_id, limit)` | own | items that can't be synced, each with its reason |
+  | `Selection(account)`, `SetSelection(account, excluded)` | own | the excluded folders' ids, at most 10,000, replaced as a whole |
+  | `DismissTreeNotice(account)` | own | the user has seen the notice |
+  | `FolderTreeChanged(account)` | signal to all | the tree, its status or the selection changed |
+
+  - **Any or own.** Names, sizes and the choice of folders describe a person's private files, so
+    every call that carries them is own-only, as is what changes anything. The status and the signal
+    say how the reading goes and nothing about the drive, so any program of the user may have them,
+    like `AccountStatus`. DESIGN §8.8 marked `Selection` "any"; ids of the folders a person leaves
+    out are as private as the folders, so it is own.
+  - **Bounds.** Every reply is a page or a fixed record; ids, names, path levels and list lengths
+    are checked before the core sees them. Paging goes by the last name and id, not by a number, so
+    a folder added meanwhile neither repeats nor hides another.
+  - **Errors:** `UnknownFolder`, and `TreeNotReady` while nothing of the drive was read. A read that
+    meets a long write (on a network disk one holds readers for seconds) answers `Busy`, for the
+    client to ask again; the status comes from memory and always answers. After a change of the
+    selection while the tree is not settled, which can last hours (offline, the feed's rest),
+    `FolderTreeSummary` leaves out what is kept until it can be worked out again.
+  - `SetSelection` only stores the choice. It has no grace and no pending change yet: nothing is
+    synced, so nothing can be removed by it. M5 adds both before any folder follows it (§6).
+- **The folder tree in M2** (`crates/core`: `tree`, `feed`, `folders`, `databases`; 2026-12-22).
+  - **One loop per account** opens the account's state database at once, so the tree can be read
+    offline and signed out, and asks Microsoft only through a session whose identity check passed.
+    It fetches at the store's cursor and applies each page before it asks for the next; a stop at
+    any step (sign-out, sign-in again, shutdown) loses at most a page, which is read again. The
+    database's calls run off the runtime's threads.
+  - **How often:** every 5 minutes, and at once on `CheckNow`. Graph has no push to a program
+    without a public address, an empty change request is one small call, and five minutes is also
+    the default of `abraunegg/onedrive`. A throttled answer waits Microsoft's time, whatever
+    the user presses; other failures wait one minute, doubling to 30.
+  - **Failures.** Only what is wrong with the change feed itself (a refused link, a resync, a page
+    refused, a chain without an end) goes to the store's ladder (§6); being offline, throttled or
+    answered with a server error never does, so trouble on the way never lists a drive again. When
+    the ladder gives up, or the store says the drive asks for a whole listing again and again, the loop
+    rests 6 hours and says so (`changes_unreadable`, `listed_too_often`); `CheckNow` ends the rest,
+    at most every 5 minutes. Neither showing the account in the window nor signing in again ends it,
+    and the time Microsoft gave holds for the account whatever loop it was given to: it is looked at
+    before every request. Rests are kept in memory, not across a restart. A `404` for the drive
+    is `drive_not_found` and has the account's identity checked; nothing is deleted.
+  - **Questions** (2026-12-22). What the drive left out is asked for by id (§6, "Silence is not a
+    deletion") by the same loop, once the changes are read to their end: so no page is applied
+    meanwhile. At most 2,000 items, four at a time, their answers recorded in one call; then the
+    changes are read again, and so on until there are no questions, at most 50 times in a round. An item
+    without an answer (a `403`, a server error, an answer that cannot be used) rests alone, 1
+    minute doubling to 30; eight in a row are the drive's trouble and end the round, as being
+    offline, throttled or signed out does, with the answers there are recorded.
+  - **A replaced drive** is written into the account file (`replaced_drives`) with the new one, and its
+    tree and excluded folders are removed from the database once that file is written: a daemon
+    that starts with the old drive again still needs them. A drive with a folder stays.
+  - **Totals** come from the store's outline, worked out in the background once per revision and
+    kept. While a listing is under way the sums would be of a mixture, so the last ones are shown,
+    and none before the first listing is whole or after a start in the middle of a change
+    (`contents` is left out). They are my-drive's own
+    sums of the files it lists, not the folder sizes the provider states.
+  - **The database's identity.** The account file keeps the `DatabaseId` last used. A database that
+    was `Replaced`, `Lost` or `Exchanged` (§6) is written there as a notice, with its time, before
+    anything is read into it, and stays until `DismissTreeNotice`: the excluded folders were in it.
+    A database of a newer my-drive (`database_newer`) is left alone. One that cannot be opened again
+    after damage is shown as `database` and tried again with the doubling wait.
+  - **Removing an account** writes the database's deletion into the account file in the same write
+    that removes the record; the file is deleted after the loop has let go of it, and again at the
+    next start if the daemon stopped in between. Only databases queued like this are deleted: one
+    without an account is left where it is, as the account file may have been set aside. A sign-out
+    that is refused takes its mark out of the account file again, and tries until that is written:
+    the next start would otherwise finish it.
+- **The command line** (`cli/`, `my-drive-cli`, M2, 2026-12-22) checks the owner of the daemon's name
+  exactly as the window does and holds no state. `accounts` and `folders [ACCOUNT] [PATH] [--depth
+  N]`, both with `--json`; the account may be left out when there is one. Text escapes names as the
+  log does (`crates/log`, `escape`), JSON writes the same characters as `\uXXXX`, which reads back
+  unchanged. Notes and errors go to standard error. Exit status: 0 done, 1 failed, 2 usage, 3 the
+  daemon cannot be reached or is not ours, 4 no such account or folder, 5 nothing read yet; they
+  never change meaning. It asks again after `Busy` for about ten seconds. No shell completions yet.
 - **How the daemon checks its callers** (built with M1, 2026-12-15; `crates/ipc`,
   `CallerPolicy`). Each method call is judged before its arguments are used (zbus decodes them
   as it dispatches; the method reads none before the check, and they are bounded by the bus's
@@ -383,15 +464,16 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
   most) before it gives the name up.
   - **The account file**, `$XDG_STATE_HOME/my-drive/accounts.json` (`~/.local/state/my-drive/`),
     beside the window's `window.toml`: what the daemon keeps of each account between runs, never a
-    token. JSON (`"version": 2`), because M1 keeps a handful of records written whole; the state
-    database of the sync engine (`crates/state`, SQLite) comes with M2 and may take the accounts
-    over then. Per account: a random 128-bit id (never reused), the provider, the name, the
+    token. JSON (`"version": 3`), because it is a handful of records written whole; what is on the
+    drives is in the state databases (§6), one per account. Per account: a random 128-bit id (never reused), the provider, the name, the
     canonical identity (§5), the client id, why it is signed out (the reasons above but
     `missing`) with the details Microsoft gave, the last storage figure with its time; and the
     queue of sign-ins to delete from the password store. An account and a queue entry also carry
     the password store's prompts that may still save a sign-in for it (**Signing out** below).
     Version 2 (2026-12-22) added the details, the prompts and a list of client ids (below); a
-    version 1 file is converted as it is read (no details, no prompts). The details of every
+    version 1 file is converted as it is read (no details, no prompts). Version 3 (2026-12-22, M2)
+    added each account's `database_id`, `tree_notice` and `replaced_drives` and the queue `pending_database_deletions`
+    ("The folder tree in M2" below); a version 2 file is read as it is. The details of every
     error, kept or only shown, are tidied where they are built (`crates/core/src/details.rs`,
     2026-12-22), as Microsoft's message in them is text from outside: control characters and those
     that hide themselves or turn the direction of text are taken out (line breaks stay); the

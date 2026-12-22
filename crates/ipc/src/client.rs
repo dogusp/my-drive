@@ -21,8 +21,9 @@ use crate::{
     BUS_NAME, CheckedOwner, Error, INTERFACE, OBJECT_PATH, OwnerCheck, OwnerError,
     error::{SERVICE_ANSWERS, error_name},
     types::{
-        AccountDetails, AccountProblem, AccountStatus, AccountStorage, AccountSummary, Page,
-        RenameResult, SecretStoreState, SignOutData, StepData, WhenStoreUnreachable,
+        AccountDetails, AccountProblem, AccountStatus, AccountStorage, AccountSummary,
+        FolderTreeStatus, FolderTreeSummary, FoundFolder, Page, RemoteFolderPage, RenameResult,
+        SecretStoreState, Selection, SignOutData, StepData, UnusableItemPage, WhenStoreUnreachable,
     },
 };
 
@@ -120,6 +121,50 @@ pub trait Daemon {
     #[zbus(no_autostart)]
     fn report_view(&self, account: &str, page: &str, focused: bool) -> zbus::Result<()>;
 
+    /// How far an account's folder tree can be trusted.
+    #[zbus(no_autostart)]
+    fn folder_tree_status(&self, account: &str) -> zbus::Result<FolderTreeStatus>;
+
+    /// The size of an account's folder tree.
+    #[zbus(no_autostart)]
+    fn folder_tree_summary(&self, account: &str) -> zbus::Result<FolderTreeSummary>;
+
+    /// A folder with a page of its subfolders.
+    #[zbus(no_autostart)]
+    fn list_remote_folders(
+        &self,
+        account: &str,
+        folder: &str,
+        after_name: &str,
+        after_id: &str,
+        limit: u32,
+    ) -> zbus::Result<RemoteFolderPage>;
+
+    /// The folder at a path.
+    #[zbus(no_autostart)]
+    fn find_remote_folder(&self, account: &str, path: &[&str]) -> zbus::Result<FoundFolder>;
+
+    /// A page of the items without a place in the tree.
+    #[zbus(no_autostart)]
+    fn list_unusable_items(
+        &self,
+        account: &str,
+        after_id: &str,
+        limit: u32,
+    ) -> zbus::Result<UnusableItemPage>;
+
+    /// The excluded folders.
+    #[zbus(no_autostart)]
+    fn selection(&self, account: &str) -> zbus::Result<Selection>;
+
+    /// Replaces the list of excluded folders.
+    #[zbus(no_autostart)]
+    fn set_selection(&self, account: &str, excluded: &[&str]) -> zbus::Result<()>;
+
+    /// The user has seen the tree's notice.
+    #[zbus(no_autostart)]
+    fn dismiss_tree_notice(&self, account: &str) -> zbus::Result<()>;
+
     /// The list of accounts changed.
     #[zbus(signal)]
     fn accounts_changed(&self) -> zbus::Result<()>;
@@ -127,6 +172,10 @@ pub trait Daemon {
     /// An account's status, storage or details changed.
     #[zbus(signal)]
     fn account_changed(&self, account: String) -> zbus::Result<()>;
+
+    /// An account's folder tree, its status or its excluded folders changed.
+    #[zbus(signal)]
+    fn folder_tree_changed(&self, account: String) -> zbus::Result<()>;
 
     /// A step of a sign-in this connection started.
     #[zbus(signal)]
@@ -536,6 +585,102 @@ impl DaemonClient {
         };
         self.call("ReportView", &(account.unwrap_or_default(), page, focused))
             .await
+    }
+
+    /// How far `account`'s folder tree can be trusted.
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_status`].
+    pub async fn folder_tree_status(&self, account: &str) -> Result<FolderTreeStatus, Error> {
+        self.call("FolderTreeStatus", &(account,)).await
+    }
+
+    /// The size of `account`'s folder tree and what of it is kept (own).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_problem`].
+    pub async fn folder_tree_summary(&self, account: &str) -> Result<FolderTreeSummary, Error> {
+        self.call("FolderTreeSummary", &(account,)).await
+    }
+
+    /// `folder` (`None`: the top level) with at most `limit` of its subfolders (1 to
+    /// [`crate::types::PAGE_MAX`]) after the one with this name and id (`None`: from the first)
+    /// (own).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_problem`]; `UnknownFolder` when the tree has no such folder,
+    /// `TreeNotReady` when nothing of it was read yet.
+    pub async fn list_remote_folders(
+        &self,
+        account: &str,
+        folder: Option<&str>,
+        after: Option<(&str, &str)>,
+        limit: u32,
+    ) -> Result<RemoteFolderPage, Error> {
+        let (name, id) = after.unwrap_or_default();
+        let body = (account, folder.unwrap_or_default(), name, id, limit);
+        self.call("ListRemoteFolders", &body).await
+    }
+
+    /// The folder at `path`, one name per level, as a person types it (own).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::list_remote_folders`].
+    pub async fn find_remote_folder(
+        &self,
+        account: &str,
+        path: &[&str],
+    ) -> Result<FoundFolder, Error> {
+        self.call("FindRemoteFolder", &(account, path)).await
+    }
+
+    /// At most `limit` of the items without a place in the tree, after the one with this id
+    /// (`None`: from the first) (own).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_problem`].
+    pub async fn list_unusable_items(
+        &self,
+        account: &str,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<UnusableItemPage, Error> {
+        let body = (account, after.unwrap_or_default(), limit);
+        self.call("ListUnusableItems", &body).await
+    }
+
+    /// The folders excluded from `account` (own).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_problem`].
+    pub async fn selection(&self, account: &str) -> Result<Selection, Error> {
+        self.call("Selection", &(account,)).await
+    }
+
+    /// Replaces the list of folders excluded from `account` (own).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_problem`]; `UnknownFolder` when one of them is not a folder of
+    /// the tree (nothing is changed then), `InvalidArgument` for more than
+    /// [`crate::types::EXCLUDED_MAX`].
+    pub async fn set_selection(&self, account: &str, excluded: &[&str]) -> Result<(), Error> {
+        self.call("SetSelection", &(account, excluded)).await
+    }
+
+    /// Tells the daemon the user has seen the notice of [`FolderTreeStatus`] (own).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_problem`].
+    pub async fn dismiss_tree_notice(&self, account: &str) -> Result<(), Error> {
+        self.call("DismissTreeNotice", &(account,)).await
     }
 
     /// Calls `method` of [`INTERFACE`]; never starts anything.

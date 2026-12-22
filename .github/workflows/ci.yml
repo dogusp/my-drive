@@ -278,7 +278,7 @@ jobs:
 
       # Test-only code must never reach a shipped program (ARCHITECTURE §4, §5): crates/onedrive's
       # `test-endpoints` (Microsoft's addresses replaced by a fake server's) and `fuzzing`,
-      # crates/core's `fuzzing`, my-drive-ipc's `test-support` (constructors that trust test
+      # crates/core's and crates/state's `fuzzing`, my-drive-ipc's `test-support` (constructors that trust test
       # folders and buses, and a fake core) and
       # `dev-unchecked-daemon` (the development bypass of the owner check), and the test-bus crate
       # itself. `{f}` is the feature set a build without dev-dependencies resolves, the program's
@@ -286,11 +286,11 @@ jobs:
       # unify the members' dev-dependency features.
       - name: No test-only code in the shipped programs
         run: |
-          for package in my-drived my-drive; do
+          for package in my-drived my-drive my-drive-cli; do
             graph="$(cargo tree --locked --package "$package" --target all --edges no-dev \
               --format '{p} [{f}]' --prefix none | sort -u)"
             printf '%s: %s\n' "$package" "$(printf '%s\n' "$graph" | grep '^my-drive-')"
-            if ! printf '%s\n' "$graph" | grep -q '^my-drive-ipc '; then
+            if ! grep -q '^my-drive-ipc ' <<<"$graph"; then
               echo "::error::$package: my-drive-ipc missing from the tree, the check proves nothing"
               exit 1
             fi

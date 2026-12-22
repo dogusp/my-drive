@@ -30,6 +30,9 @@ The whole workspace builds with `cargo build`; no CMake is needed.
 cargo run -p my-drived         # the daemon, on your session bus
 MY_DRIVE_DEV_UNCHECKED_DAEMON=1 cargo run -p my-drive --features dev-unchecked-daemon
                                # the window, using that daemon (see "The owner check" below)
+MY_DRIVE_DEV_UNCHECKED_DAEMON=1 cargo run -p my-drive-cli --features dev-unchecked-daemon -- accounts
+                               # the command line, the same way; the daemon gives folders only to a
+                               # my-drive-cli in its own folder, as both are in target/debug
 cargo test --workspace         # all tests, no Qt needed for crates/
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
@@ -38,7 +41,7 @@ cargo fmt --all
 The tests pass in release mode too (`cargo test --release --workspace`): distributions build and
 run them that way in their `%check`, so no test, and no feature a test needs, may depend on debug
 assertions. `crates/onedrive`'s test-only features (`test-endpoints`, `fuzzing`),
-`crates/core`'s (`fuzzing`) and `crates/ipc`'s (`test-support`, `dev-unchecked-daemon`) are kept out of the shipped programs by
+`crates/core`'s and `crates/state`'s (`fuzzing`) and `crates/ipc`'s (`test-support`, `dev-unchecked-daemon`) are kept out of the shipped programs by
 CI checks instead (the `deny` job; ARCHITECTURE §4, §5). The one exception is the owner check's
 development bypass, which exists only with debug assertions and its feature together: its test
 runs in debug builds, and its counterpart (the check is never skipped) in release, which the
@@ -153,7 +156,8 @@ python3 -I -m unittest discover -s .github/scripts -p 'test_*.py'
   (its README lists them); the GNOME and KDE containers have no systemd user manager, so their
   windows run with the development build and variable, and one scenario without the variable
   shows the page. Build the programs it runs with
-  `cargo build -p my-drive -p my-drived --features my-drive/dev-unchecked-daemon`.
+  `cargo build -p my-drive -p my-drived --features my-drive/dev-unchecked-daemon` and
+  `cargo build -p my-drive-cli`.
 - To keep the window and its daemon off your session bus, run both inside
   `dbus-run-session -- bash` as for the daemon above. On a private bus there is no Settings
   portal, so the window follows Qt's platform theme for light and dark instead of the portal.

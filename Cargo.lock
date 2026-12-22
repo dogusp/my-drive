@@ -1317,6 +1317,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "my-drive-cli"
+version = "0.1.0-dev"
+dependencies = [
+ "my-drive-ipc",
+ "my-drive-log",
+ "my-drive-test-bus",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "zbus",
+]
+
+[[package]]
 name = "my-drive-core"
 version = "0.1.0-dev"
 dependencies = [
@@ -1334,6 +1349,7 @@ dependencies = [
  "my-drive-log",
  "my-drive-onedrive",
  "my-drive-secrets",
+ "my-drive-state",
  "my-drive-test-bus",
  "proptest",
  "rustix",

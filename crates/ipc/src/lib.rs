@@ -61,8 +61,17 @@
 //! | `SignOut` | method | `(s account, s when_store_unreachable) → s id` | own | `refuse` or `defer` ([`types::WhenStoreUnreachable`]) |
 //! | `CancelSignOut` | method | `(s id) → ()` | own | stop a sign-out while its sign-in is not deleted yet |
 //! | `ReportView` | method | `(s account, s page, b focused) → ()` | own | what the window shows ([`types::Page`]); `account` empty for none |
+//! | `FolderTreeStatus` | method | `(s account) → a{sv}` | any | [`types::FolderTreeStatus`]: how far the folder tree can be trusted, no names |
+//! | `FolderTreeSummary` | method | `(s account) → a{sv}` | own | [`types::FolderTreeSummary`]: folders, files and bytes, and what of them is kept |
+//! | `ListRemoteFolders` | method | `(s account, s folder, s after_name, s after_id, u limit) → a{sv}` | own | [`types::RemoteFolderPage`]: a folder (empty: the top level) and up to 500 of its subfolders, after the one named |
+//! | `FindRemoteFolder` | method | `(s account, as path) → a{sv}` | own | [`types::FoundFolder`]: the folder at a path a person typed |
+//! | `ListUnusableItems` | method | `(s account, s after_id, u limit) → a{sv}` | own | [`types::UnusableItemPage`]: what has no place in the tree, and why |
+//! | `Selection` | method | `(s account) → a{sv}` | own | [`types::Selection`]: the excluded folders' ids |
+//! | `SetSelection` | method | `(s account, as excluded) → ()` | own | replace them, at most 10,000, all or none; stored only, until M5 syncs by them |
+//! | `DismissTreeNotice` | method | `(s account) → ()` | own | the user has seen `FolderTreeStatus`' `notice` |
 //! | `AccountsChanged` | signal, to all | `()` | | the list changed: read `ListAccounts` again |
 //! | `AccountChanged` | signal, to all | `(s account)` | | an account's status, storage or details changed |
+//! | `FolderTreeChanged` | signal, to all | `(s account)` | | the tree, its status or the excluded folders changed; at most about once a second while a drive is listed |
 //! | `SignInProgress` | signal, to the caller only | `(s id, s step, a{sv} data)` | | [`types::SignInStep`] |
 //! | `SignOutProgress` | signal, to the caller only | `(s id, s step, a{sv} data)` | | [`types::SignOutStep`] |
 //!
@@ -72,8 +81,8 @@
 //! digits ([`types::is_id`]); an operation id belongs to the connection that got it.
 //!
 //! The daemon's errors ([`DaemonError`]): `NotAllowed`, `UnknownAccount`, `UnknownSignIn`,
-//! `UnknownSignOut`, `InvalidArgument`, `Busy`, `TooManyAccounts`, `TooManySignIns`, `Failed`,
-//! all under [`ERROR_PREFIX`].
+//! `UnknownSignOut`, `InvalidArgument`, `Busy`, `TooManyAccounts`, `TooManySignIns`,
+//! `UnknownFolder`, `TreeNotReady`, `Failed`, all under [`ERROR_PREFIX`].
 //!
 //! The interface carries names, states and progress, never tokens, pre-authenticated URLs or
 //! file contents. Every argument a method receives is untrusted input: ids are checked for their

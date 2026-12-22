@@ -16,10 +16,11 @@ use my_drive_ipc::{
     types::{
         AccountDetails, AccountKind, AccountProblem, AccountState, AccountStatus, AccountStorage,
         AccountSummary, PROVIDER_ONEDRIVE, Page, StatusReason, StorageError, StorageLevel,
+        TreeProblem,
     },
 };
 use my_drive_log::chain;
-use my_drive_onedrive::{AccountKind as ProviderKind, CancelHandle};
+use my_drive_onedrive::{AccountIdentity, AccountKind as ProviderKind, CancelHandle, Session};
 use my_drive_secrets::StoreWatch;
 use tokio::{
     sync::{Notify, mpsc, watch},
@@ -34,9 +35,11 @@ use crate::{
     errors,
     file::{
         self, AccountFile, AccountRecord, FileError, LeftPrompts, Pending, QueuedDeletion, Stored,
+        TreeNoticeRecord,
     },
     status::{self, Facts, StoreBlock},
-    waiting::{Before, UserActions},
+    tree::AccountTree,
+    waiting::{Before, UserActions, backoff},
 };
 
 /// One account in this run.
@@ -71,6 +74,9 @@ pub(crate) struct Live {
     pub(crate) signing_out: bool,
     /// Its task, while it runs.
     pub(crate) runtime: Option<Runtime>,
+    /// Its folder tree. One for as long as the account exists: the state database can be open
+    /// only once.
+    pub(crate) tree: Arc<AccountTree>,
 }
 
 /// The handles of an account's task.
@@ -78,8 +84,24 @@ pub(crate) struct Live {
 pub(crate) struct Runtime {
     /// Wakes the task for a check now.
     pub(crate) wake: Arc<Notify>,
-    /// Stops the task and its writer of rotated sign-ins.
+    /// Wakes the change feed for a look now.
+    pub(crate) feed_wake: Arc<Notify>,
+    /// The session the change feed may use: there once its identity check passed, gone when the
+    /// task gives it up.
+    pub(crate) session: Arc<watch::Sender<Option<Session>>>,
+    /// Stops the task, its writer of rotated sign-ins and the change feed.
     pub(crate) stop: Cancel,
+}
+
+impl Runtime {
+    pub(crate) fn new() -> Self {
+        Self {
+            wake: Arc::default(),
+            feed_wake: Arc::default(),
+            session: Arc::new(watch::Sender::new(None)),
+            stop: Cancel::new(),
+        }
+    }
 }
 
 impl Live {
@@ -97,6 +119,7 @@ impl Live {
             last_error: None,
             signing_out: false,
             runtime: None,
+            tree: Arc::default(),
         }
     }
 
@@ -217,12 +240,31 @@ impl Live {
             && self.retry_at.is_none_or(|at| now >= at)
     }
 
-    /// Wakes the account's task for a check, when it has one.
-    pub(crate) fn wake(&mut self, now: Instant) {
+    /// Wakes the account's task for a check, when it has one; with `changes`, its change feed too,
+    /// which ends a rest of the feed: only for what the user asked for.
+    pub(crate) fn wake(&mut self, now: Instant, changes: bool) {
         if let Some(runtime) = &self.runtime {
             self.last_wake = Some(now);
             runtime.wake.notify_one();
+            if changes {
+                runtime.feed_wake.notify_one();
+            }
         }
+    }
+
+    /// Takes the account's identity as Microsoft gives it now; whether it has another drive.
+    pub(crate) fn set_identity(&mut self, identity: AccountIdentity) -> bool {
+        let old = self.record.identity.drive_id().to_owned();
+        let moved = identity.drive_id() != old;
+        self.record.identity = identity;
+        if moved {
+            let new = self.record.identity.drive_id();
+            let replaced = &mut self.record.replaced_drives;
+            replaced.retain(|drive| drive != new && *drive != old);
+            replaced.push(old);
+            self.tree.drive_changed();
+        }
+        moved
     }
 
     pub(crate) fn details(&self) -> AccountDetails {
@@ -277,6 +319,11 @@ pub(crate) struct View {
 pub(crate) struct State {
     pub(crate) accounts: Vec<Live>,
     pub(crate) pending_deletions: Vec<QueuedDeletion>,
+    /// The removed accounts whose state databases are still to delete.
+    pub(crate) pending_databases: Vec<String>,
+    /// Those of them the worker may delete now: the removal is in the account file, so no failed
+    /// write brings the account back, and the database is closed.
+    pub(crate) deletable_databases: Vec<String>,
     pub(crate) sign_ins: HashMap<String, SignInOp>,
     pub(crate) sign_outs: HashMap<String, SignOutOp>,
     pub(crate) views: HashMap<OwnedUniqueName, View>,
@@ -331,6 +378,8 @@ pub(crate) struct Shared {
     pub(crate) stop: Cancel,
     /// Wakes the worker that deletes queued sign-ins.
     pub(crate) deletions: Notify,
+    /// Wakes the worker that deletes the state databases of removed accounts.
+    pub(crate) databases: Notify,
     /// The changes of the password store; `None` when it cannot be watched.
     store_watch: Option<StoreWatch>,
     /// Whether an `UnlockKeyring` runs.
@@ -364,6 +413,10 @@ struct Seen {
     problem: AccountProblem,
 }
 
+/// What the account itself says about its folder tree: why it cannot be read, and what happened
+/// to its state database.
+type SeenOfTree = (Option<TreeProblem>, Option<TreeNoticeRecord>);
+
 impl Seen {
     fn of(live: &Live) -> Option<Self> {
         live.visible().then(|| Self {
@@ -390,12 +443,15 @@ impl Shared {
             state: Mutex::new(State {
                 accounts: stored.accounts.into_iter().map(Live::new).collect(),
                 pending_deletions: stored.pending_key_deletions,
+                deletable_databases: stored.pending_database_deletions.clone(),
+                pending_databases: stored.pending_database_deletions,
                 ..State::default()
             }),
             file_turn: Arc::default(),
             events,
             stop: Cancel::new(),
             deletions: Notify::new(),
+            databases: Notify::new(),
             store_watch,
             unlocking: std::sync::atomic::AtomicBool::new(false),
             renames: tokio::sync::Mutex::new(()),
@@ -419,14 +475,21 @@ impl Shared {
     /// Changes account `id` with `f` and sends the events the change needs; `None` when the
     /// account does not exist.
     pub(crate) fn update<T>(&self, id: &str, f: impl FnOnce(&mut Live) -> T) -> Option<T> {
-        let (result, before, after) = {
+        let of_tree = |live: &Live| -> Option<SeenOfTree> {
+            live.visible()
+                .then(|| (live.tree_blocked(), live.record.tree_notice))
+        };
+        let (result, before, after, tree_changed) = {
             let mut state = self.lock();
             let live = state.live_mut(id)?;
-            let before = Seen::of(live);
+            let (before, tree) = (Seen::of(live), of_tree(live));
             let result = f(live);
-            (result, before, Seen::of(live))
+            (result, before, Seen::of(live), of_tree(live) != tree)
         };
         self.announce(id, before.as_ref(), after.as_ref());
+        if tree_changed {
+            self.emit(Event::FolderTreeChanged(id.to_owned()));
+        }
         Some(result)
     }
 
@@ -529,6 +592,7 @@ impl Shared {
                 .map(|live| live.record.clone())
                 .collect(),
             pending_key_deletions: state.pending_deletions.clone(),
+            pending_database_deletions: state.pending_databases.clone(),
         });
         let file = self.file.clone();
         // The turn goes with the write: should the caller be cancelled, a later write, which holds
@@ -553,6 +617,26 @@ impl Shared {
         if let Err(error) = self.persist().await {
             warn!(error = %chain(&error), "cannot write the account file");
         }
+    }
+
+    /// [`Shared::persist`], tried again until it succeeds: for a change without which the file's
+    /// rules would do harm at the next start. One last time when the daemon stops.
+    pub(crate) fn persist_until_written(self: &Arc<Self>) {
+        let shared = Arc::clone(self);
+        self.spawn(async move {
+            let mut failures = 0_u32;
+            while let Err(error) = shared.persist().await {
+                warn!(error = %chain(&error), "cannot write the account file; trying again");
+                if shared.stop.is_cancelled() {
+                    return;
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(backoff(&shared, failures)) => {}
+                    () = shared.stop.cancelled() => {}
+                }
+                failures = failures.saturating_add(1);
+            }
+        });
     }
 
     /// Removes the account files set aside too long ago.

@@ -173,6 +173,54 @@ pub enum QuotaAnswer {
     Figures { used: u64, total: u64 },
     /// `429` with `Retry-After` in seconds.
     Throttled(u64),
+    /// This status.
+    Status(u16),
+}
+
+/// How Graph answers one request for a drive's changes.
+#[derive(Debug, Clone)]
+pub enum DeltaReply {
+    /// A page with these items; more follow under this token.
+    Next(Vec<Value>, &'static str),
+    /// The sequence's last page; the changes after it are under this token.
+    Last(Vec<Value>, &'static str),
+    /// `410 Gone` with this resync code.
+    Resync(&'static str),
+    /// This status, with a code of Graph's.
+    Status(u16),
+    /// `429` with `Retry-After` in seconds.
+    Throttled(u64),
+    /// `200` with something that is no page.
+    Garbage,
+    /// The answer after this long.
+    After(Duration, Box<DeltaReply>),
+}
+
+/// The top folder of a drive, as Graph lists it.
+pub fn root() -> Value {
+    json!({ "id": "ROOT", "name": "root", "root": {}, "folder": { "childCount": 1 }, "size": 0 })
+}
+
+/// A folder.
+pub fn folder(id: &str, parent: &str, name: &str) -> Value {
+    json!({
+        "id": id, "name": name, "folder": { "childCount": 0 }, "size": 0,
+        "parentReference": { "id": parent },
+    })
+}
+
+/// A file of `size` bytes.
+pub fn file(id: &str, parent: &str, name: &str, size: u64) -> Value {
+    json!({
+        "id": id, "name": name, "size": size,
+        "file": { "hashes": { "quickXorHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAA=" } },
+        "parentReference": { "id": parent },
+    })
+}
+
+/// A deleted item.
+pub fn deleted(id: &str, parent: &str) -> Value {
+    json!({ "id": id, "deleted": {}, "folder": {}, "parentReference": { "id": parent } })
 }
 
 /// What the fake Microsoft does and saw.
@@ -199,6 +247,22 @@ pub struct Script {
     pub identity_delay: Duration,
     /// How the quota is answered.
     pub quota: QuotaAnswer,
+    /// How requests for a drive's changes are answered, by the token they carry (empty for the
+    /// whole drive). Without an entry: an empty drive, and no changes.
+    pub delta: HashMap<&'static str, DeltaReply>,
+    /// The requests for changes: the drive and the token.
+    pub delta_requests: Vec<(String, String)>,
+    /// When each of them came.
+    pub delta_times: Vec<Instant>,
+    /// How requests for one item are answered, by its id in upper case. Without an entry: it is not
+    /// there.
+    pub items: HashMap<String, ItemReply>,
+    /// The ids asked for, once for each request.
+    pub item_requests: Vec<String>,
+    /// When each of them came.
+    pub item_times: Vec<Instant>,
+    /// The fake server's own address, which its links must carry.
+    server: String,
     issued: u32,
     access: HashMap<String, Account>,
     refresh_tokens: HashMap<String, Account>,
@@ -226,6 +290,13 @@ impl Default for Script {
                 used: 110_514_176,
                 total: 5_368_709_120,
             },
+            delta: HashMap::new(),
+            delta_requests: Vec::new(),
+            delta_times: Vec::new(),
+            items: HashMap::new(),
+            item_requests: Vec::new(),
+            item_times: Vec::new(),
+            server: String::new(),
             issued: 0,
             access: HashMap::new(),
             refresh_tokens: HashMap::new(),
@@ -454,11 +525,51 @@ impl Script {
                 200,
                 &json!({ "value": [ { "id": WORK_TENANT, "displayName": "Contoso Test" } ] }),
             ),
-            _ => answer(
-                404,
-                &json!({ "error": { "code": "itemNotFound", "message": "no such path" } }),
-            ),
+            path => match path
+                .strip_prefix("/v1.0/drives/")
+                .and_then(|path| path.strip_suffix("/root/delta"))
+            {
+                Some(drive) => {
+                    let drive = drive.to_owned();
+                    self.delta(&drive, &request.url)
+                }
+                None if path.ends_with("/root") => answer(200, &root()),
+                None => match path.split_once("/items/") {
+                    Some((_, id)) => self.item(id),
+                    None => not_there(),
+                },
+            },
         }
+    }
+
+    /// `/drives/{id}/items/{id}`.
+    fn item(&mut self, id: &str) -> ResponseTemplate {
+        self.item_requests.push(id.to_owned());
+        self.item_times.push(Instant::now());
+        match self.items.get(&id.to_uppercase()) {
+            None => not_there(),
+            Some(reply) => reply.answer(),
+        }
+    }
+
+    /// `/drives/{id}/root/delta`.
+    fn delta(&mut self, drive: &str, url: &url::Url) -> ResponseTemplate {
+        let token = url
+            .query_pairs()
+            .find(|(key, _)| key == "token")
+            .map(|(_, value)| value.into_owned())
+            .unwrap_or_default();
+        let url = &url::Url::parse(&format!("{}{}", self.server, url.path())).unwrap();
+        self.delta_requests.push((drive.to_owned(), token.clone()));
+        self.delta_times.push(Instant::now());
+        let reply = match self.delta.get(token.as_str()) {
+            Some(reply) => reply.clone(),
+            None if token.is_empty() => DeltaReply::Last(vec![root()], "no-changes"),
+            None => {
+                return page(url, &[], "@odata.deltaLink", &token);
+            }
+        };
+        reply.answer(url)
     }
 
     /// `/me/drive?$select=quota`.
@@ -480,6 +591,84 @@ impl Script {
                 &json!({ "error": { "code": "activityLimitReached", "message": "The request has been throttled" } }),
             )
             .insert_header("Retry-After", seconds.to_string().as_str()),
+            QuotaAnswer::Status(status) => answer(
+                status,
+                &json!({ "error": { "code": "generalException", "message": "the test says so" } }),
+            ),
+        }
+    }
+}
+
+fn not_there() -> ResponseTemplate {
+    answer(
+        404,
+        &json!({ "error": { "code": "itemNotFound", "message": "no such path" } }),
+    )
+}
+
+/// How the fake Graph answers a request for one item.
+#[derive(Debug, Clone)]
+pub enum ItemReply {
+    /// The item.
+    Is(Value),
+    /// This status, with the code `generalException`.
+    Status(u16),
+    /// Too many requests; again after these seconds.
+    Throttled(u64),
+    /// The other answer, after this long.
+    After(Duration, Box<ItemReply>),
+}
+
+impl ItemReply {
+    fn answer(&self) -> ResponseTemplate {
+        match self {
+            Self::Is(item) => answer(200, item),
+            Self::Status(status) => answer(
+                *status,
+                &json!({ "error": { "code": "generalException", "message": "the test says so" } }),
+            ),
+            Self::Throttled(seconds) => answer(
+                429,
+                &json!({ "error": { "code": "activityLimitReached", "message": "the test says so" } }),
+            )
+            .insert_header("Retry-After", seconds.to_string().as_str()),
+            Self::After(delay, reply) => reply.answer().set_delay(*delay),
+        }
+    }
+}
+
+/// A page of changes whose link carries `token`.
+fn page(url: &url::Url, items: &[Value], link: &str, token: &str) -> ResponseTemplate {
+    let mut next = url.clone();
+    next.query_pairs_mut().clear().append_pair("token", token);
+    answer(200, &json!({ "value": items, link: next.as_str() }))
+}
+
+impl DeltaReply {
+    fn answer(&self, url: &url::Url) -> ResponseTemplate {
+        let error = |status: u16, code: &str| {
+            answer(
+                status,
+                &json!({ "error": { "code": code, "message": "the test says so" } }),
+            )
+        };
+        match self {
+            Self::Next(items, token) => page(url, items, "@odata.nextLink", token),
+            Self::Last(items, token) => page(url, items, "@odata.deltaLink", token),
+            Self::Resync(code) => answer(
+                410,
+                &json!({ "error": {
+                    "code": "resyncRequired",
+                    "message": "Resync required.",
+                    "innerError": { "code": code },
+                } }),
+            ),
+            Self::Status(404) => error(404, "itemNotFound"),
+            Self::Status(status) => error(*status, "generalException"),
+            Self::Throttled(seconds) => error(429, "activityLimitReached")
+                .insert_header("Retry-After", seconds.to_string().as_str()),
+            Self::Garbage => answer(200, &json!({ "value": "nothing" })),
+            Self::After(delay, reply) => reply.answer(url).set_delay(*delay),
         }
     }
 }
@@ -498,7 +687,10 @@ impl FakeMicrosoft {
             PERSONAL_ACCOUNTS_TENANT_TEXT
         );
         let server = MockServer::start().await;
-        let script = Arc::new(Mutex::new(Script::default()));
+        let script = Arc::new(Mutex::new(Script {
+            server: server.uri(),
+            ..Script::default()
+        }));
         Mock::given(any())
             .respond_with(Responder(Arc::clone(&script)))
             .mount(&server)
@@ -634,6 +826,8 @@ pub fn fast_timing() -> Timing {
         retry_min: Duration::from_millis(50),
         retry_max: Duration::from_millis(400),
         throttled: Duration::from_millis(200),
+        rest_gap: Duration::from_millis(300),
+        tree_signal_gap: Duration::from_millis(50),
         ..Timing::default()
     }
 }
@@ -910,4 +1104,36 @@ fn scan(folder: &Path, text: &[u8]) -> std::io::Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// A link in place of the state folder until this is dropped: every write of the account file is
+/// refused, as the daemon follows none. The open databases go on. Both changes are one step for
+/// the daemon, which makes a state folder that is not there.
+pub struct Unwritable {
+    folder: PathBuf,
+    /// Where the state folder is meanwhile.
+    pub moved: PathBuf,
+}
+
+impl Unwritable {
+    pub fn new(world: &World) -> Self {
+        let folder = world.state_folder();
+        let moved = folder.with_file_name("moved");
+        std::os::unix::fs::symlink(&moved, &moved).unwrap();
+        exchange(&folder, &moved);
+        Self { folder, moved }
+    }
+}
+
+impl Drop for Unwritable {
+    fn drop(&mut self) {
+        exchange(&self.folder, &self.moved);
+        std::fs::remove_file(&self.moved).unwrap();
+    }
+}
+
+/// What the two names stand for changes places, in one step.
+fn exchange(one: &Path, other: &Path) {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, one, CWD, other, RenameFlags::EXCHANGE).unwrap();
 }

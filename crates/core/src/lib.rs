@@ -15,22 +15,30 @@
 //! - One task per sign-in (`signin`) and per sign-out (`signout`), bound to the bus connection
 //!   that started it: only that connection sees its progress, may cancel it, or read its
 //!   address; it is cancelled when that connection leaves the bus.
-//! - One worker for the deletion queue (`deletions`).
+//! - One change feed per account (`feed`), beside its task: reads the drive's changes into the
+//!   account's state database (`tree`), once the task's identity check passed.
+//! - One worker for the sign-ins to delete (`deletions`) and one for the state databases of
+//!   removed accounts (`databases`).
 
 mod account;
 mod cancel;
+mod databases;
 mod deletions;
 mod details;
 mod env;
 mod errors;
+mod feed;
 mod file;
+mod folders;
 mod ids;
 mod names;
+mod remote;
 mod saving;
 mod shared;
 mod signin;
 mod signout;
 mod status;
+mod tree;
 mod waiting;
 
 use std::{sync::Arc, time::Duration};
@@ -39,8 +47,9 @@ use my_drive_ipc::{
     Backend, BoxFuture, DaemonError, Event,
     types::{
         AccountDetails, AccountProblem, AccountStatus, AccountStorage, AccountSummary,
-        PROVIDER_ONEDRIVE, Page, RenameResult, SecretStoreAvailability, SecretStoreState,
-        WhenStoreUnreachable,
+        FolderTreeStatus, FolderTreeSummary, FoundFolder, PROVIDER_ONEDRIVE, Page,
+        RemoteFolderPage, RenameResult, SecretStoreAvailability, SecretStoreState, Selection,
+        UnusableItemPage, WhenStoreUnreachable,
     },
 };
 use my_drive_onedrive::ClientId;
@@ -232,6 +241,7 @@ impl Core {
         }
         shared.spawn(remove_old_copies(Arc::clone(&shared)));
         shared.spawn(deletions::run(Arc::clone(&shared)));
+        shared.spawn(databases::run(Arc::clone(&shared)));
         for id in &ids {
             account::start(&shared, id, None);
         }
@@ -290,7 +300,7 @@ impl Core {
         };
         let shared = running.shared;
         shared.stop.cancel();
-        shared.with(|state| {
+        let trees: Vec<_> = shared.with(|state| {
             for op in state.sign_ins.values() {
                 op.cancel();
             }
@@ -302,8 +312,21 @@ impl Core {
                     runtime.stop.cancel();
                 }
             }
+            let trees = state.accounts.iter();
+            trees.map(|live| Arc::clone(&live.tree)).collect()
         });
+        let started = std::time::Instant::now();
         shared.join(SHUTDOWN_LIMIT).await;
+        // What is committed is safe without it: closing only tidies SQLite's log away.
+        let close = async {
+            for tree in trees {
+                tree.close(tree::Closed::Stopping).await;
+            }
+        };
+        let left = SHUTDOWN_LIMIT.saturating_sub(started.elapsed());
+        if tokio::time::timeout(left, close).await.is_err() {
+            warn!("the state databases were not closed in time; nothing of them is lost");
+        }
     }
 }
 
@@ -325,7 +348,7 @@ struct Running {
     shared: Arc<Shared>,
 }
 
-fn unknown_account() -> DaemonError {
+pub(crate) fn unknown_account() -> DaemonError {
     DaemonError::UnknownAccount("no account has this id".to_owned())
 }
 
@@ -378,7 +401,7 @@ impl Running {
                 .filter(|live| live.visible())
                 .ok_or_else(unknown_account)?;
             if live.may_check(now, gap) {
-                live.wake(now);
+                live.wake(now, true);
             } else {
                 debug!(account = %account, "CheckNow ignored: a check runs or just ran, or Microsoft asked to wait");
             }
@@ -699,7 +722,7 @@ impl Running {
                 // The same gate as `CheckNow`: showing the account again and again, or a
                 // figure that stays old because every check fails, asks no more often.
                 if old && live.block.is_none() && live.may_check(now, timing.check_now_gap) {
-                    live.wake(now);
+                    live.wake(now, false);
                 }
             }
             Ok(())
@@ -856,5 +879,72 @@ impl Backend for Core {
                 .await?
                 .report_view(caller, account, page, focused)
         })
+    }
+
+    fn folder_tree_status(
+        &self,
+        account: String,
+    ) -> BoxFuture<'_, Result<FolderTreeStatus, DaemonError>> {
+        Box::pin(async move { self.ready().await?.folder_tree_status(&account) })
+    }
+
+    fn folder_tree_summary(
+        &self,
+        account: String,
+    ) -> BoxFuture<'_, Result<FolderTreeSummary, DaemonError>> {
+        Box::pin(async move { self.ready().await?.folder_tree_summary(&account).await })
+    }
+
+    fn list_remote_folders(
+        &self,
+        account: String,
+        folder: Option<String>,
+        after: Option<(String, String)>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<RemoteFolderPage, DaemonError>> {
+        Box::pin(async move {
+            let running = self.ready().await?;
+            running
+                .list_remote_folders(&account, folder.as_deref(), after, limit)
+                .await
+        })
+    }
+
+    fn find_remote_folder(
+        &self,
+        account: String,
+        path: Vec<String>,
+    ) -> BoxFuture<'_, Result<FoundFolder, DaemonError>> {
+        Box::pin(async move { self.ready().await?.find_remote_folder(&account, path).await })
+    }
+
+    fn list_unusable_items(
+        &self,
+        account: String,
+        after: Option<String>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<UnusableItemPage, DaemonError>> {
+        Box::pin(async move {
+            let running = self.ready().await?;
+            running
+                .list_unusable_items(&account, after.as_deref(), limit)
+                .await
+        })
+    }
+
+    fn selection(&self, account: String) -> BoxFuture<'_, Result<Selection, DaemonError>> {
+        Box::pin(async move { self.ready().await?.selection(&account).await })
+    }
+
+    fn set_selection(
+        &self,
+        account: String,
+        excluded: Vec<String>,
+    ) -> BoxFuture<'_, Result<(), DaemonError>> {
+        Box::pin(async move { self.ready().await?.set_selection(&account, &excluded).await })
+    }
+
+    fn dismiss_tree_notice(&self, account: String) -> BoxFuture<'_, Result<(), DaemonError>> {
+        Box::pin(async move { self.ready().await?.dismiss_tree_notice(&account).await })
     }
 }
