@@ -447,6 +447,14 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
     in the file, and nothing of them is used or stored; the same person with a new drive is
     taken, and logged (no folder exists in M1); then the storage (DESIGN §5.5: at start, every 30
     minutes, after a sign-in, when the window starts showing the account and the figure is older
+- **The tray's menu takes any caller, Quit included** (2026-12-22). The menu is drawn by the
+  desktop's panel, any program that speaks the tray's protocol, so there is no executable to check,
+  and which program owns the watcher's name says nothing: it is not always the one that draws. What
+  another program gains is little: it can open the window or a sync folder, pause, resume and quit,
+  the last of which any unsandboxed program of the user can do with a signal. None of them signs
+  out, deletes, or tells anything about files, and the user sees that my-drive stopped. The tray is
+  on a bus connection of its own (§8), which serves nothing else; the daemon's own `Quit` stays
+  for the window and the CLI only.
     than five minutes, and on `CheckNow`). Every answer that stops the session (the session's own
     rule: `sign_in_again`, another account, admin consent, a policy, a missing permission, any
     other OAuth client error to a refresh) signs the account out with its reason, kept in the
@@ -1332,10 +1340,10 @@ Everything goes through freedesktop standards, and through the portal when runni
 | Start at login | the systemd user unit `my-drived.service`, enabled from the settings | Background portal |
 | Notifications | `org.freedesktop.Notifications` | Notification portal |
 | Metered network | NetworkManager | Network Monitor portal |
-| Sleep | logind: an inhibitor while a transfer must finish, `PrepareForSleep` to know about resume | Inhibit portal; logind on the system bus for resume |
+| Sleep | logind on the system bus: `PrepareForSleep`, and a delay inhibitor while transfers run | the same (`--system-talk-name=org.freedesktop.login1`) |
 | Tray icon | StatusNotifierItem, registered under the daemon's unique bus name | the same (`--talk-name=org.kde.StatusNotifierWatcher`) |
 | Light/dark | the Settings portal (`color-scheme`) | the same |
-| Open a file, show it in its folder | the OpenURI portal's `OpenFile` / `OpenDirectory`, passing an fd opened inside the sync root | the same |
+| Open a folder, show a file in its folder | the OpenURI portal's `OpenFile` / `OpenDirectory`, passing an fd opened inside the sync root; without a portal `org.freedesktop.FileManager1` | the portal only |
 
 - **Trash directories on other mounts** follow the Trash spec strictly: `$topdir/.Trash` only if it
   is a real directory with the sticky bit and not a symbolic link; `$topdir/.Trash-$uid` only if
@@ -1550,7 +1558,7 @@ Everything goes through freedesktop standards, and through the portal when runni
 | `--filesystem=home` | sync folders are picked anywhere in home, and portal document paths cannot be watched with inotify; a folder outside home needs `flatpak override`, and the app says so. Write access to home also reaches autostart and shell start-up files: the sync root rules (§6) keep remote content out of them |
 | `--talk-name=org.freedesktop.secrets` | the refresh token in the user's Secret Service (§8) |
 | `--talk-name=org.kde.StatusNotifierWatcher` | the tray icon; the item registers under its unique bus name, so no wildcard `--own-name` |
-| `--system-talk-name=org.freedesktop.login1` | `PrepareForSleep`, to scan after resume |
+| `--system-talk-name=org.freedesktop.login1` | `PrepareForSleep`, to scan after resume, and the delay inhibitor that lets transfers pause first (§8) |
 
 Notifications, background running, trash, metered network and the light/dark preference go through
 portals and need no permission. Flathub's linter is run on this list before the first submission.
@@ -1675,3 +1683,55 @@ A notification when something needs the user; silence otherwise.
   finds errors.
 - The state database is created 0600 in a 0700 folder under `$XDG_STATE_HOME` (§6, "The state
   database"); the cache 0700.
+- **The background services** (`crates/desktop`, decided 2026-12-22 with M6). Rules they share:
+  - **A missing service is a state, not a failure** (`Unavailable`: missing, not answering, refused,
+    nonsense, bus closed). Each service is followed by the owner of its name, so one that comes late
+    or starts again is used without restarting my-drive. A missing service is waited for, not
+    polled. One that is there and fails is asked again, after 5 seconds doubling to 5 minutes, also
+    when it says that it lacks the object or the method: it may still be starting. The one
+    exception is the network portal in the Flatpak, which the bus starts when it is called: it is
+    asked again on the same schedule while it is missing.
+  - **Every call ends** (10 or 20 seconds), and every signal is checked for its sender: it counts
+    only from the present owner of the name, since any program may send a signal straight to us.
+    Signals are read by tasks that never wait and drop what does not fit, because zbus stops the
+    whole connection for one full queue. Dropping a service's handle ends it.
+  - **Notifications**: one task speaks to the server, so replacing and withdrawing keep their order.
+    The numbers of a server that quit are thrown away (they could name another program's
+    notification) and nothing is shown again by itself: the user may have closed it. The portal
+    keeps our own keys, so those stay valid. At most 64 are kept on the screen; the oldest goes.
+    The daemon withdraws all before it quits, because nothing would answer their buttons.
+  - **The tray has a bus connection of its own**: the standard has no way to take an icon back but
+    to leave the bus, and this lets the setting turn it off while the daemon runs. Menu numbers are
+    never used twice, so a click that crosses a change does what the user saw, or nothing. The
+    standard has no bold text, so the menu's header is two lines that cannot be pressed. At most 20
+    folders are listed, then "More folders in my-drive…". Changes are announced at most four times
+    a second. The icon is never `Passive`, which trays hide.
+  - **Tray icons** are symbolic SVGs (`crates/desktop/icons`), named after the application id so
+    that Flatpak exports them; the packages install them in `hicolor/symbolic/apps`. The desktop
+    colours them to match its panel. The same shapes go along as grey pixels for a tray that does
+    not find the names.
+  - **Metered network**: `NetworkManager`'s guess that a network is metered (a phone's hotspot)
+    counts. A system without `NetworkManager` is "unknown": my-drive tries its transfers.
+  - **Sleep**: logind in the Flatpak too, not the Inhibit portal, which can only keep the computer
+    awake, and my-drive never does that. The inhibitor is of the kind that delays, held only while
+    the engine holds a `SleepHold`; the daemon has 4 seconds to pause its transfers (logind's own
+    limit is 5 by default).
+  - **Start at login**: `EnableUnitFiles` and `DisableUnitFiles` on `my-drived.service`, read back
+    afterwards, never forced; a masked unit and one enabled for all users are told apart. The
+    running daemon is not touched. A unit enabled only until the next start of the computer
+    (`enabled-runtime`) counts as off. The Background portal tells no state, so the daemon stores
+    what it last granted. **The portal cannot take back its question**: `Close` waits for the same
+    lock as the open dialog (xdg-desktop-portal 1.22), so the user's "Allow" counts however late it
+    comes. After 5 minutes the setting says that nobody answered, and my-drive keeps listening until
+    the answer comes or the portal quits (`Autostart::granted`). When the user took away the
+    permission to run in the background, the portal refuses to turn it off as well and leaves its
+    entry, so the stored state stays on and the setting says so. A system without a systemd
+    user manager has no start at login yet.
+  - **Folders and files**: only folders are opened; a file is shown in its folder, never opened,
+    because opening could run it. The portal refuses a descriptor of `O_PATH` with `O_NOFOLLOW`
+    and, from the Flatpak, any that could write, so what the engine opened is opened again for
+    reading only, through the descriptor, and compared by device and inode. For a link, a pipe, a
+    device or an unreadable file, the folder it is in is opened.
+  - **No battery saver**: DESIGN asks for none.
+  - **Tests** run fakes of every service on private buses (`crates/desktop/tests`): restarts, late
+    and missing services, silence, wrong types, strangers' signals, floods.

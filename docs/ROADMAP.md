@@ -205,6 +205,13 @@ changed, once"). They are closed together before the first release.
   The account then shows as signed out; signing in again repairs it.
 - **A stall seen once** (2026-12-22): a window took over 30 s to start in one of 20 loaded test runs
   and never again in thousands. The cause is unknown; the test now records the threads' state.
+- **Autostart asked, then the daemon quit** (2026-12-22): a later "Allow" is not learned, so the stored
+  value says off while the autostart entry exists. When the daemon is wired: store "asked, not
+  answered" and don't show it as a certain "off" (`crates/desktop/src/autostart.rs`).
+- **A portal replaced during a call** (2026-12-22): the answer is waited for until the limit, since the
+  successor never gives it; answer `TimedOut` when the owner changed (`portal.rs`).
+- **Back-off of the tray and the network** (2026-12-22) is not reset for a new owner of the name, so its
+  second try can take up to 5 minutes (`tray/mod.rs`, `network.rs`).
 
 ## Things the owner has to do by hand
 

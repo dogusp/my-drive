@@ -33,16 +33,17 @@
 use std::{
     ffi::OsString,
     fmt,
-    num::NonZeroUsize,
     path::{Path, PathBuf},
     pin::pin,
     process::Stdio,
     time::Duration,
 };
 
-use futures_util::StreamExt;
-use zbus::{
-    Connection, MessageStream, OwnedObjectPath, OwnedVariant, Variant, message::Type as MessageType,
+use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
+
+use crate::{
+    bus::error_name,
+    portal::{Options, Portal, PortalFailure, PortalOutcome, random_hex},
 };
 
 /// The only host a sign-in address may point to: Microsoft's identity platform.
@@ -52,10 +53,7 @@ pub const SIGN_IN_HOST: &str = "login.microsoftonline.com";
 /// hundred bytes; browsers and portals handle far more, but nothing of ours needs it.
 pub const SIGN_IN_ADDRESS_MAX: usize = 8192;
 
-const PORTAL_NAME: &str = "org.freedesktop.portal.Desktop";
-const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const OPEN_URI_INTERFACE: &str = "org.freedesktop.portal.OpenURI";
-const REQUEST_INTERFACE: &str = "org.freedesktop.portal.Request";
 const SYSTEMD_NAME: &str = "org.freedesktop.systemd1";
 const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
 const MANAGER_INTERFACE: &str = "org.freedesktop.systemd1.Manager";
@@ -264,28 +262,6 @@ pub enum NotOpened {
     },
 }
 
-/// Why the OpenURI portal did not open the address.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum PortalFailure {
-    /// No portal answers on the bus, or the one there has no OpenURI.
-    #[error("no OpenURI portal is available")]
-    Absent(#[source] Box<zbus::Error>),
-    /// The portal refused the request with an error.
-    #[error("the OpenURI portal refused the request")]
-    Refused(#[source] Box<zbus::Error>),
-    /// The portal tried and failed (its response code 2, or another it does not define).
-    #[error("the OpenURI portal could not open the address (response {0})")]
-    Failed(u32),
-    /// The portal did not return from the call within the call timeout: it never got as far as
-    /// showing anything.
-    #[error("the OpenURI portal did not answer the call")]
-    NotAnswered,
-    /// The request could not be sent or followed (our bus connection failed).
-    #[error("the request to the OpenURI portal failed")]
-    Bus(#[source] Box<zbus::Error>),
-}
-
 /// Why `xdg-open` did not open the address.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -448,88 +424,18 @@ impl Browser {
     }
 
     async fn open_with_portal(&self, address: &SignInAddress) -> Result<(), PortalOutcome> {
-        let token = random_hex().map_err(|()| {
-            PortalOutcome::Failed(PortalFailure::Bus(Box::new(zbus::Error::Failure(
-                "the system's random number generator failed".to_owned(),
-            ))))
-        })?;
-        let token = format!("my_drive_{token}");
-        let bus_error = |error| PortalOutcome::Failed(PortalFailure::Bus(Box::new(error)));
-        // Subscribe before asking, so the response cannot come first (the portal's own
-        // documentation for `handle_token`). The subscription is not tied to a path: a portal
-        // older than `handle_token` (before version 0.9) picks its own, and may respond before
-        // its reply has been read. Responses are taken only from the portal that answered the
-        // call, and only on the path it returned.
-        let mut responses = self.responses().await.map_err(bus_error)?;
-        let options = std::collections::HashMap::from([
-            ("handle_token", Variant::from(token.as_str())),
-            ("ask", Variant::from(false)),
-        ]);
-        let arguments = ("", address.as_str(), options);
-        let call = self.connection.call_method(
-            Some(PORTAL_NAME),
-            PORTAL_PATH,
-            Some(OPEN_URI_INTERFACE),
-            "OpenURI",
-            &arguments,
-        );
-        let reply = match tokio::time::timeout(self.call_timeout, call).await {
-            Ok(Ok(reply)) => reply,
-            // The portal quit, or the bus gave up, while it held the request: a chooser may
-            // have been shown.
-            Ok(Err(error)) if error_name(&error).as_deref() == Some(NO_REPLY) => {
-                return Err(PortalOutcome::TimedOut);
-            }
-            Ok(Err(error)) => return Err(PortalOutcome::Failed(portal_call_failure(error))),
-            Err(_) => return Err(PortalOutcome::Failed(PortalFailure::NotAnswered)),
+        let portal = Portal {
+            connection: self.connection.clone(),
+            call_timeout: self.call_timeout,
+            response_timeout: self.portal_timeout,
         };
-        let portal = reply
-            .header()
-            .sender()
-            .map(zbus::names::UniqueName::to_owned)
-            .ok_or_else(|| bus_error(zbus::Error::InvalidReply))?;
-        let handle: OwnedObjectPath = reply.body().deserialize().map_err(bus_error)?;
-        let response = tokio::time::timeout(self.portal_timeout, async {
-            loop {
-                match responses.next().await {
-                    Some(Ok(message)) => {
-                        let header = message.header();
-                        let from_portal = header.sender().is_some_and(|sender| *sender == portal);
-                        let on_handle = header.path().is_some_and(|path| *path == *handle);
-                        if from_portal && on_handle {
-                            return Some(message);
-                        }
-                    }
-                    Some(Err(_)) => {}
-                    None => return None,
-                }
-            }
-        })
-        .await
-        .map_err(|_| PortalOutcome::TimedOut)?;
-        let Some(message) = response else {
-            return Err(bus_error(zbus::Error::InvalidReply));
-        };
-        let (code, _results): (u32, std::collections::HashMap<String, OwnedVariant>) =
-            message.body().deserialize().map_err(bus_error)?;
-        match code {
-            0 => Ok(()),
-            1 => Err(PortalOutcome::Cancelled),
-            other => Err(PortalOutcome::Failed(PortalFailure::Failed(other))),
-        }
-    }
-
-    /// Every portal `Response` signal that reaches us, adding the match within the call timeout.
-    async fn responses(&self) -> zbus::Result<MessageStream> {
-        let rule = zbus::MatchRule::builder()
-            .msg_type(MessageType::Signal)
-            .interface(REQUEST_INTERFACE)
-            .member("Response")
-            .build()?;
-        let stream = MessageStream::for_match_rule(rule, &self.connection, NonZeroUsize::new(16));
-        tokio::time::timeout(self.call_timeout, stream)
+        let options = Options::from([("ask", Variant::from(false))]);
+        portal
+            .request(OPEN_URI_INTERFACE, "OpenURI", options, |options| {
+                ("", address.as_str(), options)
+            })
             .await
-            .map_err(|_| zbus::Error::Failure("the bus did not answer in time".to_owned()))?
+            .map(drop)
     }
 
     async fn open_with_launcher(
@@ -824,52 +730,6 @@ async fn unref(connection: &Connection, path: &OwnedObjectPath, timeout: Duratio
     }
 }
 
-/// How the portal attempt ended, when it did not open the address.
-enum PortalOutcome {
-    Cancelled,
-    TimedOut,
-    Failed(PortalFailure),
-}
-
-/// Errors that mean no portal (with OpenURI) is there to ask.
-const PORTAL_ABSENT: &[&str] = &[
-    "org.freedesktop.DBus.Error.ServiceUnknown",
-    "org.freedesktop.DBus.Error.NameHasNoOwner",
-    "org.freedesktop.DBus.Error.UnknownMethod",
-    "org.freedesktop.DBus.Error.UnknownInterface",
-    "org.freedesktop.DBus.Error.UnknownObject",
-];
-
-/// Prefixes of the errors of a portal that could not be started.
-const START_FAILURES: &[&str] = &[
-    "org.freedesktop.DBus.Error.Spawn.",
-    "org.freedesktop.systemd1.",
-];
-
-fn error_name(error: &zbus::Error) -> Option<String> {
-    match error {
-        zbus::Error::FDO(fdo_error) => Some(zbus::DBusError::name(&**fdo_error).to_string()),
-        zbus::Error::MethodError(name, _, _) => Some(name.to_string()),
-        _ => None,
-    }
-}
-
-fn portal_call_failure(error: zbus::Error) -> PortalFailure {
-    match error_name(&error) {
-        Some(name)
-            if PORTAL_ABSENT.contains(&name.as_str())
-                || START_FAILURES.iter().any(|prefix| name.starts_with(prefix)) =>
-        {
-            PortalFailure::Absent(Box::new(error))
-        }
-        Some(_) => PortalFailure::Refused(Box::new(error)),
-        None => PortalFailure::Bus(Box::new(error)),
-    }
-}
-
-/// The bus's answer to a call whose destination quit or did not answer in the bus's own time.
-const NO_REPLY: &str = "org.freedesktop.DBus.Error.NoReply";
-
 /// Whether systemd refused a transient property it does not know (`PropertyReadOnly`, "Cannot
 /// set property …, or unknown property") or a flag of it (`InvalidArgs`).
 fn is_unknown_property(error: &zbus::Error) -> bool {
@@ -889,20 +749,6 @@ fn is_no_such_unit(error: &zbus::Error) -> bool {
     )
 }
 
-const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-
-/// 16 random bytes as 32 lowercase hex digits.
-fn random_hex() -> Result<String, ()> {
-    let mut bytes = [0_u8; 16];
-    getrandom::fill(&mut bytes).map_err(|_| ())?;
-    let mut hex = String::with_capacity(32);
-    for byte in bytes {
-        hex.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
-        hex.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
-    }
-    Ok(hex)
-}
-
 /// `program` itself when it holds a `/`, otherwise the first executable file of that name in
 /// `PATH`.
 fn resolve(program: &Path) -> Option<PathBuf> {
@@ -919,15 +765,6 @@ fn resolve(program: &Path) -> Option<PathBuf> {
         .filter(|folder| folder.is_absolute())
         .map(|folder| folder.join(program))
         .find(|candidate| executable(candidate))
-}
-
-/// Whether the message is a portal `Response` (for tests of the match).
-#[cfg(test)]
-fn is_response(message: &zbus::message::Message) -> bool {
-    message
-        .header()
-        .member()
-        .is_some_and(|member| member == "Response")
 }
 
 #[cfg(test)]
@@ -1113,42 +950,6 @@ mod tests {
     }
 
     #[test]
-    fn portal_errors_are_sorted() {
-        let error = |name: &str| {
-            zbus::Error::MethodError(
-                zbus::names::OwnedErrorName::try_from(name).unwrap(),
-                None,
-                zbus::message::Message::method_call("/", "Ping")
-                    .build(&())
-                    .unwrap(),
-            )
-        };
-        for absent in PORTAL_ABSENT {
-            assert!(matches!(
-                portal_call_failure(error(absent)),
-                PortalFailure::Absent(_)
-            ));
-        }
-        assert!(matches!(
-            portal_call_failure(error("org.freedesktop.DBus.Error.Spawn.ChildExited")),
-            PortalFailure::Absent(_)
-        ));
-        assert!(matches!(
-            portal_call_failure(error("org.freedesktop.portal.Error.NotAllowed")),
-            PortalFailure::Refused(_)
-        ));
-        assert!(matches!(
-            portal_call_failure(zbus::Error::InvalidReply),
-            PortalFailure::Bus(_)
-        ));
-        let reply =
-            zbus::message::Message::signal("/a", "org.freedesktop.portal.Request", "Response")
-                .build(&())
-                .unwrap();
-        assert!(is_response(&reply));
-    }
-
-    #[test]
     fn programs_are_resolved_in_path_or_taken_as_given() {
         assert_eq!(
             resolve(Path::new("/bin/sh")),
@@ -1162,14 +963,6 @@ mod tests {
         let file = dir.path().join("plain");
         std::fs::write(&file, "x").unwrap();
         assert_eq!(resolve(&file), None);
-    }
-
-    #[test]
-    fn random_tokens_are_valid_in_object_paths_and_unit_names() {
-        let token = random_hex().unwrap();
-        assert_eq!(token.len(), 32);
-        assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        assert_ne!(token, random_hex().unwrap());
     }
 
     /// The characters a query may hold, as single characters or percent escapes.
