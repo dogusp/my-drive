@@ -31,7 +31,7 @@ use crate::crypto::CryptoError;
 /// [`Error::Locked`] and [`Error::NoKeyring`] with no keyring at all are `keyring_locked`, a store
 /// without a default keyring `no_default_keyring`, and the rest `secret_store_missing` with the
 /// reasons above; it then waits for an unlock, a keyring or a Secret Service to appear
-/// ([`crate::SecretStore::wait_for_change`]), and never prompts on its own. Work the user did not
+/// ([`crate::SecretStore::watch`]), and never prompts on its own. Work the user did not
 /// start (storing a rotated token, deleting a queued one) uses
 /// [`crate::SecretStore::store_without_prompt`] and [`crate::SecretStore::delete_without_prompt`]:
 /// [`Error::PromptNeeded`] shows the account as `keyring_locked` and waits for the user's own
@@ -77,11 +77,12 @@ pub enum Error {
     Dismissed,
 
     /// The caller's `cancel` future completed before the operation ended, at whatever step it
-    /// was. A dialog the service had opened stays open (the store never dismisses one, see
+    /// was. A dialog the service had opened stays open (the store never closes one, see
     /// [`crate::SecretStore`]), and what the user answers there still applies: a keyring
     /// unlocked there stays unlocked, and a change the dialog was asking to allow can still
-    /// happen. So after a cancelled `store` the token may still be stored later: a caller that
-    /// gives up on the account deletes its key again. A cancelled `delete` checks before it
+    /// happen. So after a cancelled `store` the token may still be stored later, for as long as the
+    /// service runs ([`crate::SecretStore::store_telling`]): a caller that gives up on the account
+    /// deletes its key again until then. A cancelled `delete` checks before it
     /// returns: it returns `Ok` when the items are gone after all, and this error only when one
     /// is still there.
     #[error("the operation was cancelled")]

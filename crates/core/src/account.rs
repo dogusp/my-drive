@@ -28,15 +28,26 @@
 //!
 //! The task waits for a locked keyring instead of unlocking it, and the writer of rotated
 //! sign-ins stores without a prompt: when the store asks to show one, the account reads as
-//! "keyring locked" until the user deals with the store themselves (`crate::waiting`).
+//! "keyring locked" until the user deals with the store themselves (`crate::waiting`). A prompt
+//! the writer then shows is let go of when the user starts something of their own with the store,
+//! which would wait behind it, and shown again after it.
+//!
+//! # A stopped task writes nothing
+//!
+//! The task is stopped by whoever is about to change the account (a sign-in again, a sign-out),
+//! under the state lock. Every change the task makes to the account goes through
+//! [`Task::update`], which looks under the same lock whether it was stopped, so what an old
+//! session found is never written over what stopped it.
 //!
 //! # A change of client id cut short
 //!
-//! A change of client id writes the new id, with the old one as `previous_client_id`, before
-//! the new sign-in is stored, and removes the old one after. If the daemon stopped in between,
-//! or the store was cut short, the stored sign-in may be for either: the task tries the current
-//! id, and when Microsoft's answer stops the session (but for another account's sign-in), the
-//! other one, and keeps whichever works.
+//! A change of client id writes the new id, with the old one among `other_client_ids`, before
+//! the new sign-in is stored, and removes the others after. If the daemon stopped in between,
+//! or the store was cut short, the stored sign-in may be for either; when several changes were
+//! cut short one after another, for any of them. The task tries the current id, and when
+//! Microsoft's answer stops the session (but for another account's sign-in), each of the others,
+//! and keeps the one that works. When none does, the account is signed out with the answer the
+//! first one got, and keeps that one.
 
 use std::{
     sync::{
@@ -46,11 +57,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use my_drive_ipc::types::{StatusReason, StorageError};
+use my_drive_ipc::types::StorageError;
 use my_drive_log::chain;
 use my_drive_onedrive::{
-    AccountIdentity, Error as ProviderError, Graph, IdentityParts, ProviderDetails, Quota,
-    RefreshToken, Session,
+    AccountIdentity, ClientId, Error as ProviderError, Graph, IdentityParts, Quota, RefreshToken,
+    Session,
 };
 use my_drive_secrets::{
     AccountKey, Availability, Error as StoreError, ExposeSecret as _, ItemLabel, SecretString,
@@ -60,11 +71,13 @@ use tracing::{debug, info, warn};
 
 use crate::{
     cancel::{Cancel, either},
-    errors::missing_reason,
-    file::{AccountRecord, SignedOut, StoredStorage},
-    shared::{Runtime, Shared},
+    details::Known,
+    errors::{self, missing_reason},
+    file::{AccountRecord, SignedOut, SignedOutRecord, StoredStorage},
+    saving,
+    shared::{Live, Runtime, Shared},
     status::StoreBlock,
-    waiting::{StoreWait, after_error, backoff, wait_for_store},
+    waiting::{Before, StoreWait, after_error, backoff},
 };
 
 /// The newest refresh token Microsoft rotated to, waiting to be stored.
@@ -81,13 +94,37 @@ pub(crate) fn rotation_channel() -> (impl Fn(&RefreshToken) + Send + Sync + 'sta
     (callback, receiver)
 }
 
+/// A session that was just made, by a sign-in or from the stored one.
+pub(crate) struct SignedIn {
+    pub(crate) session: Session,
+    pub(crate) rotated: Rotated,
+    /// The refresh token it was made with.
+    pub(crate) refresh: SecretString,
+}
+
 /// A session the task uses, with the writer storing what it rotates.
 struct Held {
     session: Session,
+    /// The refresh token it was made with, and the newest one it rotated to: what no error may
+    /// show.
+    refresh: SecretString,
+    rotated: Rotated,
     /// Set once the session's identity check passed; the writer stores nothing before.
     verified: watch::Sender<bool>,
     /// Stops the writer; what it holds is dropped.
     writer: Cancel,
+}
+
+impl Held {
+    /// The refresh tokens an error of this session might show.
+    fn known(&self) -> Known {
+        let mut known = Known::default();
+        known.add(self.refresh.expose_secret());
+        if let Some(newest) = self.rotated.borrow().as_ref() {
+            known.add(newest.expose_secret());
+        }
+        known
+    }
 }
 
 impl Drop for Held {
@@ -98,13 +135,12 @@ impl Drop for Held {
     }
 }
 
-/// Starts the writer of `session`'s rotations; `verified` when its identity was checked
+/// Starts the writer of the session's rotations; `verified` when its identity was checked
 /// already (a sign-in that just compared it).
 fn hold(
     shared: &Arc<Shared>,
     id: &str,
-    session: Session,
-    rotated: Rotated,
+    signed_in: SignedIn,
     verified: bool,
     task: &Cancel,
 ) -> Held {
@@ -113,12 +149,14 @@ fn hold(
     shared.spawn(write_rotations(
         Arc::clone(shared),
         id.to_owned(),
-        rotated,
+        signed_in.rotated.clone(),
         receiver,
         [writer.clone(), task.clone()],
     ));
     Held {
-        session,
+        session: signed_in.session,
+        refresh: signed_in.refresh,
+        rotated: signed_in.rotated,
         verified: sender,
         writer,
     }
@@ -128,37 +166,40 @@ fn hold(
 /// checked); stops a task it had. Nothing starts for an account being added or signed out:
 /// checked under the state lock, so a sign-out that begins at the same time either sees the new
 /// task (and stops it) or prevents it.
-pub(crate) fn start(shared: &Arc<Shared>, id: &str, session: Option<(Session, Rotated)>) {
+pub(crate) fn start(shared: &Arc<Shared>, id: &str, signed_in: Option<SignedIn>) {
     let runtime = Runtime {
         wake: Arc::new(Notify::new()),
         stop: Cancel::new(),
     };
-    let previous = shared.with(|state| {
-        let live = state.live_mut(id)?;
-        if !live.startable() {
-            return None;
+    let started = shared.update(id, |live| {
+        let startable = live.startable();
+        if startable {
+            end_task(live);
+            live.runtime = Some(runtime.clone());
         }
-        Some(live.runtime.replace(runtime.clone()))
+        startable
     });
-    let Some(previous) = previous else {
+    if started != Some(true) {
         debug!(account = %id, "an account's task is not started: it is being added, signed out or removed");
         return;
-    };
-    if let Some(previous) = previous {
-        previous.stop.cancel();
     }
-    let held =
-        session.map(|(session, rotated)| hold(shared, id, session, rotated, true, &runtime.stop));
+    let held = signed_in.map(|signed_in| hold(shared, id, signed_in, true, &runtime.stop));
     shared.spawn(run(Arc::clone(shared), id.to_owned(), runtime, held));
 }
 
 /// Stops account `id`'s task and its writer of rotated sign-ins; a rotation not stored yet is
 /// dropped (the account is being signed out, or signed in again).
 pub(crate) fn stop(shared: &Shared, id: &str) {
-    let runtime = shared.with(|state| state.live_mut(id).and_then(|live| live.runtime.take()));
-    if let Some(runtime) = runtime {
+    shared.update(id, end_task);
+}
+
+/// Stops the task `live` has, and with it a check it is in the middle of. Under the state lock,
+/// where the task marks a check as running only when it was not stopped: no mark outlives it.
+fn end_task(live: &mut Live) {
+    if let Some(runtime) = live.runtime.take() {
         runtime.stop.cancel();
     }
+    live.checking = false;
 }
 
 /// Waits for `delay` (forever with `None`), a wake-up or the stop; `false` when stopped.
@@ -178,10 +219,10 @@ async fn wait(runtime: &Runtime, shared: &Shared, delay: Option<Duration>) -> bo
 
 /// How loading the sign-in went.
 enum Loaded {
-    Session(Session, Rotated),
-    /// The store answered and holds no sign-in for the account.
-    Missing,
-    Blocked(StoreBlock),
+    Session(SignedIn),
+    /// The password store did not give it: its state (`None`: it answered, and holds no sign-in
+    /// for the account), and the text behind **Show details**.
+    Refused(Option<StoreBlock>, String),
     /// The client could not be made (a failure on this computer).
     Failed(ProviderError),
 }
@@ -192,8 +233,9 @@ enum Next {
     Again,
     /// Wait for this long, for a wake-up or the stop; `None`: no time limit.
     Wait(Option<Duration>),
-    /// Wait until the password store may give the sign-in, at most this long.
-    WaitForStore(StoreBlock, Duration),
+    /// Wait until the password store may give the sign-in, at most this long; with where it
+    /// stood before it was asked.
+    WaitForStore(Before, StoreWait, Duration),
     /// The task ends.
     Stop,
 }
@@ -207,8 +249,11 @@ struct Task {
     held: Option<Held>,
     /// Failures in a row, for the waits after them.
     failures: u32,
-    /// The other client id was tried after the current one's sign-in was refused.
-    tried_previous: bool,
+    /// How many of the other client ids were tried after the current one's sign-in was
+    /// refused.
+    tried_others: usize,
+    /// The client id tried first, and why its sign-in was refused.
+    first_refusal: Option<(ClientId, SignedOutRecord)>,
 }
 
 async fn run(shared: Arc<Shared>, id: String, runtime: Runtime, held: Option<Held>) {
@@ -218,7 +263,8 @@ async fn run(shared: Arc<Shared>, id: String, runtime: Runtime, held: Option<Hel
         runtime,
         held,
         failures: 0,
-        tried_previous: false,
+        tried_others: 0,
+        first_refusal: None,
     }
     .run()
     .await;
@@ -247,24 +293,28 @@ impl Task {
             let go_on = match next {
                 Next::Again => true,
                 Next::Wait(delay) => wait(&self.runtime, &self.shared, delay).await,
-                Next::WaitForStore(block, delay) => {
-                    let what = match block {
-                        StoreBlock::Locked => StoreWait::Unlocked,
-                        StoreBlock::Missing(StatusReason::NotRunning) => StoreWait::Service,
-                        StoreBlock::Missing(_) | StoreBlock::NoDefaultKeyring => StoreWait::Change,
-                    };
-                    tokio::select! {
-                        () = wait_for_store(&self.shared, what, delay, std::future::pending()) => true,
-                        () = self.runtime.wake.notified() => true,
-                        () = either(&self.runtime.stop, &self.shared.stop) => false,
-                    }
-                }
+                Next::WaitForStore(mut before, what, delay) => tokio::select! {
+                    () = before.wait(&self.shared, what, delay, std::future::pending()) => true,
+                    () = self.runtime.wake.notified() => true,
+                    () = either(&self.runtime.stop, &self.shared.stop) => false,
+                },
                 Next::Stop => false,
             };
             if !go_on {
                 return;
             }
         }
+    }
+
+    /// Changes the account with `f`, unless the task was stopped or the account is gone: `None`
+    /// then, and nothing was changed.
+    fn update<T>(&self, f: impl FnOnce(&mut Live) -> T) -> Option<T> {
+        self.shared
+            .update(&self.id, |live| {
+                // Whoever stops the task does it under this lock: see `end_task`.
+                (!self.runtime.stop.is_cancelled()).then(|| f(live))
+            })
+            .flatten()
     }
 
     /// The wait after one more failure.
@@ -276,43 +326,59 @@ impl Task {
 
     /// Loads the sign-in from the password store.
     async fn load(&mut self, record: &AccountRecord) -> Next {
+        let before = self.shared.before();
         let loaded = tokio::select! {
             loaded = load(&self.shared, record) => loaded,
             () = either(&self.runtime.stop, &self.shared.stop) => return Next::Stop,
         };
         match loaded {
-            Loaded::Session(session, rotated) => {
+            Loaded::Session(signed_in) => {
                 self.held = Some(hold(
                     &self.shared,
                     &self.id,
-                    session,
-                    rotated,
+                    signed_in,
                     false,
                     &self.runtime.stop,
                 ));
                 Next::Again
             }
-            Loaded::Missing => {
-                info!(account = %self.id, "the password store holds no sign-in for an account; it shows as signed out");
-                self.shared.update(&self.id, |live| {
-                    live.token_missing = true;
-                    live.block = None;
+            Loaded::Refused(None, details) => {
+                let known = self.update(|live| {
+                    let known = live.token_missing;
+                    live.store_refused(None, details);
+                    known
                 });
-                // It may come back with its keyring: a wake-up (Try again) looks again.
-                Next::Wait(None)
+                let Some(known) = known else {
+                    return Next::Stop;
+                };
+                if !known {
+                    info!(account = %self.id, "the password store holds no sign-in for an account; it shows as signed out");
+                }
+                // It may come back with its keyring (opened, or made the default again): any
+                // change of the store looks again, as does Try again, and a look now and then
+                // for a store that announces nothing.
+                Next::WaitForStore(before, StoreWait::Change, self.shared.env.timing.retry_max)
             }
-            Loaded::Blocked(block) => {
-                self.shared.update(&self.id, |live| {
-                    live.block = Some(block);
-                    live.token_missing = false;
-                });
-                Next::WaitForStore(block, self.next_backoff())
+            Loaded::Refused(Some(block), details) => {
+                if self
+                    .update(|live| live.store_refused(Some(block), details))
+                    .is_none()
+                {
+                    return Next::Stop;
+                }
+                let what = if block == StoreBlock::Locked {
+                    StoreWait::Unlocked
+                } else {
+                    StoreWait::Change
+                };
+                Next::WaitForStore(before, what, self.next_backoff())
             }
             Loaded::Failed(error) => {
                 warn!(account = %self.id, error = %chain(&error), "cannot set up the sign-in of an account");
-                self.shared.update(&self.id, |live| {
-                    live.last_error = Some(StorageError::Provider);
-                });
+                let shown = self.update(|live| live.last_error = Some(StorageError::Provider));
+                if shown.is_none() {
+                    return Next::Stop;
+                }
                 Next::Wait(Some(self.next_backoff()))
             }
         }
@@ -325,22 +391,20 @@ impl Task {
         };
         let session = held.session.clone();
         let verified = held.verified.clone();
+        let mut access = Known::default();
         let id = self.id.clone();
-        self.shared.update(&id, |live| {
-            live.block = None;
-            live.token_missing = false;
+        let begun = self.update(|live| {
+            live.store_answered();
             live.checking = true;
         });
+        if begun.is_none() {
+            return Next::Stop;
+        }
         let outcome = tokio::select! {
-            outcome = check(&session, &record.identity, &verified) => outcome,
+            outcome = check(&session, &record.identity, &verified, &mut access) => outcome,
             () = either(&self.runtime.stop, &self.shared.stop) => return Next::Stop,
         };
-        drop(session);
-        let ended = |live: &mut crate::shared::Live| {
-            live.checking = false;
-            live.last_check = Some(Instant::now());
-        };
-        let failure = match outcome {
+        let error = match outcome {
             Ok((identity, quota)) => {
                 if let Some(identity) = &identity
                     && !identity.same_account(&record.identity)
@@ -348,52 +412,90 @@ impl Task {
                     info!(account = %id, "the account's OneDrive was replaced; an account without a folder takes the new one");
                 }
                 let now = crate::unix_now();
-                self.shared.update(&id, |live| {
+                let written = self.update(|live| {
                     if let Some(identity) = identity {
                         live.record.identity = identity;
                     }
                     live.record.storage = Some(StoredStorage::new(&quota, now));
-                    live.record.previous_client_id = None;
+                    live.record.other_client_ids.clear();
                     live.last_error = None;
                     live.retry_at = None;
                     ended(live);
                 });
+                if written.is_none() {
+                    return Next::Stop;
+                }
                 self.shared.persist_or_log().await;
                 self.failures = 0;
-                self.tried_previous = false;
+                self.tried_others = 0;
+                self.first_refusal = None;
                 return Next::Wait(Some(self.shared.env.timing.refresh));
             }
-            Err(failure) => failure,
+            Err(error) => error,
         };
-        let Some(reason) = stops(&failure.error, failure.refreshing) else {
-            return self.wait_out(&failure.error, ended);
+        // A personal account has no organisation to approve anything.
+        let error = error.with_known_account(&record.identity);
+        let Some(reason) = stops(&error, session.is_stopped().await) else {
+            return self.wait_out(&error, ended);
         };
-        if reason != SignedOut::AccountMismatch
-            && record.previous_client_id.is_some()
-            && !self.tried_previous
+        // Taken now, so it knows what the session rotated to in this check.
+        let mut known = access;
+        if let Some(held) = self.held.take() {
+            known.extend(held.known());
+        }
+        let refusal = SignedOutRecord::new(reason, &errors::signed_out(&error, &known));
+        self.refused(record, &error, refusal).await
+    }
+
+    /// Microsoft's answer `error` stopped the session, for the reason in `refusal`: another client
+    /// id is tried when the sign-in may be for one, otherwise the account is signed out.
+    async fn refused(
+        &mut self,
+        record: &AccountRecord,
+        error: &ProviderError,
+        refusal: SignedOutRecord,
+    ) -> Next {
+        let id = self.id.clone();
+        let reason = refusal.reason;
+        if reason != SignedOut::AccountMismatch && self.tried_others < record.other_client_ids.len()
         {
-            info!(account = %id, code = failure.error.code(), "the sign-in did not work with this client id; trying the other one");
-            self.tried_previous = true;
-            self.held = None;
-            self.shared.update(&id, |live| {
-                if let Some(other) = live.record.previous_client_id.take() {
-                    live.record.previous_client_id = Some(live.record.client_id);
-                    live.record.client_id = other;
+            info!(account = %id, code = error.code(), "the sign-in did not work with this client id; trying another it may be for");
+            self.tried_others += 1;
+            self.first_refusal
+                .get_or_insert((record.client_id, refusal));
+            let swapped = self.update(|live| {
+                let record = &mut live.record;
+                if !record.other_client_ids.is_empty() {
+                    let next = record.other_client_ids.remove(0);
+                    let refused = std::mem::replace(&mut record.client_id, next);
+                    record.other_client_ids.push(refused);
                 }
                 live.checking = false;
             });
+            if swapped.is_none() {
+                return Next::Stop;
+            }
             self.shared.persist_or_log().await;
             return Next::Again;
         }
-        info!(account = %id, code = failure.error.code(), ?reason, "the account is signed out; its sign-in is not used again");
-        self.held = None;
-        self.shared.update(&id, |live| {
-            live.record.signed_out = Some(reason);
-            live.record.previous_client_id = None;
+        let (client_id, refusal) = match self.first_refusal.take() {
+            // None of the ids worked: the first one's answer is the account's.
+            Some(first) if reason != SignedOut::AccountMismatch => first,
+            _ => (record.client_id, refusal),
+        };
+        self.tried_others = 0;
+        let written = self.update(|live| {
+            live.record.client_id = client_id;
+            live.record.signed_out = Some(refusal);
+            live.record.other_client_ids.clear();
             live.last_error = None;
             live.retry_at = None;
             ended(live);
         });
+        if written.is_none() {
+            return Next::Stop;
+        }
+        info!(account = %id, code = error.code(), ?reason, "the account is signed out; its sign-in is not used again");
         self.shared.persist_or_log().await;
         Next::Again
     }
@@ -418,28 +520,30 @@ impl Task {
             _ => (StorageError::Provider, self.next_backoff(), false),
         };
         debug!(account = %self.id, error = %chain(error), "the account's check failed");
-        self.shared.update(&self.id, |live| {
+        let shown = self.update(|live| {
             live.last_error = Some(last_error);
             // Nothing asks Microsoft before the time it gave, `CheckNow` included.
             live.retry_at = throttled.then(|| Instant::now() + delay);
             ended(live);
         });
+        if shown.is_none() {
+            return Next::Stop;
+        }
         Next::Wait(Some(delay))
     }
 }
 
-/// A check that failed, and whether it failed renewing the token.
-struct CheckFailure {
-    error: ProviderError,
-    /// The error came from the token endpoint, not from Graph.
-    refreshing: bool,
+/// Records that a check ended now.
+fn ended(live: &mut Live) {
+    live.checking = false;
+    live.last_check = Some(Instant::now());
 }
 
 /// Why the account is signed out after `error`, or `None` when asking again may change it.
-/// The session's own rule (it stops on these and replays them); a refresh error Microsoft sends
-/// as a client error stops it only when it came from the token endpoint (`refreshing`), as
-/// Graph's client errors (a 403 on one call) say nothing of the sign-in.
-fn stops(error: &ProviderError, refreshing: bool) -> Option<SignedOut> {
+/// `stopped` is the session's own word on whether Microsoft's answer ended it
+/// ([`Session::is_stopped`]): of the errors without a reason of their own only the session
+/// knows, as the same error on one of Graph's calls (a 403) says nothing of the sign-in.
+fn stops(error: &ProviderError, stopped: bool) -> Option<SignedOut> {
     match error {
         ProviderError::SignInAgain { .. } => Some(SignedOut::Ended),
         ProviderError::AccountMismatch | ProviderError::DifferentAccount { .. } => {
@@ -448,78 +552,73 @@ fn stops(error: &ProviderError, refreshing: bool) -> Option<SignedOut> {
         ProviderError::AdminConsentRequired { .. } => Some(SignedOut::AdminConsentRequired),
         ProviderError::BlockedByPolicy { .. } => Some(SignedOut::BlockedByPolicy),
         ProviderError::PermissionsNotGranted { .. } => Some(SignedOut::PermissionsNotGranted),
-        ProviderError::Provider { details } if refreshing && is_lasting(details) => {
-            Some(SignedOut::ClientRefused)
-        }
-        _ => None,
+        _ => stopped.then_some(SignedOut::ClientRefused),
     }
 }
 
-/// Whether Microsoft's OAuth error to a refresh will be the same next time: a client error
-/// (`4xx` but 408 and 429) it does not document as temporary. The same rule as the session's.
-fn is_lasting(details: &ProviderDetails) -> bool {
-    details
-        .http_status
-        .is_some_and(|status| (400..500).contains(&status) && status != 408 && status != 429)
-        && !matches!(
-            details.code.as_str(),
-            "temporarily_unavailable" | "server_error"
-        )
-}
-
 /// Renews the access token when due, reads the identity, compares it, then reads the storage.
-/// Marks the session `verified` once the identity matched. Returns the identity when Microsoft
-/// gives it differently from the stored one (the same account with a changed e-mail address or
+/// Adds the access token it uses to `known`, and marks the session `verified` once the identity
+/// matched. Returns the identity when Microsoft gives it differently from the stored one (the same account with a changed e-mail address or
 /// name, or the same person with a new drive).
 async fn check(
     session: &Session,
     stored: &AccountIdentity,
     verified: &watch::Sender<bool>,
-) -> Result<(Option<AccountIdentity>, Quota), CheckFailure> {
-    let graph_failure = |error| CheckFailure {
-        error,
-        refreshing: false,
-    };
-    session.access_token().await.map_err(|error| CheckFailure {
-        error,
-        refreshing: true,
-    })?;
+    known: &mut Known,
+) -> Result<(Option<AccountIdentity>, Quota), ProviderError> {
+    known.add(session.access_token().await?.expose_secret());
     let graph = Graph::new(session.clone());
-    let identity = graph.account_identity().await.map_err(graph_failure)?;
+    let identity = graph.account_identity().await?;
     match stored.ensure_same_account(&identity) {
         Ok(()) | Err(ProviderError::DriveReplaced { .. }) => {}
-        Err(other) => return Err(graph_failure(other)),
+        Err(other) => return Err(other),
     }
     verified.send_replace(true);
-    let quota = graph.quota().await.map_err(graph_failure)?;
+    let quota = graph.quota().await?;
     let changed = IdentityParts::from(identity.clone()) != IdentityParts::from(stored.clone());
     Ok((changed.then_some(identity), quota))
 }
 
 /// Loads the account's sign-in and builds its session.
 async fn load(shared: &Arc<Shared>, record: &AccountRecord) -> Loaded {
-    let store = &shared.env.store;
+    let refused = |block, error: Option<&StoreError>| {
+        Loaded::Refused(block, errors::store_state(block, error))
+    };
     let Ok(key) = AccountKey::new(record.id.as_str()) else {
         // An account id is always 32 hexadecimal digits, which is a valid key.
-        return Loaded::Missing;
+        return refused(None, None);
     };
-    let token = match store.read(&key).await {
-        Ok(Some(token)) => token,
-        Ok(None) | Err(StoreError::NoKeyring) => {
-            // Nothing found: the store may only be showing no keyring, or not the default one.
-            return match store.availability().await {
-                Ok(Availability::Unlocked) => Loaded::Missing,
-                Ok(Availability::Locked | Availability::NoKeyring) => {
-                    Loaded::Blocked(StoreBlock::Locked)
-                }
-                Ok(Availability::NoDefaultKeyring) => Loaded::Blocked(StoreBlock::NoDefaultKeyring),
-                Err(error) => Loaded::Blocked(StoreBlock::Missing(missing_reason(&error))),
-            };
+    let store = &shared.env.store;
+    let mut token = store.read(&key).await;
+    if matches!(token, Ok(None) | Err(StoreError::NoKeyring)) {
+        // Nothing found: the store may only be showing no keyring, or not the default one.
+        match store.availability().await {
+            // It may have opened its keyring since the search: only a search made after it said
+            // so proves that nothing is there.
+            Ok(Availability::Unlocked) => token = store.read(&key).await,
+            Ok(Availability::Locked | Availability::NoKeyring) => {
+                return refused(Some(StoreBlock::Locked), None);
+            }
+            Ok(Availability::NoDefaultKeyring) => {
+                return refused(Some(StoreBlock::NoDefaultKeyring), None);
+            }
+            Err(error) => {
+                let block = StoreBlock::Missing(missing_reason(&error));
+                return refused(Some(block), Some(&error));
+            }
         }
-        Err(StoreError::Locked) => return Loaded::Blocked(StoreBlock::Locked),
+    }
+    let token = match token {
+        Ok(Some(token)) => token,
+        Ok(None) => return refused(None, None),
+        // Closed again already: as good as locked, and the next change looks again.
+        Err(StoreError::Locked | StoreError::NoKeyring) => {
+            return refused(Some(StoreBlock::Locked), None);
+        }
         Err(error) => {
             debug!(account = %record.id, error = %chain(&error), "cannot read an account's sign-in");
-            return Loaded::Blocked(StoreBlock::Missing(missing_reason(&error)));
+            let block = StoreBlock::Missing(missing_reason(&error));
+            return refused(Some(block), Some(&error));
         }
     };
     let oauth = match shared.env.microsoft.client(record.client_id) {
@@ -535,7 +634,11 @@ async fn load(shared: &Arc<Shared>, record: &AccountRecord) -> Loaded {
         &record.identity,
         callback,
     ) {
-        Ok(session) => Loaded::Session(session, rotated),
+        Ok(session) => Loaded::Session(SignedIn {
+            session,
+            rotated,
+            refresh: token,
+        }),
         Err(error) => Loaded::Failed(error),
     }
 }
@@ -565,6 +668,14 @@ async fn write_rotations(
             live.writes_blocked = None;
         }
     });
+}
+
+/// Ends with the first of the two.
+async fn either_ends(a: impl Future<Output = ()>, b: impl Future<Output = ()>) {
+    tokio::select! {
+        () = a => {}
+        () = b => {}
+    }
 }
 
 async fn write(
@@ -619,8 +730,10 @@ async fn write(
                 return;
             };
             let label = ItemLabel::sign_in("OneDrive", &email);
+            let mut before = shared.before();
             let result = if std::mem::take(&mut may_prompt) {
-                store.store(&key, &label, &token, stopped()).await
+                let let_go = either_ends(stopped(), shared.user_work_begins());
+                saving::store(shared, id, &key, &label, &token, let_go).await
             } else {
                 store
                     .store_without_prompt(&key, &label, &token, stopped())
@@ -637,10 +750,14 @@ async fn write(
                     });
                     break;
                 }
-                Err(StoreError::Cancelled) => return,
+                Err(StoreError::Cancelled) if is_stopped() => return,
                 Err(error) => error,
             };
-            let what = after_error(&error);
+            let what = match &error {
+                // Let go of for something the user started: asked for again after it.
+                StoreError::Cancelled => StoreWait::UserAction,
+                error => after_error(error),
+            };
             match what {
                 StoreWait::UserAction => {
                     info!(account = %id, "a rotated sign-in waits for the user to unlock the password store; nothing is shown without them");
@@ -653,17 +770,23 @@ async fn write(
             }
             let delay = backoff(shared, failures);
             failures = failures.saturating_add(1);
-            wait_for_store(shared, what, delay, stopped()).await;
+            before.wait(shared, what, delay, stopped()).await;
             if is_stopped() {
                 return;
             }
             may_prompt = what == StoreWait::UserAction;
+            if may_prompt {
+                // What the user did may not be over: their own prompts come first.
+                either_ends(shared.user_work_ends(), stopped()).await;
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use my_drive_onedrive::ProviderDetails;
+
     use super::*;
 
     fn details(code: &str, status: u16) -> Box<ProviderDetails> {
@@ -721,31 +844,85 @@ mod tests {
 
     #[test]
     fn answers_that_may_change_are_waited_out() {
-        for (code, status) in [
-            ("temporarily_unavailable", 400),
-            ("server_error", 400),
-            ("anything", 408),
-            ("anything", 429),
-            ("anything", 500),
-            ("anything", 503),
-        ] {
+        // Which errors end the session is the session's rule and tested there; one that did not
+        // is waited out, whatever its status.
+        for (code, status) in [("server_error", 500), ("accessDenied", 403)] {
             let error = ProviderError::Provider {
                 details: details(code, status),
             };
-            assert_eq!(stops(&error, true), None, "{code} {status}");
+            assert_eq!(stops(&error, false), None, "{code} {status}");
         }
-        // Graph's client errors say nothing about the sign-in.
-        let forbidden = ProviderError::Provider {
-            details: details("accessDenied", 403),
+        for error in [
+            ProviderError::Throttled { retry_after: None },
+            ProviderError::InvalidResponse { reason: "x" },
+        ] {
+            assert_eq!(stops(&error, false), None, "{error:?}");
+        }
+    }
+
+    struct NoBrowser;
+
+    impl crate::OpenBrowser for NoBrowser {
+        fn open<'a>(&'a self, _: &'a str) -> my_drive_ipc::BoxFuture<'a, bool> {
+            Box::pin(std::future::ready(false))
+        }
+    }
+
+    /// What an old session found is never written over what stopped its task, wherever the task
+    /// was: every change it makes looks for the stop under the lock it is made in.
+    #[tokio::test]
+    async fn a_stopped_task_changes_nothing() {
+        let bus = my_drive_test_bus::TestBus::builder().start_or_fail();
+        let folder = tempfile::tempdir().unwrap();
+        let env = crate::Environment {
+            store: my_drive_secrets::SecretStore::new(bus.connect().await.unwrap()),
+            browser: Arc::new(NoBrowser),
+            microsoft: Arc::new(crate::MicrosoftOnline),
+            state_folder: folder.path().to_owned(),
+            timing: crate::Timing::default(),
         };
-        assert_eq!(stops(&forbidden, false), None);
+        let record = crate::file::tests::record(1);
+        let id = record.id.clone();
+        let (events, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let shared = Arc::new(Shared::new(
+            env,
+            crate::file::AccountFile::new(folder.path().to_owned()),
+            crate::file::Stored {
+                accounts: vec![record],
+                pending_key_deletions: Vec::new(),
+            },
+            None,
+            events,
+        ));
+        let runtime = Runtime {
+            wake: Arc::new(Notify::new()),
+            stop: Cancel::new(),
+        };
+        shared.update(&id, |live| live.runtime = Some(runtime.clone()));
+        let mut task = Task {
+            shared: Arc::clone(&shared),
+            id: id.clone(),
+            runtime,
+            held: None,
+            failures: 0,
+            tried_others: 0,
+            first_refusal: None,
+        };
+        let last_error = || shared.with(|state| state.live(&id).and_then(|live| live.last_error));
+
+        let error = ProviderError::Throttled { retry_after: None };
+        assert!(matches!(task.wait_out(&error, |_| ()), Next::Wait(Some(_))));
+        assert_eq!(last_error(), Some(StorageError::Throttled));
+
+        // A sign-in again stops the task and starts afresh.
+        stop(&shared, &id);
+        shared.update(&id, |live| live.last_error = None);
+        assert!(matches!(task.wait_out(&error, |_| ()), Next::Stop));
+        assert_eq!(last_error(), None);
+        assert_eq!(task.update(|live| live.token_missing = true), None);
         assert_eq!(
-            stops(&ProviderError::Throttled { retry_after: None }, true),
-            None
-        );
-        assert_eq!(
-            stops(&ProviderError::InvalidResponse { reason: "x" }, true),
-            None
+            shared.with(|state| state.live(&id).map(|live| live.token_missing)),
+            Some(false)
         );
     }
 }

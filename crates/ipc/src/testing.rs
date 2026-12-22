@@ -9,8 +9,8 @@ use zbus::names::OwnedUniqueName;
 use crate::{
     About, Backend, BoxFuture, CallerPolicy, DaemonError, DaemonInterface,
     types::{
-        AccountDetails, AccountStatus, AccountStorage, AccountSummary, Page, RenameResult,
-        SecretStoreAvailability, SecretStoreState, WhenStoreUnreachable,
+        AccountDetails, AccountProblem, AccountStatus, AccountStorage, AccountSummary, Page,
+        RenameResult, SecretStoreAvailability, SecretStoreState, WhenStoreUnreachable,
     },
 };
 
@@ -42,6 +42,11 @@ pub struct FakeState {
     pub calls: Vec<String>,
     /// The callers of the calls, in the same order.
     pub callers: Vec<Option<String>>,
+    /// What `AccountProblem` answers, for every account.
+    pub problem: AccountProblem,
+    /// While set, the calls that start something for their caller (`BeginSignIn`,
+    /// `ReauthenticateAccount`, `SetClientId`, `ReportView`) answer only once it is notified.
+    pub hold: Option<Arc<tokio::sync::Notify>>,
     /// `ListAccounts` fails as a core that could not start does.
     pub not_started: bool,
 }
@@ -59,6 +64,8 @@ impl Default for FakeState {
                 .to_owned(),
             calls: Vec::new(),
             callers: Vec::new(),
+            problem: AccountProblem::default(),
+            hold: None,
             not_started: false,
         }
     }
@@ -112,6 +119,16 @@ impl FakeBackend {
     }
 }
 
+/// `value`, once `hold` was notified (at once without one).
+fn held<'a, T: Send + 'a>(hold: Option<Arc<tokio::sync::Notify>>, value: T) -> BoxFuture<'a, T> {
+    Box::pin(async move {
+        if let Some(hold) = hold {
+            hold.notified().await;
+        }
+        value
+    })
+}
+
 fn ready<'a, T: Send + 'a>(value: T) -> BoxFuture<'a, T> {
     Box::pin(std::future::ready(value))
 }
@@ -160,6 +177,15 @@ impl Backend for FakeBackend {
         ready(self.account(&account, |known| known.details.clone()))
     }
 
+    fn account_problem(
+        &self,
+        account: String,
+    ) -> BoxFuture<'_, Result<AccountProblem, DaemonError>> {
+        self.record(None, format!("AccountProblem({account})"));
+        let problem = self.state().problem.clone();
+        ready(self.account(&account, |_| problem))
+    }
+
     fn check_now(&self, account: String) -> BoxFuture<'_, Result<(), DaemonError>> {
         self.record(None, format!("CheckNow({account})"));
         ready(self.account(&account, |_| ()))
@@ -185,7 +211,8 @@ impl Backend for FakeBackend {
             Some(&caller),
             format!("BeginSignIn({provider}, {})", client_id.unwrap_or_default()),
         );
-        ready(Ok(self.state().operation_id.clone()))
+        let hold = self.state().hold.clone();
+        held(hold, Ok(self.state().operation_id.clone()))
     }
 
     fn cancel_sign_in(
@@ -213,7 +240,8 @@ impl Backend for FakeBackend {
     ) -> BoxFuture<'_, Result<String, DaemonError>> {
         self.record(Some(&caller), format!("ReauthenticateAccount({account})"));
         let id = self.state().operation_id.clone();
-        ready(self.account(&account, |_| id))
+        let hold = self.state().hold.clone();
+        held(hold, self.account(&account, |_| id))
     }
 
     fn set_client_id(
@@ -227,7 +255,8 @@ impl Backend for FakeBackend {
             format!("SetClientId({account}, {})", client_id.unwrap_or_default()),
         );
         let id = self.state().operation_id.clone();
-        ready(self.account(&account, |_| id))
+        let hold = self.state().hold.clone();
+        held(hold, self.account(&account, |_| id))
     }
 
     fn rename_account(
@@ -290,7 +319,8 @@ impl Backend for FakeBackend {
                 account.unwrap_or_default()
             ),
         );
-        ready(Ok(()))
+        let hold = self.state().hold.clone();
+        held(hold, Ok(()))
     }
 }
 

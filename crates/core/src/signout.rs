@@ -13,10 +13,25 @@
 //! user create a new keyring at that prompt instead, a sign-in kept in an old keyring the store
 //! no longer opens cannot be reached by any program; it stays there.
 //!
+//! A store that is open and finds nothing proves nothing either: the sign-in may be in a keyring
+//! that is closed while another one is the default, which the store does not say. The account is
+//! then removed, as the user asked, and its sign-in queued like a deferred one, so it is deleted
+//! should its keyring open. The user is told nothing of it: there is nothing for them to do, and
+//! most often the sign-in is simply gone (decided 2026-12-22).
+//!
+//! A prompt the store left open for this account (a sign-in again that was cancelled, or that
+//! this sign-out cancels; a rotated sign-in) can still save a sign-in after the deletion, should
+//! the user accept it later. Then the sign-in is queued too, whatever the deletion found, and
+//! looked for until no such prompt can be left (`crate::saving`, decided 2026-12-22).
+//!
 //! The record is removed while the account's secret lock is still held, so a writer of rotated
-//! sign-ins waiting for the lock finds the account gone and stores nothing after the deletion. With `defer` (**Remove
-//! anyway**) the account is removed at once, in the same write that queues its sign-in for
-//! deletion; the worker deletes it whenever the store answers (`crate::deletions`).
+//! sign-ins waiting for the lock finds the account gone and stores nothing after the deletion.
+//!
+//! With `defer` (**Remove anyway**) the account is removed at once, in the same write that queues
+//! its sign-in for deletion; the worker deletes it whenever the store answers
+//! (`crate::deletions`). With the queue full (10,000 sign-ins a store never let go of) it is
+//! refused and the account stays: giving up an older entry would leave that sign-in behind with
+//! nothing that remembers it.
 
 use std::sync::Arc;
 
@@ -31,8 +46,9 @@ use zbus::names::OwnedUniqueName;
 use crate::{
     account,
     cancel::{Cancel, either},
-    errors::missing_reason,
-    file::Pending,
+    errors::{self, missing_reason},
+    file::{MAX_QUEUED, Pending},
+    saving,
     shared::Shared,
 };
 
@@ -88,7 +104,8 @@ pub(crate) async fn run(
     });
 }
 
-/// The record's position and the record, removed from the state.
+/// The record's position and the record, removed from the state; with `queue`, its sign-in and
+/// the prompts left open for it are queued.
 fn remove(shared: &Shared, account: &str, queue: bool) -> Option<(usize, crate::shared::Live)> {
     shared.with(|state| {
         let index = state
@@ -97,21 +114,22 @@ fn remove(shared: &Shared, account: &str, queue: bool) -> Option<(usize, crate::
             .position(|live| live.record.id == account)?;
         let live = state.accounts.remove(index);
         if queue {
-            Shared::queue_deletion(state, account);
+            Shared::queue_deletion(state, account, live.record.prompts.clone());
         }
         Some((index, live))
     })
 }
 
-fn failed(error: &crate::file::FileError) -> Outcome {
+fn failed(what: &str, error: &str) -> Outcome {
     Outcome {
         result: SignOutResult::Failed,
         reason: None,
-        details: Some(format!(
-            "my-drive error: local_failure\nWhat failed: writing the account file\nError: {}\n",
-            my_drive_log::chain(error)
-        )),
+        details: Some(errors::sign_out_failed(what, error)),
     }
+}
+
+fn not_written(error: &crate::file::FileError) -> Outcome {
+    failed("writing the account file", &my_drive_log::chain(error))
 }
 
 async fn sign_out(
@@ -122,15 +140,24 @@ async fn sign_out(
 ) -> Outcome {
     account::stop(shared, account);
     if when == WhenStoreUnreachable::Defer {
+        if shared.with(|state| state.pending_deletions.len() >= MAX_QUEUED) {
+            return failed(
+                "putting the sign-in on the list of those to delete later",
+                "the list is full: the password store has not let my-drive delete thousands of \
+                 sign-ins",
+            );
+        }
         let Some((index, live)) = remove(shared, account, true) else {
             return Outcome::of(SignOutResult::Ok);
         };
         if let Err(error) = shared.persist().await {
             shared.with(|state| {
-                state.pending_deletions.retain(|queued| queued != account);
+                state
+                    .pending_deletions
+                    .retain(|queued| queued.account != account);
                 state.accounts.insert(index.min(state.accounts.len()), live);
             });
-            return failed(&error);
+            return not_written(&error);
         }
         shared.deletions.notify_one();
         shared.accounts_changed();
@@ -153,7 +180,7 @@ async fn sign_out(
     };
     if let Err(error) = shared.persist().await {
         unmark().await;
-        return failed(&error);
+        return not_written(&error);
     }
     let Ok(key) = AccountKey::new(account) else {
         unmark().await;
@@ -173,6 +200,7 @@ async fn delete<F: Future<Output = ()>>(
 ) -> Outcome {
     let store = &shared.env.store;
     let cancelled = || either(&attempt.cancel, &shared.stop);
+    let _work = shared.user_work();
     let lock = shared.secret_lock(account);
     let guard = tokio::select! {
         guard = lock.lock() => guard,
@@ -183,18 +211,34 @@ async fn delete<F: Future<Output = ()>>(
     };
     let mut outcome = Outcome::of(SignOutResult::KeyringStillLocked);
     for _ in 0..3 {
+        // Before the deletion: what a service saved before it left the bus is found by it. No
+        // other prompt can come up meanwhile, as storing takes the lock.
+        let prompts = shared.with(|state| {
+            let live = state.live(account);
+            live.map(|live| live.record.prompts.clone())
+        });
+        let prompts = saving::left_open(shared, prompts.unwrap_or_default()).await;
         let error = match store.delete(key, cancelled()).await {
             Ok(found) => {
-                debug!(account = %account, found, "deleted an account's sign-in");
+                debug!(account = %account, found, prompts = prompts.len(), "deleted an account's sign-in");
                 shared.user_acted();
+                let queue = found == 0 || !prompts.is_empty();
+                shared.with(|state| {
+                    if let Some(live) = state.live_mut(account) {
+                        live.record.prompts = prompts;
+                    }
+                });
                 // Removed before the lock is let go: see the module documentation.
-                remove(shared, account, false);
+                remove(shared, account, queue);
                 drop(guard);
                 drop(lock);
                 // Should this write fail, the file still marks the account as signing out, and
                 // the next start finishes it.
                 shared.persist_or_log().await;
                 shared.release_secret_lock(account);
+                if queue {
+                    shared.deletions.notify_one();
+                }
                 shared.accounts_changed();
                 return Outcome::of(SignOutResult::Ok);
             }

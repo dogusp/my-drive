@@ -40,7 +40,7 @@ my-drive-test-bus.workspace = true
 proptest.workspace = true
 rustix = { workspace = true, features = ["process"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "process", "rt", "sync", "time"] }
 zbus = { workspace = true, features = ["p2p"] }
 
 [lints]

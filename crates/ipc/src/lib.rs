@@ -48,6 +48,7 @@
 //! | `AccountStatus` | method | `(s account) → a{sv}` | any | [`types::AccountStatus`] |
 //! | `AccountStorage` | method | `(s account) → a{sv}` | any | [`types::AccountStorage`] |
 //! | `AccountDetails` | method | `(s account) → a{sv}` | any | [`types::AccountDetails`] |
+//! | `AccountProblem` | method | `(s account) → a{sv}` | own | [`types::AccountProblem`]: the details behind an error state |
 //! | `CheckNow` | method | `(s account) → ()` | any | check the sign-in and the storage now; ignored while one runs or within 30 s of the last |
 //! | `CheckSecretStore` | method | `() → a{sv}` | any | [`types::SecretStoreState`] |
 //! | `UnlockKeyring` | method | `() → ()` | any | ask the store to unlock (or create) its default keyring; returns at once |
@@ -71,7 +72,8 @@
 //! digits ([`types::is_id`]); an operation id belongs to the connection that got it.
 //!
 //! The daemon's errors ([`DaemonError`]): `NotAllowed`, `UnknownAccount`, `UnknownSignIn`,
-//! `UnknownSignOut`, `InvalidArgument`, `Busy`, `Failed`, all under [`ERROR_PREFIX`].
+//! `UnknownSignOut`, `InvalidArgument`, `Busy`, `TooManyAccounts`, `TooManySignIns`, `Failed`,
+//! all under [`ERROR_PREFIX`].
 //!
 //! The interface carries names, states and progress, never tokens, pre-authenticated URLs or
 //! file contents. Every argument a method receives is untrusted input: ids are checked for their

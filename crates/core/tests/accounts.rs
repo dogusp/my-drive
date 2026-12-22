@@ -338,7 +338,7 @@ async fn a_new_client_id_signs_the_account_in_again_with_it() {
     assert!(!details.builtin_client_id);
     let file = world.account_file_json();
     assert_eq!(file["accounts"][0]["client_id"], OWN_CLIENT_ID);
-    assert!(file["accounts"][0].get("previous_client_id").is_none());
+    assert!(file["accounts"][0].get("other_client_ids").is_none());
     let last = world
         .microsoft
         .script(|script| script.token_requests.last().cloned())
@@ -363,7 +363,7 @@ async fn a_client_id_change_cut_short_keeps_the_id_that_works() {
     let mut file = world.account_file_json();
     let builtin = file["accounts"][0]["client_id"].clone();
     file["accounts"][0]["client_id"] = OWN_CLIENT_ID.into();
-    file["accounts"][0]["previous_client_id"] = builtin.clone();
+    file["accounts"][0]["other_client_ids"] = serde_json::json!([builtin]);
     std::fs::write(world.account_file(), file.to_string()).unwrap();
     world
         .microsoft
@@ -375,7 +375,7 @@ async fn a_client_id_change_cut_short_keeps_the_id_that_works() {
         let file: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         file["accounts"][0]["client_id"] == builtin
-            && file["accounts"][0].get("previous_client_id").is_none()
+            && file["accounts"][0].get("other_client_ids").is_none()
     })
     .await;
     wait_state(&daemon, &account, AccountState::SetupNotFinished).await;
@@ -512,6 +512,7 @@ async fn throttled_checks_say_so_and_check_now_waits_its_turn() {
 async fn showing_an_account_refreshes_an_old_figure() {
     let mut world = World::new(Some(KeyringState::Unlocked)).await;
     world.timing.stale = Duration::ZERO;
+    world.timing.check_now_gap = Duration::from_millis(1000);
     let mut daemon = world.core().await;
     let account = add(&world, &mut daemon, Account::Personal).await;
     tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -619,7 +620,7 @@ async fn no_account_is_added_past_the_limit() {
             .core
             .begin_sign_in(caller(1), "onedrive".to_owned(), None)
             .await,
-        Err(DaemonError::Busy(_))
+        Err(DaemonError::TooManyAccounts(_))
     ));
     daemon.stop().await;
 }
@@ -690,7 +691,10 @@ async fn without_a_store_refuse_keeps_the_account_and_defer_queues_the_deletion(
         Vec::<AccountSummary>::new()
     );
     let file = world.account_file_json();
-    assert_eq!(file["pending_key_deletions"][0], account.as_str());
+    assert_eq!(
+        file["pending_key_deletions"][0]["account"],
+        account.as_str()
+    );
     daemon.stop().await;
 
     // The queue survives a restart, and is done once the store answers.
@@ -845,4 +849,120 @@ async fn a_core_stopped_before_its_start_never_starts() {
         Err(DaemonError::Failed(_))
     ));
     assert!(!world.state_folder().exists());
+}
+
+/// Showing an account goes through the same gate as `CheckNow`: a window switching between
+/// pages (or a program calling `ReportView` in a loop) makes one check per gap at most.
+#[tokio::test]
+async fn showing_an_account_again_and_again_checks_once_per_gap() {
+    let mut world = World::new(Some(KeyringState::Unlocked)).await;
+    world.timing.stale = Duration::ZERO;
+    let mut daemon = world.core().await;
+    let account = add(&world, &mut daemon, Account::Personal).await;
+    let checks = world.microsoft.script(|script| script.quota_requests);
+    for _ in 0..10 {
+        for shown in [Some(account.clone()), None] {
+            daemon
+                .core
+                .report_view(caller(1), shown, Page::Account, true)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+    // The check that added the account was within the 30 seconds.
+    assert_eq!(
+        world.microsoft.script(|script| script.quota_requests),
+        checks
+    );
+    daemon.stop().await;
+}
+
+/// On a full disk the daemon starts with a file that is whole: an older format and a change cut
+/// short are done again at the next start. Only when the original was set aside must the new file
+/// be written. The disk is "full" for a process of its own, by the limit on the size of files.
+#[tokio::test]
+async fn a_full_disk_stops_the_start_only_when_the_original_was_set_aside() {
+    const CHILD: &str = "MY_DRIVE_TEST_FULL_DISK";
+    if let Some(bus) = std::env::var_os(CHILD) {
+        let connection = zbus::connection::Builder::address(bus.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let folder = std::path::PathBuf::from(std::env::var_os("MY_DRIVE_TEST_FOLDER").unwrap());
+        assert!(
+            std::fs::write(folder.join("probe"), "x").is_err(),
+            "the disk is not full"
+        );
+        let (core, _events) = my_drive_core::Core::new(my_drive_core::Environment {
+            store: my_drive_secrets::SecretStore::new(connection),
+            browser: std::sync::Arc::new(common::FakeBrowser::new(common::BrowserBehaviour::Fail)),
+            microsoft: std::sync::Arc::new(common::FakeMicrosoft::start().await),
+            state_folder: folder,
+            timing: common::fast_timing(),
+        });
+        let status = match core.start().await {
+            Ok(()) => 10 + i32::try_from(core.list_accounts().await.unwrap().len()).unwrap(),
+            Err(error) => {
+                eprintln!("{}", my_drive_log::chain(&error));
+                20
+            }
+        };
+        std::process::exit(status);
+    }
+
+    // A record as the daemon itself writes it.
+    let mut world = World::new(Some(KeyringState::Unlocked)).await;
+    let mut daemon = world.core().await;
+    add(&world, &mut daemon, Account::Personal).await;
+    daemon.stop().await;
+    let record = world.account_file_json()["accounts"][0].clone();
+    world.keyring = None;
+    let file = |version: u32, second: Option<&str>| {
+        let mut other = record.clone();
+        other["id"] = format!("{:032x}", 2).into();
+        other["name"] = "Other".into();
+        if let Some(pending) = second {
+            other["pending"] = pending.into();
+        }
+        serde_json::json!({
+            "version": version,
+            "accounts": [record, other],
+            "pending_key_deletions": [],
+        })
+        .to_string()
+    };
+    for (what, text, expected) in [
+        ("an older format", file(1, None), 12),
+        ("a change cut short", file(2, Some("signing_out")), 11),
+        (
+            "a record that breaks a rule",
+            file(2, Some("no such change")),
+            20,
+        ),
+    ] {
+        std::fs::create_dir_all(world.state_folder()).unwrap();
+        std::fs::write(world.account_file(), &text).unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_full_disk_stops_the_start_only_when_the_original_was_set_aside",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, world.bus.address())
+            .env("MY_DRIVE_TEST_FOLDER", world.state_folder())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(expected), "{what}: {said}");
+        // Nothing was lost: the file is as it was.
+        assert_eq!(
+            std::fs::read_to_string(world.account_file()).unwrap(),
+            text,
+            "{what}"
+        );
+    }
 }

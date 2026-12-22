@@ -194,6 +194,18 @@ impl Session {
         self.refresh_locked(&mut tokens).await
     }
 
+    /// Whether the session has stopped: Microsoft gave an answer that asking again cannot
+    /// change (the list is on [`Session`]), so every call returns that error without asking
+    /// Microsoft, and only a new sign-in helps. After an error from any call this tells one that
+    /// ended the sign-in from one that only that call met, without repeating the rule. Waits
+    /// for a refresh in progress.
+    ///
+    /// [`Error::SignInAgain`] can also come from Graph refusing a token that was just
+    /// refreshed; the session then goes on, and this is `false`.
+    pub async fn is_stopped(&self) -> bool {
+        self.inner.tokens.lock().await.stopped.is_some()
+    }
+
     /// The access token and its generation.
     pub(crate) async fn current(&self) -> Result<(AccessToken, u64), Error> {
         let mut tokens = self.inner.tokens.lock().await;

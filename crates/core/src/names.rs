@@ -2,36 +2,66 @@
 //! organisation's name for a work or school one ("Work" without it), with " 2", " 3"… when
 //! another account has that name already.
 
+use std::collections::{HashMap, HashSet};
+
 use my_drive_ipc::types::{NAME_MAX, is_forbidden_in_name};
 use my_drive_onedrive::{AccountIdentity, AccountKind};
 
-/// The default name of an account with `identity`; `taken` says whether a name is used by
-/// another account. The result always passes [`my_drive_ipc::types::check_name`].
-pub(crate) fn default_name(identity: &AccountIdentity, taken: impl Fn(&str) -> bool) -> String {
-    let base = match identity.kind() {
-        AccountKind::Personal => "Personal".to_owned(),
-        AccountKind::WorkOrSchool => identity
-            .organisation()
-            .map(clean)
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "Work".to_owned()),
-    };
-    let whole = truncate(&base, NAME_MAX);
-    if !taken(&whole) {
-        return whole;
-    }
-    for n in 2_u32.. {
-        let suffix = format!(" {n}");
-        let name = format!(
-            "{}{suffix}",
-            truncate(&base, NAME_MAX - suffix.chars().count()).trim_end()
-        );
-        if !taken(&name) {
-            return name;
+/// Room for the number after a name: " 1000" and more, as there are at most 1,000 accounts.
+const SUFFIX_ROOM: usize = 6;
+
+/// The names in use, and the next number to try for each base name, so naming many accounts
+/// of one organisation does not count from 2 for each of them.
+#[derive(Debug, Default)]
+pub(crate) struct Names {
+    used: HashSet<String>,
+    next: HashMap<String, u32>,
+}
+
+impl<S: Into<String>> FromIterator<S> for Names {
+    fn from_iter<I: IntoIterator<Item = S>>(used: I) -> Self {
+        Self {
+            used: used.into_iter().map(Into::into).collect(),
+            next: HashMap::new(),
         }
     }
-    // The loop above returns before `n` runs out: there are never 4 billion accounts.
-    base
+}
+
+impl Names {
+    /// The default name of an account with `identity` that no other account has, which is in
+    /// use from now on. It always passes [`my_drive_ipc::types::check_name`].
+    pub(crate) fn take_default(&mut self, identity: &AccountIdentity) -> String {
+        let base = match identity.kind() {
+            AccountKind::Personal => "Personal".to_owned(),
+            AccountKind::WorkOrSchool => identity
+                .organisation()
+                .map(clean)
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "Work".to_owned()),
+        };
+        let whole = truncate(&base, NAME_MAX);
+        if self.used.insert(whole.clone()) {
+            return whole;
+        }
+        // Counted per name as it is cut to make room for the number: long names that begin the
+        // same share their numbers.
+        let next = self
+            .next
+            .entry(truncate(&base, NAME_MAX - SUFFIX_ROOM))
+            .or_insert(2);
+        loop {
+            let suffix = format!(" {next}");
+            let name = format!(
+                "{}{suffix}",
+                truncate(&base, NAME_MAX - suffix.chars().count()).trim_end()
+            );
+            // There are never 4 billion accounts.
+            *next = next.saturating_add(1);
+            if self.used.insert(name.clone()) {
+                return name;
+            }
+        }
+    }
 }
 
 /// The organisation's name without the characters a name may not hold, white space collapsed,
@@ -92,47 +122,60 @@ mod tests {
         .unwrap()
     }
 
+    /// The default name of `identity` when `used` are taken.
+    fn default_name(identity: &AccountIdentity, used: &[&str]) -> String {
+        used.iter()
+            .copied()
+            .collect::<Names>()
+            .take_default(identity)
+    }
+
     #[test]
     fn names_follow_the_design() {
-        assert_eq!(default_name(&personal(), |_| false), "Personal");
+        assert_eq!(default_name(&personal(), &[]), "Personal");
+        assert_eq!(default_name(&personal(), &["Personal"]), "Personal 2");
         assert_eq!(
-            default_name(&personal(), |name| name == "Personal"),
-            "Personal 2"
-        );
-        assert_eq!(
-            default_name(&personal(), |name| ["Personal", "Personal 2"]
-                .contains(&name)),
+            default_name(&personal(), &["Personal", "Personal 2"]),
             "Personal 3"
         );
-        assert_eq!(
-            default_name(&work(Some("Contoso Ltd")), |_| false),
-            "Contoso Ltd"
-        );
-        assert_eq!(default_name(&work(None), |_| false), "Work");
-        assert_eq!(default_name(&work(Some(" \u{202e} ")), |_| false), "Work");
-        assert_eq!(
-            default_name(&work(Some("A\u{202e}B\n\tC")), |_| false),
-            "AB C"
-        );
+        assert_eq!(default_name(&work(Some("Contoso Ltd")), &[]), "Contoso Ltd");
+        assert_eq!(default_name(&work(None), &[]), "Work");
+        assert_eq!(default_name(&work(Some(" \u{202e} ")), &[]), "Work");
+        assert_eq!(default_name(&work(Some("A\u{202e}B\n\tC")), &[]), "AB C");
         // A name longer than 64 characters is cut before it is compared, so a second account
         // of the same organisation still gets " 2" (found by the property test below).
         let long = "Organisation ".repeat(8);
-        let first = default_name(&work(Some(&long)), |_| false);
+        let first = default_name(&work(Some(&long)), &[]);
         assert_eq!(first.chars().count(), 64);
-        let second = default_name(&work(Some(&long)), |name| name == first);
+        let second = default_name(&work(Some(&long)), &[&first]);
         assert!(second.ends_with(" 2"), "{second}");
         assert!(second.chars().count() <= 64);
     }
 
+    /// Naming is linear: counting from 2 for each account would take 50 million tries
+    /// here, most of a minute.
+    #[test]
+    fn naming_many_accounts_of_one_organisation_is_linear() {
+        let identity = work(Some("Contoso Ltd"));
+        let started = std::time::Instant::now();
+        let mut names = Names::default();
+        let mut last = String::new();
+        for _ in 0..10_000 {
+            last = names.take_default(&identity);
+        }
+        assert_eq!(last, "Contoso Ltd 10000");
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    }
+
     proptest! {
         #[test]
-        fn a_default_name_is_always_a_valid_name(organisation in ".{0,200}", taken in 0_usize..4) {
+        fn a_default_name_is_always_a_valid_name(organisation in ".{0,200}", others in 0_usize..12) {
             let identity = work(Some(&organisation));
-            let first = default_name(&identity, |_| false);
-            let mut used = vec![first.clone()];
-            for _ in 0..taken {
-                let next = default_name(&identity, |name| used.iter().any(|u| u == name));
-                used.push(next);
+            let mut names = Names::default();
+            let mut used = Vec::new();
+            for _ in 0..=others {
+                used.push(names.take_default(&identity));
             }
             for name in &used {
                 let checked = check_name(name);

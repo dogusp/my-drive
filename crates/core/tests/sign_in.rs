@@ -535,7 +535,7 @@ async fn only_four_sign_ins_run_at_once() {
             .core
             .begin_sign_in(caller(1), ONEDRIVE.to_owned(), None)
             .await,
-        Err(DaemonError::Busy(_))
+        Err(DaemonError::TooManySignIns(_))
     ));
     daemon.stop().await;
 }
@@ -598,5 +598,67 @@ async fn unknown_accounts_are_refused_everywhere() {
             )
             .await,
     );
+    daemon.stop().await;
+}
+
+/// What a failed sign-in shows has nothing of its secrets, should Microsoft's message repeat
+/// them: the PKCE verifier (by its length), the `state` (known), and the tokens (known). Nor has
+/// it characters that hide or turn text.
+#[tokio::test]
+async fn a_failed_sign_in_shows_none_of_its_secrets() {
+    let world = World::new(Some(KeyringState::Unlocked)).await;
+    let mut daemon = world.core().await;
+    let mut attempts = Vec::new();
+    for turn in 0..3 {
+        match turn {
+            0 => world.microsoft.script(|script| script.echo_secrets = true),
+            1 => world.microsoft.script(|script| {
+                script.echo_secrets = false;
+                script.echo_secrets_of_graph = true;
+            }),
+            _ => world.browser.set(BrowserBehaviour::Hang),
+        }
+        let opened = world.browser.opened().len();
+        let id = daemon
+            .core
+            .begin_sign_in(caller(1), ONEDRIVE.to_owned(), None)
+            .await
+            .unwrap();
+        if turn == 2 {
+            eventually(|| {
+                let opens = world.browser.opened().len() > opened;
+                async move { opens }
+            })
+            .await;
+            let address = world.browser.opened().pop().unwrap();
+            let url = url::Url::parse(&address).unwrap();
+            let (_, state) = url.query_pairs().find(|(name, _)| name == "state").unwrap();
+            // Inside a longer run: only who knows it takes out no more than it.
+            let message = format!("AADSTS1: \u{202e}state-{state}-ends");
+            common::redirect(
+                &address,
+                &[("error", "server_error"), ("error_description", &message)],
+            )
+            .await;
+        }
+        let (_, end) = daemon.events.sign_in(&id).await;
+        attempts.push(end.unwrap_err().details);
+    }
+    assert!(
+        attempts[0].contains("AADSTS70008: refused [removed] here"),
+        "{}",
+        attempts[0]
+    );
+    assert!(
+        attempts[1].contains("The token [removed] is not wanted here"),
+        "{}",
+        attempts[1]
+    );
+    assert!(
+        attempts[2].contains("AADSTS1: state-[removed]-ends"),
+        "{}",
+        attempts[2]
+    );
+    assert_eq!(daemon.core.list_accounts().await.unwrap(), Vec::new());
     daemon.stop().await;
 }

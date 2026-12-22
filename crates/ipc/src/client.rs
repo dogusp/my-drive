@@ -21,8 +21,8 @@ use crate::{
     BUS_NAME, CheckedOwner, Error, INTERFACE, OBJECT_PATH, OwnerCheck, OwnerError,
     error::{SERVICE_ANSWERS, error_name},
     types::{
-        AccountDetails, AccountStatus, AccountStorage, AccountSummary, Page, RenameResult,
-        SecretStoreState, SignOutData, StepData, WhenStoreUnreachable,
+        AccountDetails, AccountProblem, AccountStatus, AccountStorage, AccountSummary, Page,
+        RenameResult, SecretStoreState, SignOutData, StepData, WhenStoreUnreachable,
     },
 };
 
@@ -67,6 +67,10 @@ pub trait Daemon {
     /// An account's details.
     #[zbus(no_autostart)]
     fn account_details(&self, account: &str) -> zbus::Result<AccountDetails>;
+
+    /// What stands behind an account's error state.
+    #[zbus(no_autostart)]
+    fn account_problem(&self, account: &str) -> zbus::Result<AccountProblem>;
 
     /// Checks an account's sign-in and storage now.
     #[zbus(no_autostart)]
@@ -380,6 +384,16 @@ impl DaemonClient {
     /// As [`DaemonClient::account_status`].
     pub async fn account_details(&self, account: &str) -> Result<AccountDetails, Error> {
         self.call("AccountDetails", &(account,)).await
+    }
+
+    /// What stands behind an account's error state, for **Show details** (own).
+    ///
+    /// # Errors
+    ///
+    /// As [`DaemonClient::account_status`], and [`Error::NotAllowed`] when the daemon does not
+    /// take this program for ours.
+    pub async fn account_problem(&self, account: &str) -> Result<AccountProblem, Error> {
+        self.call("AccountProblem", &(account,)).await
     }
 
     /// Checks an account's sign-in and storage now.

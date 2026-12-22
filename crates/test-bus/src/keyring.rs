@@ -640,10 +640,6 @@ impl FakePrompter {
         answers: impl IntoIterator<Item = PromptAnswer>,
         otherwise: PromptAnswer,
     ) -> Result<Self, KeyringError> {
-        let connection = bus
-            .connect()
-            .await
-            .map_err(|error| KeyringError::Bus(bus_error(error)))?;
         let state = Arc::new(Mutex::new(PrompterState {
             answers: answers.into_iter().collect(),
             otherwise,
@@ -651,18 +647,14 @@ impl FakePrompter {
             exchanges: HashMap::new(),
             open: VecDeque::new(),
         }));
-        connection
-            .object_server()
-            .at(
-                PROMPTER_PATH,
-                Prompter {
-                    state: Arc::clone(&state),
-                },
-            )
-            .await
-            .map_err(KeyringError::Bus)?;
-        connection
-            .request_name(PROMPTER_NAME)
+        let prompter = Prompter {
+            state: Arc::clone(&state),
+        };
+        // Served by the builder, so that no call is lost before the object is listened for.
+        let connection = zbus::connection::Builder::address(bus.address())
+            .serve_at(PROMPTER_PATH, prompter)
+            .name(PROMPTER_NAME)
+            .build()
             .await
             .map_err(KeyringError::Bus)?;
         Ok(Self { connection, state })

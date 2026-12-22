@@ -190,6 +190,11 @@ pub struct Script {
     pub refresh_times: Vec<Instant>,
     /// The account Graph describes, whatever the token is for; `None`: the token's account.
     pub graph_as: Option<Account>,
+    /// The sign-in's code is refused, and refused requests are answered with every secret they
+    /// carried, hidden characters between them: the worst a message from outside could do.
+    pub echo_secrets: bool,
+    /// Graph refuses everything, with the access token in its message.
+    pub echo_secrets_of_graph: bool,
     /// How long Graph takes to describe the account (`/me`).
     pub identity_delay: Duration,
     /// How the quota is answered.
@@ -214,6 +219,8 @@ impl Default for Script {
             unknown_clients: Vec::new(),
             refresh_times: Vec::new(),
             graph_as: None,
+            echo_secrets: false,
+            echo_secrets_of_graph: false,
             identity_delay: Duration::ZERO,
             quota: QuotaAnswer::Figures {
                 used: 110_514_176,
@@ -275,6 +282,22 @@ fn unknown_client() -> ResponseTemplate {
     )
 }
 
+/// A refusal whose message repeats the secrets of the request `form`, with hidden characters.
+fn refusal_with_secrets(form: &HashMap<String, String>) -> ResponseTemplate {
+    let secrets: Vec<&str> = ["code_verifier", "refresh_token"]
+        .iter()
+        .filter_map(|name| form.get(*name).map(String::as_str))
+        .collect();
+    let message = format!(
+        "AADSTS70008: \u{202e}refused\u{2066} \u{200b}{}\u{feff} here",
+        secrets.join(" and ")
+    );
+    answer(
+        400,
+        &json!({ "error": "invalid_grant", "error_description": message, "error_codes": [70008] }),
+    )
+}
+
 /// The responder behind every path of the fake server.
 struct Responder(Arc<Mutex<Script>>);
 
@@ -297,6 +320,9 @@ impl Script {
         let grant = form.get("grant_type").cloned().unwrap_or_default();
         let client = form.get("client_id").cloned().unwrap_or_default();
         self.token_requests.push((grant.clone(), client.clone()));
+        if self.echo_secrets {
+            return refusal_with_secrets(&form);
+        }
         let account = match grant.as_str() {
             "authorization_code" => self.sign_in_as,
             "refresh_token" => {
@@ -404,6 +430,13 @@ impl Script {
                 &json!({ "error": { "code": "InvalidAuthenticationToken", "message": "Access token is empty." } }),
             );
         };
+        if self.echo_secrets_of_graph {
+            let message = format!("The token {bearer} is not wanted here");
+            return answer(
+                403,
+                &json!({ "error": { "code": "accessDenied", "message": message } }),
+            );
+        }
         if let Some(graph_as) = self.graph_as {
             account = graph_as;
         }
@@ -646,6 +679,16 @@ impl World {
     /// The account file, parsed.
     pub fn account_file_json(&self) -> Value {
         serde_json::from_str(&std::fs::read_to_string(self.account_file()).unwrap()).unwrap()
+    }
+
+    /// The accounts whose sign-ins the file queues for deletion.
+    pub fn queued(&self) -> Vec<String> {
+        self.account_file_json()["pending_key_deletions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["account"].as_str().unwrap().to_owned())
+            .collect()
     }
 
     /// A store on the private bus, for the tests to look into the keyring.

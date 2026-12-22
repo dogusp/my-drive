@@ -1,16 +1,22 @@
 //! How every failure of a sign-in becomes the `{code, details, …}` the window shows (DESIGN
 //! §7.3, §7.8), and what each error of the password store means for an account.
 //!
-//! `details` always starts with "my-drive error: {code}" and holds nothing secret: it is built
-//! from Microsoft's error fields ([`my_drive_onedrive::Error::details_text`]), the fixed sentences
-//! of this crate and the system's error text, never from a token, a code or an address with a
-//! query.
+//! `details` always starts with "my-drive error: {code}". It is built from the fixed sentences of
+//! this crate, the system's error text and Microsoft's error fields
+//! ([`my_drive_onedrive::Error::details_text`]), never from a token, a code or an address with a
+//! query. Microsoft's message is text from outside, which nothing promises to be free of them: every
+//! text goes through [`crate::details::tidy`], which says what it finds and what it cannot.
 
 use std::fmt::Write as _;
 
 use my_drive_ipc::types::{SignInError, StatusReason, codes};
 use my_drive_onedrive::{ClientId, Error as ProviderError};
 use my_drive_secrets::Error as StoreError;
+
+use crate::{
+    details::{self, Known},
+    status::StoreBlock,
+};
 
 /// A failed sign-in, boxed: [`SignInError`] is large, and it travels through every step.
 pub(crate) type Failure = Box<SignInError>;
@@ -25,8 +31,9 @@ pub(crate) fn missing_reason(error: &StoreError) -> StatusReason {
     }
 }
 
-/// The first line of every `details`, and the error chain after it.
-fn details(code: &str, body: Option<String>) -> String {
+/// The first line of every `details`, and `body` after it, tidied; the secrets in `known` are
+/// taken out.
+fn details(code: &str, body: Option<String>, known: &Known) -> String {
     let mut text = format!("my-drive error: {code}\n");
     if let Some(body) = body {
         text.push_str(&body);
@@ -34,7 +41,63 @@ fn details(code: &str, body: Option<String>) -> String {
             text.push('\n');
         }
     }
-    text
+    details::tidy(&text, known)
+}
+
+/// The details of an answer of Microsoft's that signed an account out: they are kept in the
+/// account file with the reason ([`crate::file::SignedOutRecord`]).
+pub(crate) fn signed_out(error: &ProviderError, known: &Known) -> String {
+    details(error.code(), error.details_text(), known)
+}
+
+/// The details of a sign-out that failed at `what`, a fixed sentence, with `error`.
+pub(crate) fn sign_out_failed(what: &str, error: &str) -> String {
+    let body = format!("What failed: {what}\nError: {error}\n");
+    details(codes::LOCAL_FAILURE, Some(body), &Known::default())
+}
+
+/// The details of what the password store said when an account's sign-in was needed, `block`
+/// being the state it gave the account (`None`: it answered, and holds no sign-in for it).
+/// `error` is the store's, when it was one.
+pub(crate) fn store_state(block: Option<StoreBlock>, error: Option<&StoreError>) -> String {
+    let (code, what) = match block {
+        None => (
+            "missing",
+            "The password store's default keyring is unlocked and holds no sign-in for this \
+             account.",
+        ),
+        Some(StoreBlock::Locked) => (
+            "keyring_locked",
+            "The keyring that holds the sign-in is locked, or the password store shows no \
+             keyring.",
+        ),
+        Some(StoreBlock::NoDefaultKeyring) => (
+            codes::NO_DEFAULT_KEYRING,
+            "The password store has keyrings, but none is the default.",
+        ),
+        Some(StoreBlock::Missing(_)) => (
+            codes::NO_SECRET_STORE,
+            "The password store could not be used.",
+        ),
+    };
+    let body = match error {
+        Some(error) => format!("{what}\n{}", chain("reading the sign-in", error)),
+        None => what.to_owned(),
+    };
+    details(code, Some(body), &Known::default())
+}
+
+/// The details of an account whose renewed sign-in waits to be stored: the password store wants
+/// to show a prompt, which background work never lets it.
+pub(crate) fn renewed_sign_in_waits() -> String {
+    details(
+        "keyring_locked",
+        Some(
+            "A renewed sign-in waits to be saved: the password store asks for permission first."
+                .to_owned(),
+        ),
+        &Known::default(),
+    )
 }
 
 /// What failed and the system's error, as `details` lines.
@@ -52,7 +115,7 @@ fn chain(what: &str, error: &(dyn std::error::Error + 'static)) -> String {
 fn plain(code: &str, body: Option<String>) -> SignInError {
     SignInError {
         code: code.to_owned(),
-        details: details(code, body),
+        details: details(code, body, &Known::default()),
         ..SignInError::default()
     }
 }
@@ -103,10 +166,13 @@ pub(crate) fn from_store(error: &StoreError, creating: bool) -> Failure {
 }
 
 /// An error of Microsoft's side or of the sign-in itself. `client_id` builds the administrator
-/// consent address.
-pub(crate) fn from_provider(error: &ProviderError, client_id: &ClientId) -> Failure {
+/// consent address; `known` are the secrets of this sign-in so far.
+pub(crate) fn from_provider(error: &ProviderError, client_id: &ClientId, known: &Known) -> Failure {
     let code = error.code();
-    let mut result = Box::new(plain(code, error.details_text()));
+    let mut result = Box::new(SignInError {
+        details: details(code, error.details_text(), known),
+        ..plain(code, None)
+    });
     match error {
         ProviderError::Aborted => return aborted(),
         ProviderError::AdminConsentRequired {
@@ -151,7 +217,11 @@ mod tests {
             from_store(&StoreError::NoKeyring, false),
             from_store(&StoreError::TimedOut, false),
             from_store(&StoreError::Cancelled, false),
-            from_provider(&ProviderError::TimedOut, &ClientId::builtin()),
+            from_provider(
+                &ProviderError::TimedOut,
+                &ClientId::builtin(),
+                &Known::default(),
+            ),
             local("opening a file", &std::io::Error::other("disk on fire")),
             already_added("x"),
         ];
@@ -201,6 +271,7 @@ mod tests {
                 details: Box::default(),
             },
             &ClientId::builtin(),
+            &Known::default(),
         );
         assert_eq!(consent.code, "admin_consent_required");
         assert_eq!(consent.organisation.as_deref(), Some("Contoso"));
@@ -216,6 +287,7 @@ mod tests {
                 retry_after: Some(Duration::from_secs(600)),
             },
             &ClientId::builtin(),
+            &Known::default(),
         );
         assert!(throttled.retry_at.unwrap() >= crate::unix_now() + 599);
         let missing = from_provider(
@@ -223,6 +295,7 @@ mod tests {
                 missing: vec!["User.Read"],
             },
             &ClientId::builtin(),
+            &Known::default(),
         );
         assert_eq!(missing.missing, Some(vec!["User.Read".to_owned()]));
         assert!(missing.details.contains("Missing permissions: User.Read"));
@@ -231,10 +304,16 @@ mod tests {
                 signed_in_as: "b@example.com".to_owned(),
             },
             &ClientId::builtin(),
+            &Known::default(),
         );
         assert_eq!(other.other_email.as_deref(), Some("b@example.com"));
         assert_eq!(
-            from_provider(&ProviderError::Aborted, &ClientId::builtin()).code,
+            from_provider(
+                &ProviderError::Aborted,
+                &ClientId::builtin(),
+                &Known::default()
+            )
+            .code,
             "aborted"
         );
     }

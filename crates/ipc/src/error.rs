@@ -112,8 +112,16 @@ pub enum DaemonError {
     /// An argument is out of its bounds: a malformed client id, an unknown provider, page or
     /// choice, a text too long.
     InvalidArgument(String),
-    /// The account is signing in or signing out already; or too many sign-ins run at once.
+    /// The account is signing in or signing out already; or the sign-in's page is not ready
+    /// yet (`SignInAddress`).
     Busy(String),
+    /// `BeginSignIn`: my-drive keeps as many accounts as it can (1,000); one has to be removed
+    /// first (DESIGN §7.3).
+    TooManyAccounts(String),
+    /// `BeginSignIn`, `ReauthenticateAccount`, `SetClientId`: as many sign-ins run at once as
+    /// my-drive allows (4), for all windows and the command line together; one has to end first
+    /// (DESIGN §7.3).
+    TooManySignIns(String),
     /// Something on the daemon's side failed (its account list could not be written).
     Failed(String),
 }
@@ -132,6 +140,8 @@ impl DaemonError {
             "UnknownSignOut" => Self::UnknownSignOut(message),
             "InvalidArgument" => Self::InvalidArgument(message),
             "Busy" => Self::Busy(message),
+            "TooManyAccounts" => Self::TooManyAccounts(message),
+            "TooManySignIns" => Self::TooManySignIns(message),
             "Failed" => Self::Failed(message),
             _ => return None,
         })
@@ -177,8 +187,36 @@ pub(crate) fn error_name(error: &zbus::Error) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::Error;
+    use super::{DaemonError, Error};
     use std::error::Error as _;
+
+    /// Each of the daemon's errors goes out under its own name and is read back as itself.
+    #[test]
+    fn every_daemon_error_has_a_name_of_its_own() {
+        let text = || "why".to_owned();
+        let errors = [
+            DaemonError::NotAllowed(text()),
+            DaemonError::UnknownAccount(text()),
+            DaemonError::UnknownSignIn(text()),
+            DaemonError::UnknownSignOut(text()),
+            DaemonError::InvalidArgument(text()),
+            DaemonError::Busy(text()),
+            DaemonError::TooManyAccounts(text()),
+            DaemonError::TooManySignIns(text()),
+            DaemonError::Failed(text()),
+        ];
+        let mut names = std::collections::HashSet::new();
+        for error in errors {
+            let name = zbus::DBusError::name(&error).to_string();
+            assert!(name.starts_with(crate::ERROR_PREFIX), "{name}");
+            assert_eq!(DaemonError::from_reply(&name, "why"), Some(error));
+            assert!(names.insert(name));
+        }
+        assert_eq!(
+            DaemonError::from_reply("io.github.dogusp.MyDrive.Error.FromTheFuture", ""),
+            None
+        );
+    }
 
     #[test]
     fn messages_name_the_failure_and_keep_the_cause() {

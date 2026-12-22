@@ -311,7 +311,12 @@ for desktop in "${desktops[@]}"; do
             echo "run.sh: the systemd container did not start" >&2
             result=2
         else
-            supervise podman exec "$name" timeout 120 systemctl is-system-running --wait \
+            # `--wait` waits for the boot, but fails at once while systemd has not made its
+            # socket yet, which a busy machine shows: asked again until it has, within the limit.
+            # shellcheck disable=SC2016 # expanded by the container's shell
+            supervise podman exec "$name" timeout 120 sh -c \
+                'until [ -S /run/systemd/private ]; do sleep 0.2; done
+                 exec systemctl is-system-running --wait' \
                 >"$work/state" 2>&1 || true
             state=$(tail -n 1 "$work/state")
             case "$state" in

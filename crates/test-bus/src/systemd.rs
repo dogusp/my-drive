@@ -112,41 +112,26 @@ impl FakeSystemd {
     ///
     /// [`Error::Bus`] when it cannot connect, serve its objects or take the name.
     pub async fn serve(bus: &TestBus, answer: Answer) -> Result<Self, Error> {
-        let connection = bus.connect().await?;
         let state = Arc::new(Mutex::new(State {
             answer,
             asked: Vec::new(),
         }));
-        let objects = connection.object_server();
-        objects
-            .at(
-                "/org/freedesktop/systemd1",
-                Manager {
-                    state: Arc::clone(&state),
-                },
-            )
-            .await
-            .map_err(Error::Bus)?;
-        objects
-            .at(
-                UNIT_PATH,
-                Unit {
-                    state: Arc::clone(&state),
-                },
-            )
-            .await
-            .map_err(Error::Bus)?;
-        objects
-            .at(
-                UNIT_PATH,
-                Service {
-                    state: Arc::clone(&state),
-                },
-            )
-            .await
-            .map_err(Error::Bus)?;
-        connection
-            .request_name(SYSTEMD_NAME)
+        let manager = Manager {
+            state: Arc::clone(&state),
+        };
+        let unit = Unit {
+            state: Arc::clone(&state),
+        };
+        let service = Service {
+            state: Arc::clone(&state),
+        };
+        // Served by the builder, so that no call is lost before the objects are listened for.
+        let connection = zbus::connection::Builder::address(bus.address())
+            .serve_at("/org/freedesktop/systemd1", manager)
+            .serve_at(UNIT_PATH, unit)
+            .serve_at(UNIT_PATH, service)
+            .name(SYSTEMD_NAME)
+            .build()
             .await
             .map_err(Error::Bus)?;
         Ok(Self { connection, state })

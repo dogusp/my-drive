@@ -16,8 +16,8 @@ mod support;
 use std::{future::pending, time::Duration};
 
 use my_drive_secrets::{
-    APPLICATION, AccountKey, Availability, Error, ExposeSecret, ItemLabel, SCHEMA, SecretStore,
-    SecretString, Unlocked,
+    APPLICATION, AccountKey, Availability, Error, ExposeSecret, ItemLabel, PromptOwner, SCHEMA,
+    SecretStore, SecretString, StoreChanges, Unlocked,
 };
 use my_drive_test_bus::TestBus;
 use support::{Behaviour, ChangeMode, FakeService, ROOT, SessionMode, UnlockMode};
@@ -544,60 +544,74 @@ async fn calls_without_prompts_show_none() {
     assert_eq!(service.count("Prompt"), 0);
 }
 
-/// `wait_for_change` ends on a signal of the service and when the service quits or starts, and
-/// never starts one.
+/// A watch sees the service's signals and the service starting and quitting, and never starts
+/// one; it follows a service that comes later.
 #[tokio::test]
-async fn changes_of_the_service_end_the_wait() {
+async fn a_watch_sees_every_change_of_the_service() {
+    async fn soon(changes: &mut StoreChanges) {
+        tokio::time::timeout(Duration::from_secs(10), changes.next())
+            .await
+            .expect("the change was not seen")
+            .unwrap();
+    }
+    async fn quiet(changes: &mut StoreChanges) {
+        let waited = tokio::time::timeout(Duration::from_millis(200), changes.next()).await;
+        assert!(waited.is_err(), "{waited:?}");
+    }
     let bus = TestBus::builder().start_or_fail();
     let store = store_on(&bus).await;
-    // No service: the wait ends when one starts.
-    let waiting = {
-        let store = store_on(&bus).await;
-        tokio::spawn(async move { store.wait_for_change(pending()).await })
-    };
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!waiting.is_finished());
+    let watch = store.watch().await.unwrap();
+    let mut changes = watch.changes();
+    quiet(&mut changes).await;
+    // One starts.
     let service = FakeService::serve(&bus, Behaviour::default()).await;
-    tokio::time::timeout(Duration::from_secs(10), waiting)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-
-    // A keyring created: its signal ends the wait.
-    let waiting = {
-        let store = store_on(&bus).await;
-        tokio::spawn(async move { store.wait_for_change(pending()).await })
-    };
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!waiting.is_finished());
+    soon(&mut changes).await;
+    quiet(&mut changes).await;
+    // A keyring created.
     service.add_collection("login", false);
     service.announce().await;
-    tokio::time::timeout(Duration::from_secs(10), waiting)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-
-    // The service quits.
-    let waiting = {
-        let store = store_on(&bus).await;
-        tokio::spawn(async move { store.wait_for_change(pending()).await })
-    };
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!waiting.is_finished());
+    soon(&mut changes).await;
+    quiet(&mut changes).await;
+    // It quits, and another takes its place.
     service.quit().await;
-    tokio::time::timeout(Duration::from_secs(10), waiting)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    soon(&mut changes).await;
+    let service = FakeService::serve(&bus, Behaviour::default()).await;
+    soon(&mut changes).await;
+    quiet(&mut changes).await;
+    service.announce().await;
+    soon(&mut changes).await;
+}
 
-    // Cancelled.
-    assert!(matches!(
-        store.wait_for_change(after(100)).await,
-        Err(Error::Cancelled)
-    ));
+/// A change between taking the changes and waiting for the next one is not missed, and signals
+/// nobody waits for do not hold up the connection.
+#[tokio::test]
+async fn a_change_before_the_wait_is_not_missed() {
+    let bus = TestBus::builder().start_or_fail();
+    let service = FakeService::with_default_keyring(&bus, Behaviour::default()).await;
+    let store = store_on(&bus).await;
+    let watch = store.watch().await.unwrap();
+    let mut changes = watch.changes();
+    for _ in 0..500 {
+        service.announce().await;
+    }
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), store.availability())
+            .await
+            .expect("unread signals held up the connection")
+            .unwrap(),
+        Availability::Unlocked
+    );
+    tokio::time::timeout(Duration::from_secs(10), changes.next())
+        .await
+        .expect("a change before the wait was missed")
+        .unwrap();
+    // Only changes after it was given out count.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut later = watch.changes();
+    let waited = tokio::time::timeout(Duration::from_millis(200), later.next()).await;
+    assert!(waited.is_err(), "{waited:?}");
+    drop(watch);
+    assert!(matches!(later.next().await, Err(Error::BusClosed(_))));
 }
 
 #[tokio::test]
@@ -1034,4 +1048,134 @@ async fn a_service_replaced_during_a_wait_is_reported() {
         matches!(result, Err(Error::ServiceVanished(_))),
         "{result:?}"
     );
+}
+
+/// A service that answers `IsLocked` for a collection it says is unlocked: the store reports
+/// both as they are, and it is up to the caller not to ask in a loop.
+#[tokio::test]
+async fn a_service_that_contradicts_itself_reads_as_locked_and_unlocked() {
+    let bus = TestBus::builder().start_or_fail();
+    let service = FakeService::with_default_keyring(
+        &bus,
+        Behaviour {
+            create_item: ChangeMode::ClaimsLocked,
+            ..Behaviour::default()
+        },
+    )
+    .await;
+    let store = store_on(&bus).await;
+    let error = store
+        .store_without_prompt(&account("acc"), &label(), &token("new"), pending())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Locked), "{error:?}");
+    assert_eq!(store.availability().await.unwrap(), Availability::Unlocked);
+    assert_eq!(service.count("Prompt"), 0);
+}
+
+/// A prompt left by a cancelled store still stores the token when the user accepts it later, and
+/// the store says who may do so until that service is gone.
+#[tokio::test]
+async fn a_prompt_left_open_is_told_and_may_store_later() {
+    let bus = TestBus::builder().start_or_fail();
+    let service = FakeService::with_default_keyring(
+        &bus,
+        Behaviour {
+            create_item: ChangeMode::PromptHanging,
+            ..Behaviour::default()
+        },
+    )
+    .await;
+    let store = store_on(&bus).await;
+    let told = std::sync::Mutex::new(None);
+    let result = store
+        .store_telling(
+            &account("a"),
+            &label(),
+            &token("late"),
+            |owner| {
+                // Told before the user can see anything.
+                assert_eq!(service.count("Prompt"), 0);
+                *told.lock().unwrap() = Some(owner);
+                std::future::ready(())
+            },
+            async {
+                while service.open_prompts() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            },
+        )
+        .await;
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    let owner = told.lock().unwrap().take().unwrap();
+    assert_eq!(owner.service(), service.unique_name().as_str());
+    assert_eq!(
+        PromptOwner::new(owner.bus(), owner.service()).as_ref(),
+        Some(&owner)
+    );
+    assert!(store.may_still_ask(&owner).await.unwrap());
+    assert_eq!(service.secrets_of("a"), Vec::<Vec<u8>>::new());
+    service.answer_newest_prompt(true).await;
+    assert_eq!(service.secrets_of("a"), [b"late".to_vec()]);
+
+    // One the user turns down in the end stores nothing.
+    let shown = async {
+        while service.open_prompts() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let result = store
+        .store(&account("b"), &label(), &token("never"), shown)
+        .await;
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    service.answer_open_prompts(false).await;
+    assert_eq!(service.secrets_of("b"), Vec::<Vec<u8>>::new());
+    assert!(store.may_still_ask(&owner).await.unwrap());
+
+    // Another bus is another session, even with a service of the same name.
+    let elsewhere = PromptOwner::new(&"0".repeat(32), owner.service()).unwrap();
+    assert!(!store.may_still_ask(&elsewhere).await.unwrap());
+    service.quit().await;
+    let mut alive = true;
+    for _ in 0..200 {
+        alive = store.may_still_ask(&owner).await.unwrap();
+        if !alive {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!alive);
+    assert_eq!(PromptOwner::new("short", ":1.1"), None);
+    assert_eq!(PromptOwner::new(owner.bus(), "org.example.Name"), None);
+}
+
+/// The clean-up after a store shows nothing and leaves no prompt behind in the service: a
+/// deletion the service wants to ask about is taken back.
+#[tokio::test]
+async fn cleaning_up_takes_back_the_prompts_of_its_deletions() {
+    let bus = TestBus::builder().start_or_fail();
+    let service = FakeService::with_default_keyring(
+        &bus,
+        Behaviour {
+            delete: ChangeMode::Prompt,
+            ..Behaviour::default()
+        },
+    )
+    .await;
+    // An older copy, in another collection so the store does not replace it.
+    let other = service.add_collection("other", false);
+    service.add_item(&other, &ours("a"), b"old", 0);
+    let store = store_on(&bus).await;
+    store_token(&store, "a", "new").await.unwrap();
+    assert_eq!(service.secrets_of("a").len(), 2);
+    assert_eq!(service.count("Delete"), 1);
+    assert_eq!(service.count("Prompt"), 0);
+    assert_eq!(service.count("Dismiss"), 1);
+
+    // An item that does not hold what was stored.
+    service.behaviour(|behaviour| behaviour.corrupt_stored = true);
+    let result = store_token(&store, "b", "x").await;
+    assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+    assert_eq!(service.count("Prompt"), 0);
+    assert_eq!(service.count("Dismiss"), 2);
 }

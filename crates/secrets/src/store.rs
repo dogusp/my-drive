@@ -13,6 +13,7 @@ use std::{
 
 use futures_util::StreamExt;
 use secrecy::{ExposeSecret, SecretString};
+use tokio::sync::watch;
 use zbus::{
     Connection, MessageStream, OwnedObjectPath, OwnedVariant, Variant,
     message::{Message, Type as MessageType},
@@ -94,6 +95,55 @@ pub enum Unlocked {
     KeyringCreated,
 }
 
+/// A running watch of the Secret Service ([`SecretStore::watch`]): counts the service's signals
+/// (a collection created, changed or deleted, an item changed, a keyring locked or unlocked)
+/// and the changes of who owns `org.freedesktop.secrets` (a service starting, quitting or
+/// replaced). Dropping it ends the watch.
+#[derive(Debug)]
+pub struct StoreWatch {
+    changes: watch::Receiver<u64>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl StoreWatch {
+    /// The changes from now on. Take it **before** looking at the store: a change between the
+    /// look and the wait then ends the wait at once instead of being missed.
+    #[must_use]
+    pub fn changes(&self) -> StoreChanges {
+        let mut changes = self.changes.clone();
+        changes.mark_unchanged();
+        StoreChanges { changes }
+    }
+}
+
+impl Drop for StoreWatch {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The changes of the Secret Service since [`StoreWatch::changes`] gave it out.
+#[derive(Debug)]
+pub struct StoreChanges {
+    changes: watch::Receiver<u64>,
+}
+
+impl StoreChanges {
+    /// Waits until something about the Secret Service may have changed since this was given
+    /// out, or since the last call returned; several changes at once count as one. Dropping
+    /// the future loses nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::BusClosed`] when the session bus connection closed or the watch ended.
+    pub async fn next(&mut self) -> Result<(), Error> {
+        self.changes
+            .changed()
+            .await
+            .map_err(|_| Error::BusClosed(None))
+    }
+}
+
 /// The refresh tokens of my-drive's accounts in the user's Secret Service (GNOME Keyring,
 /// KWallet, KeePassXC, oo7…), and nowhere else (ARCHITECTURE §8).
 ///
@@ -135,13 +185,22 @@ pub enum Unlocked {
 /// single call to the service or the bus is limited to the call timeout ([`CALL_TIMEOUT`]),
 /// after which it fails with [`Error::TimedOut`].
 ///
-/// Neither closes the desktop's dialog: the store never sends `Prompt.Dismiss`, because GNOME
-/// Keyring before 51 aborts when an unlock prompt is dismissed ("Fix crash when prompt is
-/// dismissed \[!110, #37\]" in its 51.0 NEWS; Debian 13 ships 48), which would take the user's
-/// whole keyring down. The dialog stays for the user to answer or close, and what they answer
-/// still applies. At most one prompt of a store is open at a time (`docs/DESIGN.md` §4.5); a
+/// Neither closes the desktop's dialog: the store never sends `Prompt.Dismiss` for a prompt it
+/// showed, because GNOME Keyring before 51 aborts when an open unlock prompt is dismissed ("Fix
+/// crash when prompt is dismissed \[!110, #37\]" in its 51.0 NEWS; Debian 13 ships 48), which
+/// would take the user's whole keyring down. The dialog stays for the user to answer or close,
+/// and what they answer still applies. At most one prompt of a store is open at a time (`docs/DESIGN.md` §4.5); a
 /// second call waits for the first. GNOME Keyring itself also queues an unlock behind a dialog
 /// left open (tested); other services may show a second dialog.
+///
+/// The one `Prompt.Dismiss` the store sends is for a prompt it never showed: a service that
+/// wants permission for a change answers [`SecretStore::store_without_prompt`] or
+/// [`SecretStore::delete_without_prompt`], or the clean-up after a store, with a prompt, and the
+/// store hands it back, so the
+/// service keeps neither the prompt nor the change waiting in it. GNOME Keyring never gives one
+/// for these calls, in any state: its `CreateItem` and `Item.Delete` answer at once or refuse
+/// with `IsLocked` (its source, and `tests/keyring.rs` run on releases 48 and 51, 2026-12-22).
+/// The specification allows it, so other services may.
 ///
 /// # What the daemon has to do
 ///
@@ -149,6 +208,9 @@ pub enum Unlocked {
 ///   that overlaps a delete can leave the token behind. When an account is being signed out,
 ///   the daemon drops any store still pending for it (a refresh that rotated the token) rather
 ///   than run it after the delete.
+/// - Remember the prompts that a cancelled store leaves open ([`SecretStore::store_telling`]):
+///   the user may accept one after the account was signed out and its token deleted, and the
+///   service then stores the token. The daemon deletes again until no such prompt can be left.
 /// - After every token it loads or refreshes, compare the identity the provider reports with the
 ///   one recorded for the account (ARCHITECTURE §8): the store cannot vouch for an item's origin.
 ///
@@ -364,8 +426,9 @@ impl SecretStore {
     }
 
     /// Tells the service a prompt it returned will not be shown (`Prompt.Dismiss` before
-    /// `Prompt.Prompt`, which shows nothing), so it does not keep it. Best effort: a service
-    /// that does not answer keeps it until it times it out itself.
+    /// `Prompt.Prompt`, which shows nothing), so it does not keep it. Never for a prompt that was
+    /// shown, nor for one of `Unlock` or `CreateCollection` (see the type's documentation).
+    /// Best effort: a service that does not answer keeps it until it times it out itself.
     async fn forget_prompt(&self, owner: &OwnedUniqueName, prompt: &OwnedObjectPath) {
         if let Err(error) = self
             .call(
@@ -381,65 +444,89 @@ impl SecretStore {
         }
     }
 
-    /// Waits, without prompting and without starting a service, until something about the
-    /// Secret Service may have changed: the service sends any signal (a collection created,
-    /// changed or deleted, an item changed, a keyring locked or unlocked), or another program
-    /// takes or leaves `org.freedesktop.secrets` (a service starting, quitting or replaced).
-    /// For a daemon waiting on a store state other than locked (no keyring, no default one, a
-    /// service that went away) to look again as soon as it may have changed.
+    /// Starts watching the Secret Service, without starting one: from this call's return on,
+    /// every change is seen ([`StoreWatch`]). One watch serves any number of waits.
     ///
     /// # Errors
     ///
-    /// [`Error::Cancelled`] when `cancel` completed first; [`Error::BusClosed`] when the
-    /// session bus connection closed; [`Error::TimedOut`] or [`Error::Bus`] when the bus cannot
-    /// be asked.
-    pub async fn wait_for_change(&self, cancel: impl Future<Output = ()>) -> Result<(), Error> {
-        cancellable(cancel, async {
-            // Owner changes first, so a change between asking for the owner and subscribing to
-            // its signals is seen.
-            let mut owners = self.owner_changes().await?;
-            let reply = self.bus_call("NameHasOwner", &(SERVICE_NAME,)).await?;
-            let has_owner: bool = body(&reply, "NameHasOwner")?;
-            let mut signals = if has_owner {
-                let reply = self.bus_call("GetNameOwner", &(SERVICE_NAME,)).await;
-                match reply {
-                    Ok(reply) => {
-                        let owner: String = body(&reply, "GetNameOwner")?;
-                        let rule = zbus::MatchRule::builder()
-                            .msg_type(MessageType::Signal)
-                            .sender(owner.as_str())
-                            .build()
-                            .map_err(Error::Bus)?;
-                        Some(self.subscribe(rule, 64).await?)
-                    }
-                    // It left between the two calls: that is a change.
-                    Err(Error::Bus(_)) => return Ok(()),
-                    Err(error) => return Err(error),
+    /// [`Error::BusClosed`], [`Error::TimedOut`] or [`Error::Bus`] when the bus cannot be asked.
+    pub async fn watch(&self) -> Result<StoreWatch, Error> {
+        // Owner changes first, so a service that starts or goes between this and the
+        // subscription to its signals is seen.
+        let owners = self.owner_changes().await?;
+        let signals = self.service_signals().await?;
+        let (sender, changes) = watch::channel(0);
+        let watcher = Self {
+            connection: self.connection.clone(),
+            prompt: tokio::sync::Mutex::new(()),
+            call_timeout: self.call_timeout,
+            recheck: self.recheck,
+        };
+        // A task of its own takes the signals as they come: a stream nobody reads would hold up
+        // everything else on the connection once its queue is full.
+        let task = tokio::spawn(watcher.count_changes(owners, signals, sender));
+        Ok(StoreWatch { changes, task })
+    }
+
+    /// Every signal of the service that owns the name now; `None` when nobody does.
+    async fn service_signals(&self) -> Result<Option<MessageStream>, Error> {
+        let reply = match self.bus_call("GetNameOwner", &(SERVICE_NAME,)).await {
+            Ok(reply) => reply,
+            Err(Error::Bus(error))
+                if error_name(&error).as_deref()
+                    == Some("org.freedesktop.DBus.Error.NameHasNoOwner") =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let owner: String = body(&reply, "GetNameOwner")?;
+        let rule = zbus::MatchRule::builder()
+            .msg_type(MessageType::Signal)
+            .sender(owner.as_str())
+            .build()
+            .map_err(Error::Bus)?;
+        self.subscribe(rule, 64).await.map(Some)
+    }
+
+    /// Counts the changes of the service in `changes` until the connection closes.
+    async fn count_changes(
+        self,
+        mut owners: MessageStream,
+        mut signals: Option<MessageStream>,
+        changes: watch::Sender<u64>,
+    ) {
+        loop {
+            let signal = async {
+                match signals.as_mut() {
+                    Some(signals) => signals.next().await,
+                    None => std::future::pending().await,
                 }
-            } else {
-                None
             };
-            loop {
-                let signal = async {
-                    match signals.as_mut() {
-                        Some(signals) => signals.next().await,
-                        None => std::future::pending().await,
+            tokio::select! {
+                signal = signal => if signal.is_none() {
+                    return;
+                },
+                change = owners.next() => {
+                    if change.is_none() {
+                        return;
                     }
-                };
-                tokio::select! {
-                    signal = signal => return match signal {
-                        Some(_) => Ok(()),
-                        None => Err(Error::BusClosed(None)),
-                    },
-                    change = owners.next() => match change {
-                        Some(Ok(_)) => return Ok(()),
-                        Some(Err(_)) => {}
-                        None => return Err(Error::BusClosed(None)),
-                    },
+                    // Another service, or none: its signals from here on, and only then the
+                    // count, so whoever looks because of it misses nothing after.
+                    signals = loop {
+                        match self.service_signals().await {
+                            Ok(signals) => break signals,
+                            Err(Error::BusClosed(_)) => return,
+                            Err(error) => {
+                                tracing::debug!(%error, "cannot follow the password store's signals yet");
+                                tokio::time::sleep(self.recheck).await;
+                            }
+                        }
+                    };
                 }
             }
-        })
-        .await
+            changes.send_modify(|count| *count = count.wrapping_add(1));
+        }
     }
 
     /// Stores `token` as the sign-in of `account`, replacing the one stored before.
@@ -467,8 +554,63 @@ impl SecretStore {
         token: &SecretString,
         cancel: impl Future<Output = ()>,
     ) -> Result<(), Error> {
-        self.store_with(Prompts::Allowed, account, label, token, cancel)
+        self.store_telling(account, label, token, |_| std::future::ready(()), cancel)
             .await
+    }
+
+    /// [`SecretStore::store`], telling the caller who is about to ask the user: when the service
+    /// asks for a prompt to allow the change, `before_prompt` runs to its end with the service
+    /// that will show it, and only then is the prompt shown. The prompt outlives this call when it
+    /// is cancelled or fails, and the service stores the token should the user accept it later, for
+    /// as long as [`SecretStore::may_still_ask`] says so. `Ok` and [`Error::Dismissed`] say that
+    /// the prompt is over.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`SecretStore::store`].
+    pub async fn store_telling<F, D>(
+        &self,
+        account: &AccountKey,
+        label: &ItemLabel,
+        token: &SecretString,
+        before_prompt: F,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<(), Error>
+    where
+        F: FnOnce(PromptOwner) -> D,
+        D: Future<Output = ()>,
+    {
+        self.store_with(Some(before_prompt), account, label, token, cancel)
+            .await
+    }
+
+    /// Whether a prompt `owner` showed may still be answered: it is still on this bus. `false`
+    /// is final: a bus never gives a unique name twice, and another bus is another session,
+    /// whose services ended with it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::BusClosed`], [`Error::TimedOut`], [`Error::Protocol`] or [`Error::Bus`] when the
+    /// bus cannot be asked.
+    pub async fn may_still_ask(&self, owner: &PromptOwner) -> Result<bool, Error> {
+        if self.bus_id().await? != owner.bus {
+            return Ok(false);
+        }
+        let reply = self
+            .bus_call("NameHasOwner", &(owner.service.as_str(),))
+            .await?;
+        body(&reply, "NameHasOwner")
+    }
+
+    /// The bus's own id: 32 hexadecimal digits, new for every bus that is started.
+    async fn bus_id(&self) -> Result<String, Error> {
+        let reply = self.bus_call("GetId", &()).await?;
+        let id: String = body(&reply, "GetId")?;
+        if PromptOwner::is_bus_id(&id) {
+            Ok(id)
+        } else {
+            Err(Error::Protocol("the bus gave an id that is none"))
+        }
     }
 
     /// [`SecretStore::store`] for work the user did not start (a token Microsoft rotated in the
@@ -486,22 +628,27 @@ impl SecretStore {
         token: &SecretString,
         cancel: impl Future<Output = ()>,
     ) -> Result<(), Error> {
-        self.store_with(Prompts::Refused, account, label, token, cancel)
-            .await
+        let none = None::<fn(PromptOwner) -> std::future::Ready<()>>;
+        self.store_with(none, account, label, token, cancel).await
     }
 
-    async fn store_with(
+    /// Stores with a prompt, `before_prompt` called first, or with none when it is `None`.
+    async fn store_with<F, D>(
         &self,
-        prompts: Prompts,
+        before_prompt: Option<F>,
         account: &AccountKey,
         label: &ItemLabel,
         token: &SecretString,
         cancel: impl Future<Output = ()>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), Error>
+    where
+        F: FnOnce(PromptOwner) -> D,
+        D: Future<Output = ()>,
+    {
         cancellable(cancel, async {
             let session = self.open_session(KeyPair::generate()?).await?;
             let result = self
-                .store_in(&session, prompts, account, label, token)
+                .store_in(&session, before_prompt, account, label, token)
                 .await;
             session.close().await;
             result
@@ -509,14 +656,18 @@ impl SecretStore {
         .await
     }
 
-    async fn store_in(
+    async fn store_in<F, D>(
         &self,
         session: &Session,
-        prompts: Prompts,
+        before_prompt: Option<F>,
         account: &AccountKey,
         label: &ItemLabel,
         token: &SecretString,
-    ) -> Result<(), Error> {
+    ) -> Result<(), Error>
+    where
+        F: FnOnce(PromptOwner) -> D,
+        D: Future<Output = ()>,
+    {
         let owner = &session.owner;
         let Some(collection) = self.default_collection_of(owner).await? else {
             return Err(Error::NoKeyring);
@@ -557,11 +708,17 @@ impl SecretStore {
                     "CreateItem returned neither an item nor a prompt",
                 ));
             }
-            if prompts == Prompts::Refused {
+            let Some(before_prompt) = before_prompt else {
                 self.forget_prompt(owner, &prompt).await;
                 return Err(Error::PromptNeeded);
-            }
-            let result = self.prompt_once(owner, &prompt).await?;
+            };
+            let asks = PromptOwner {
+                bus: self.bus_id().await?,
+                service: owner.to_string(),
+            };
+            let _one_prompt = self.prompt.lock().await;
+            before_prompt(asks).await;
+            let result = self.run_prompt(owner, &prompt).await?;
             item = OwnedObjectPath::try_from(result)
                 .map_err(|_| Error::Protocol("the CreateItem prompt did not return an item"))?;
             if is_none(&item) {
@@ -657,8 +814,10 @@ impl SecretStore {
         }
     }
 
-    /// Deletes every stored token of `account` and returns how many items it found to delete
-    /// (0 when there was none). Needs only the account key, so a deletion the daemon had to
+    /// Deletes every stored token of `account` and returns how many items it found to delete.
+    /// 0 is no proof that none exists: a keyring the service does not show (a KeePassXC database
+    /// or a KWallet wallet that is closed while another one is the default) may hold one, so
+    /// the daemon keeps such a deletion queued. Needs only the account key, so a deletion the daemon had to
     /// postpone can run later without the token (`docs/DESIGN.md` §9.4, "Remove anyway"). An
     /// item that another program deleted meanwhile counts as deleted. When the service asks for
     /// a prompt to allow a deletion, the call waits for the user like [`SecretStore::unlock`].
@@ -1040,7 +1199,9 @@ impl SecretStore {
         Ok(session.key.open(&Sealed { iv, ciphertext })?)
     }
 
-    /// Deletes `item` without prompting, logging a failure; for cleaning up.
+    /// Deletes `item` without prompting, logging a failure; for cleaning up. A service that wants
+    /// to ask the user first gets its prompt back unshown, and the item stays: it is still found
+    /// under the account's key, and goes with the account.
     async fn delete_quietly(&self, owner: &OwnedUniqueName, item: &OwnedObjectPath) {
         let deleted = self
             .call(
@@ -1051,8 +1212,19 @@ impl SecretStore {
                 &(),
             )
             .await;
-        if deleted.is_err() {
-            tracing::debug!(item = item.as_str(), "could not delete a stored item");
+        let deleted = match deleted {
+            Ok(reply) => match body::<OwnedObjectPath>(&reply, "Delete") {
+                Ok(prompt) if is_none(&prompt) => Ok(()),
+                Ok(prompt) => {
+                    self.forget_prompt(owner, &prompt).await;
+                    Err(Error::PromptNeeded)
+                }
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
+        };
+        if let Err(error) = deleted {
+            tracing::debug!(item = item.as_str(), %error, "could not delete a stored item");
         }
     }
 
@@ -1298,6 +1470,42 @@ async fn cancellable<T>(
         biased;
         result = body => result,
         () = cancel => Err(Error::Cancelled),
+    }
+}
+
+/// The service that shows a prompt, as long as it is on the bus it was on then: see
+/// [`SecretStore::store_telling`]. Both parts are the bus's own ids and say nothing of the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptOwner {
+    bus: String,
+    service: String,
+}
+
+impl PromptOwner {
+    /// The owner whose [`PromptOwner::bus`] and [`PromptOwner::service`] were kept; `None` when
+    /// they are not a bus's id and a unique bus name.
+    #[must_use]
+    pub fn new(bus: &str, service: &str) -> Option<Self> {
+        (Self::is_bus_id(bus) && OwnedUniqueName::try_from(service).is_ok()).then(|| Self {
+            bus: bus.to_owned(),
+            service: service.to_owned(),
+        })
+    }
+
+    fn is_bus_id(text: &str) -> bool {
+        text.len() == 32 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }
+
+    /// The id of the bus.
+    #[must_use]
+    pub fn bus(&self) -> &str {
+        &self.bus
+    }
+
+    /// The service's unique name on it.
+    #[must_use]
+    pub fn service(&self) -> &str {
+        &self.service
     }
 }
 
@@ -1555,7 +1763,7 @@ mod tests {
             drop(assert_send(
                 store.delete_without_prompt(&key, std::future::pending()),
             ));
-            drop(assert_send(store.wait_for_change(std::future::pending())));
+            drop(assert_send(store.watch()));
         }
         let _ = check;
     }
@@ -1711,7 +1919,13 @@ mod tests {
         };
         let label = ItemLabel::sign_in("OneDrive", "zero@example.com");
         store
-            .store_in(&session, Prompts::Allowed, &account, &label, &token)
+            .store_in(
+                &session,
+                Some(|_| std::future::ready(())),
+                &account,
+                &label,
+                &token,
+            )
             .await
             .unwrap();
         session.close().await;

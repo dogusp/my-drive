@@ -220,6 +220,23 @@ pub struct AccountDetails {
     pub builtin_client_id: bool,
 }
 
+/// What stands behind a state that comes from an error: `AccountProblem`'s answer, for the
+/// status header's **Show details** and the signed-out rows' buttons (DESIGN §5.2, §5.4).
+/// Own-only, as it carries Microsoft's messages. Keys with nothing to say are absent.
+#[derive(Debug, Clone, PartialEq, Eq, Default, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}")]
+pub struct AccountProblem {
+    /// Plain text for **Show details**, first line "my-drive error: {code}": for every state
+    /// that comes from an error. Absent when the state is none, or when it was recorded by a
+    /// my-drive that kept no details.
+    pub details: Option<String>,
+    /// The organisation's display name, for a work or school account whose name is known.
+    pub organisation: Option<String>,
+    /// For [`StatusReason::AdminConsentRequired`] only: the address an administrator approves
+    /// my-drive at, built from fixed parts and validated GUIDs (DESIGN §7.3).
+    pub admin_consent_address: Option<String>,
+}
+
 /// What the password store can do right now (`CheckSecretStore`, DESIGN §7.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 #[zbus(signature = "s")]
@@ -658,6 +675,7 @@ mod tests {
         assert_eq!(AccountStatus::SIGNATURE, "a{sv}");
         assert_eq!(AccountStorage::SIGNATURE, "a{sv}");
         assert_eq!(AccountDetails::SIGNATURE, "a{sv}");
+        assert_eq!(AccountProblem::SIGNATURE, "a{sv}");
         assert_eq!(SecretStoreState::SIGNATURE, "a{sv}");
         assert_eq!(SignInError::SIGNATURE, "a{sv}");
         assert_eq!(StepData::SIGNATURE, "a{sv}");

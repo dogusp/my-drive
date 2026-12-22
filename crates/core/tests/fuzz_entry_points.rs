@@ -6,6 +6,36 @@ use proptest::prelude::*;
 
 /// A file as the daemon writes it, with one account.
 const WRITTEN: &str = r#"{
+  "version": 2,
+  "accounts": [
+    {
+      "id": "0123456789abcdef0123456789abcdef",
+      "provider": "onedrive",
+      "name": "Personal",
+      "identity": {
+        "kind": "personal",
+        "user_id": "0a1b2c3d4e5f6a7b",
+        "drive_id": "0a1b2c3d4e5f6a7b",
+        "drive_type": "personal",
+        "email": "person@example.com"
+      },
+      "client_id": "ad35f57e-d23f-4a68-a1fb-42d6b1c559c8",
+      "other_client_ids": ["12345678-90ab-cdef-1234-567890abcdef"],
+      "prompts": [
+        { "bus": "0123456789abcdef0123456789abcdef", "service": ":1.42", "open": 2 }
+      ],
+      "signed_out": { "reason": "ended", "details": "my-drive error: sign_in_again\n" }
+    }
+  ],
+  "pending_key_deletions": [
+    { "account": "fedcba9876543210fedcba9876543210", "prompts": [
+      { "bus": "0123456789abcdef0123456789abcdef", "service": ":1.7", "open": 1 }
+    ] }
+  ]
+}"#;
+
+/// The same account in the file format 1 wrote.
+const WRITTEN_BY_FORMAT_1: &str = r#"{
   "version": 1,
   "accounts": [
     {
@@ -19,7 +49,9 @@ const WRITTEN: &str = r#"{
         "drive_type": "personal",
         "email": "person@example.com"
       },
-      "client_id": "ad35f57e-d23f-4a68-a1fb-42d6b1c559c8"
+      "client_id": "ad35f57e-d23f-4a68-a1fb-42d6b1c559c8",
+      "previous_client_id": "12345678-90ab-cdef-1234-567890abcdef",
+      "signed_out": "ended"
     }
   ],
   "pending_key_deletions": ["fedcba9876543210fedcba9876543210"]
@@ -28,6 +60,7 @@ const WRITTEN: &str = r#"{
 #[test]
 fn a_written_file_and_broken_ones_are_read_without_panicking() {
     assert_eq!(account_file(WRITTEN.as_bytes()), 1);
+    assert_eq!(account_file(WRITTEN_BY_FORMAT_1.as_bytes()), 1);
     assert_eq!(account_file(b""), 0);
     assert_eq!(account_file(b"{"), 0);
     assert_eq!(account_file(br#"{"version": 99}"#), 0);
@@ -51,9 +84,12 @@ proptest! {
 
     #[test]
     fn a_written_file_cut_or_changed_anywhere_reads_back(at in 0..WRITTEN.len(), byte in any::<u8>()) {
-        let mut bytes = WRITTEN.as_bytes().to_vec();
-        let _ = account_file(&bytes[..at]);
-        bytes[at] = byte;
-        let _ = account_file(&bytes);
+        for written in [WRITTEN, WRITTEN_BY_FORMAT_1] {
+            let mut bytes = written.as_bytes().to_vec();
+            let at = at % bytes.len();
+            let _ = account_file(&bytes[..at]);
+            bytes[at] = byte;
+            let _ = account_file(&bytes);
+        }
     }
 }

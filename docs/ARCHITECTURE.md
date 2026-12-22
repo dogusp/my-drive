@@ -158,7 +158,10 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
   overwrites it; 2026-12-15). Connecting to the bus and claiming
   the name are bounded (25 s, the bus's own activation timeout; exit 1 when it runs out), every
   method call has the same limit, and `SIGTERM` or `SIGINT` stop the daemon at any point, start-up
-  included. `SIGTERM` and `SIGINT` release the name and exit 0; so does the end of the session bus.
+  included. The name is asked for only once a call to the daemon's own connection was answered
+  (2026-12-22): zbus begins to take calls in the background and never answers one that comes
+  before, and the call that started the daemon comes the moment it has the name. `SIGTERM` and
+  `SIGINT` release the name and exit 0; so does the end of the session bus.
   The window starts the daemon through D-Bus activation once, when the window itself starts; after
   the user quits, or the daemon stops while the window is open, the window does not start it again
   until the user asks (`docs/DESIGN.md` §4.5) and leaves that page by itself when the name has an
@@ -304,13 +307,17 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
   are `a{sv}` and choices snake-case strings (`crates/ipc/src/types.rs`). Constant properties
   `Version`, `Providers` (`a(ss)`) and `RedirectUri`; methods for any admitted caller:
   `ListAccounts`, `AccountStatus`, `AccountStorage`, `AccountDetails`, `CheckNow`,
-  `CheckSecretStore`, `UnlockKeyring`; methods for our own window and CLI only: `BeginSignIn`,
+  `CheckSecretStore`, `UnlockKeyring`; methods for our own window and CLI only:
+  `AccountProblem` (2026-12-22), `BeginSignIn`,
   `CancelSignIn`, `SignInAddress`, `ReauthenticateAccount`, `SetClientId`, `RenameAccount`,
   `SignOut`, `CancelSignOut`, `ReportView`; signals `AccountsChanged()` and `AccountChanged(s)`
   to everyone (names only), `SignInProgress(s, s, a{sv})` and `SignOutProgress(s, s, a{sv})` to
   the connection that started the operation only (a unicast signal, which reaches it without a
   match rule; the client subscribes before it starts). Errors: `NotAllowed`, `UnknownAccount`,
-  `UnknownSignIn`, `UnknownSignOut`, `InvalidArgument`, `Busy`, `Failed`. Where this differs
+  `UnknownSignIn`, `UnknownSignOut`, `InvalidArgument`, `Busy`, `TooManyAccounts`,
+  `TooManySignIns`, `Failed`. The two "too many" errors (2026-12-22) replace a `Busy` the window
+  could only tell apart by counting accounts itself; `Busy` now always means that this very
+  account is signing in or out already. Where this differs
   from DESIGN §15.8, and why:
   - `Accounts`, `AccountStatus(account)`, `AccountStorage(account)` and `AccountDetails(account)`
     are **methods**, not properties: a property takes no argument, D-Bus gives no caller check or
@@ -331,6 +338,12 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
     `blocked_by_policy`, `permissions_not_granted` and `client_refused` (Microsoft refuses the
     app registration: a user's own client id deleted, `invalid_client`, `unauthorized_client`,
     or another lasting client error to a refresh).
+  - `AccountProblem(account)` (2026-12-22) answers `a{sv}`: `details`, the text behind **Show
+    details** (first line "my-drive error: {code}"), `organisation`, and `admin_consent_address`
+    for `admin_consent_required` only, each left out when there is none. The details of a
+    signed-out reason come from the account file, those of a password store state (and of
+    `missing`) are made anew each time the store is asked. Own-only, as Microsoft's messages may
+    name people and tenants; `AccountChanged` is sent when the answer changes.
   - `ListAccounts` fails with `Failed` like every other call when the core could not start: an
     empty list would say "no accounts".
   - Not built yet: `Quitting` (with `Quit`, M6) and the Flatpak handshake (`Hello`, `Prove`).
@@ -351,8 +364,10 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
   executable is `my-drive` or `my-drive-cli` in the daemon's own folder (`/proc/self/exe`'s
   folder), and "another program of the user" otherwise, which may make only the "any" calls.
   Refusals are logged with the caller's unique name, never its arguments: the first of each
-  caller at info, later ones at debug, so a program calling in a loop cannot fill the journal (the
-  daemon remembers up to 4,096 refused names, then starts again). Reading the properties
+  caller at info, later ones at debug (the daemon remembers up to 4,096 refused names, then starts
+  again), and at most ten at info in ten minutes for all callers together (2026-12-22): a program
+  that connects anew for every call has a new name each time, and must not fill the journal
+  either. Reading the properties
   (`Version`, `RedirectUri`, `Providers`) is not checked: they are constants of the installed
   program, the same for every caller. A caller that leaves the bus while its call starts a
   sign-in or reports a view is found out when the call returns (`NameHasOwner`, answered in order
@@ -367,26 +382,51 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
   most) before it gives the name up.
   - **The account file**, `$XDG_STATE_HOME/my-drive/accounts.json` (`~/.local/state/my-drive/`),
     beside the window's `window.toml`: what the daemon keeps of each account between runs, never a
-    token. JSON (`"version": 1`), because M1 keeps a handful of records written whole; the state
+    token. JSON (`"version": 2`), because M1 keeps a handful of records written whole; the state
     database of the sync engine (`crates/state`, SQLite) comes with M2 and may take the accounts
     over then. Per account: a random 128-bit id (never reused), the provider, the name, the
     canonical identity (§5), the client id, why it is signed out (the reasons above but
-    `missing`), the last storage figure with its time; and the queue of sign-ins to delete from
-    the password store. The folder is made 0700 and must be ours and not a link; the file is
+    `missing`) with the details Microsoft gave, the last storage figure with its time; and the
+    queue of sign-ins to delete from the password store. An account and a queue entry also carry
+    the password store's prompts that may still save a sign-in for it (**Signing out** below).
+    Version 2 (2026-12-22) added the details, the prompts and a list of client ids (below); a
+    version 1 file is converted as it is read (no details, no prompts). The details of every
+    error, kept or only shown, are tidied where they are built (`crates/core/src/details.rs`,
+    2026-12-22), as Microsoft's message in them is text from outside: control characters and those
+    that hide themselves or turn the direction of text are taken out (line breaks stay); the
+    secrets the daemon holds at that moment are replaced by "[removed]" wherever they appear whole
+    (a sign-in's `state` and tokens; for an account's check its refresh token, the newest one it
+    rotated to, and the access token), and so is every unbroken run that looks like one, 64 or
+    more characters a token could be made of or 43 or more of the base64url alphabet, the length
+    of our `state` and PKCE verifier (Microsoft's ids are 36 characters); and they are cut to 4
+    KiB. The authorisation code and the verifier never leave `crates/onedrive`, so the daemon
+    cannot compare them: a code shorter than those runs would not be recognised. The folder is made 0700 and must be ours and not a link; the file is
     0600, at most 16 MiB, opened without following links and without blocking (a FIFO in its
     place is refused, not waited on), and written atomically (a new file in the same folder with
     `O_EXCL`, synced, renamed over the old one, the folder synced; a test kills a writer at
     random moments and finds a whole file every time). Every new field or value raises `version`,
-    so a version-1 file with something this build does not know was not written by my-drive:
+    so a file with something this build does not know was not written by my-drive:
     unknown fields are refused, not carried along (2026-12-15, after review). A file that cannot
-    be read (not JSON, an unknown field at the top, more than 1,000 accounts) is renamed aside
+    be read (not JSON, an unknown field at the top, more than 1,000 accounts) is moved aside
     (`accounts.json.set-aside-<time>`) and the daemon starts without accounts; when only some
     records break a rule (unreadable, an unknown field, a duplicate or malformed id, an unknown
     provider), they are dropped and the original is kept under that name too before the cleaned
     file replaces it. The sign-in of a dropped record is left in the password store, never
-    queued for deletion: the record may be a newer my-drive's. The deletion queue holds at most
-    10,000 ids without duplicates; past it the oldest entry is given up (logged), its sign-in left
-    in the store. A file of a newer version stops the daemon with exit status 4, which the unit
+    queued for deletion: the record may be a newer my-drive's. Of the files set aside
+    (2026-12-22) the newest five are kept, each for 30 days at most, as they hold the accounts'
+    e-mail addresses (looked at when the daemon starts and once a day; one dated in the future by a
+    wrong clock counts from when it is first seen), a file whose very bytes are kept already is not kept
+    twice (a daemon that stops before it writes the cleaned file would add one at every start),
+    and when the original cannot be kept, as a copy or, on a full disk, as a second name for it,
+    the daemon does not start: it never overwrites a file it could not read. It does not start
+    either when, after setting the original aside, it cannot write the cleaned file. An older
+    format and a change cut short lose nothing by not being written (the next start does them
+    again), so on a full disk the daemon logs that and goes on (2026-12-22). The deletion queue
+    takes no new **Remove anyway** at 10,000 entries (2026-12-22; before, it gave up the oldest,
+    whose sign-in then stayed in the store with nothing that remembered it): that sign-out ends
+    in `failed` and changes nothing, and `BeginSignIn` for a new account answers `Failed`. What
+    is queued without asking (an addition cut short, a sign-out that found nothing) has room
+    above that. A file of a newer version stops the daemon with exit status 4, which the unit
     does not restart, and is left alone. The parser is total and has a fuzz target
     (`crates/core/fuzz`, `account_file`): any bytes, and whatever it reads reads back as itself
     once written again; the largest file allowed reads in well under a second (a test).
@@ -394,10 +434,13 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
     its token is stored and loses the mark after; one being signed out is marked `signing_out`
     before its token is deleted. At start a marked record is dropped and its token queued for
     deletion, so a crash never leaves half an account or one the user removed. A change of client
-    id writes the new id with the old one as `previous_client_id` before the new token is stored;
-    if the daemon stops in between, or the store is cut short (cancelled, no answer), the next
-    check tries the current id and, when Microsoft's answer stops the session (any of the reasons
-    above but another account's sign-in), the other one, and keeps whichever works.
+    id writes the new id with the old one among `other_client_ids` before the new token is stored;
+    if the daemon stops in between, or the store is cut short (cancelled, no answer), the stored
+    token may be for either. A list (2026-12-22), because a second change may be cut short before
+    the first is settled, and the token may then be for any of the three; at 16 a further change
+    is refused. The next check tries the current id and, when Microsoft's answer stops the session
+    (any of the reasons above but another account's sign-in), each of the others, and keeps the
+    one that works; when none does, the account keeps the id it had and the answer that one got.
   - **Each account's task** loads its token, builds its session and checks the account: it renews
     the access token when due, then reads the identity and compares it with the stored one before
     anything else (§5, §12); another account's tokens sign it out with `account_mismatch`, kept
@@ -409,8 +452,9 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
     other OAuth client error to a refresh) signs the account out with its reason, kept in the
     file, and drops the session: nothing more is asked of Microsoft until the user signs in again
     (2026-12-15, after review). Failures wait one minute, doubling to 30; a throttled answer waits
-    Microsoft's time, never less than that doubling wait. `CheckNow` wakes the task at most once
-    in 30 seconds, counted from the last check and from the last wake-up, whatever the account's
+    Microsoft's time, never less than that doubling wait. `CheckNow` and `ReportView` go through
+    one gate (2026-12-22; `ReportView` had none): together they wake the task at most once in 30
+    seconds, counted from the last check and from the last wake-up, whatever the account's
     state, and never before the time a throttled answer gave. A refresh token Microsoft rotates
     is stored by the account's writer, and only once that session's identity check passed: a
     personal account's ID token cannot name the account, so until then the token is held in
@@ -419,16 +463,26 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
     waiting for an unlock when the keyring is locked; signing out or signing in again stops the
     writer first, an account being added or signed out starts no task, and the writer checks
     under the account's lock that the account is not being signed out, which the sign-out holds
-    until the record is gone: no old token is written after a new one or after a deletion.
+    until the record is gone: no old token is written after a new one or after a deletion. A
+    check cut short by the end of its task no longer reads as running (`checking`, 2026-12-22).
   - **Background work never prompts** (2026-12-15, after review). The account's task waits for a
     locked keyring instead of unlocking it; the writer and the deletion queue store and delete
     with `SecretStore::store_without_prompt` and `delete_without_prompt`, which hand a prompt the
     store asks for back to it unshown (`Prompt.Dismiss` before `Prompt.Prompt`). The account then
     reads "keyring locked", and the work waits for the user's next own dealing with the store
     (**Unlock** in the window, a sign-in or sign-out that reached it); only then is the prompt
-    shown, once. A store that shows no keyring, no default one or does not answer is watched for
+    shown, once. Whatever the user starts with the store meanwhile (a sign-in, a sign-out, an
+    unlock) makes the background work let go of a prompt it has open first, and none opens until
+    that is done (2026-12-22): one prompt is waited for at a time, and the user must never wait
+    behind one they did not ask for. A store that shows no keyring, no default one or does not answer is watched for
     changes (its signals, a service starting, quitting or replaced) and tried again at once,
-    with the doubling wait as a bound.
+    with the doubling wait as a bound. Since 2026-12-22 one watch runs as long as the core
+    (`SecretStore::watch`), and each try notes where it stood before it asks the store, so a
+    change that comes between the answer and the wait is not missed; an account whose sign-in is
+    `missing` waits for changes in the same way, and is searched once more after the store said
+    its keyring is open, as it may have opened just after the first search; and a store that
+    answers "locked" while it says it is unlocked is asked again after the doubling wait, never
+    in a loop.
   - **Signing in** follows DESIGN §7.3: the store is made ready before any browser opens (unlock,
     or create the keyring); the browser is opened through the portal and, when none opens, the
     address waits for **Copy sign-in address**; the identity is read; a new account already added
@@ -443,9 +497,33 @@ Folder names are short; Cargo package names carry the project's prefix (`my-driv
     asks the store to open a keyring as it does to unlock one (`waiting_for_keyring`), and a
     queued deletion stays queued. Should the user create a new keyring at that prompt instead,
     a sign-in kept in a keyring the store no longer opens cannot be reached by any program; it
-    stays there. The queue lives in the account file and is worked through whenever the store
-    answers (at start, after an unlock, when a keyring or a Secret Service appears), without
-    ever prompting by itself. Nothing is revoked at Microsoft: a public client has no
+    stays there. A deletion that finds nothing while the default keyring is open is no proof
+    either (2026-12-22): the sign-in may be in another keyring that is closed (KeePassXC with a
+    second database open, a KWallet wallet), and the store does not say so. The account is then
+    removed as asked, the result is `ok`, and the sign-in joins the queue. The user is not told: there
+    is nothing for them to do, and most often the sign-in is simply gone.
+    **When an entry ends** (2026-12-22): only when its sign-in was found and deleted while no
+    prompt could save another. Age ends none. Microsoft's table of 90 days covers its
+    organisations' accounts and has no row for personal ones
+    (<https://learn.microsoft.com/entra/identity-platform/refresh-tokens#token-lifetime>), and its
+    page for apps like this one says their refresh tokens have no specified lifetime
+    (<https://learn.microsoft.com/entra/identity-platform/v2-oauth2-auth-code-flow>), so no time
+    makes a hidden sign-in harmless; a limit of our own would lose track of one that works, and
+    would depend on the computer's clock. An entry kept for good costs a line in the file and a
+    search now and then, and the queue is bounded.
+    **Prompts left open** (2026-12-22): my-drive never closes a prompt the store showed (§8), so one
+    left behind by a cancelled sign-in again, by the sign-out itself, by a rotated sign-in or by the
+    daemon stopping can still be accepted, and the store then saves the sign-in after the account
+    was signed out. So each prompt to save a sign-in is counted on the account, by the bus's id and
+    the store's unique name there, and written to the file before it is shown; it is taken off when
+    the store says it was answered. A sign-out with one left queues the sign-in even when it found
+    and deleted one, and the entry outlives its deletions until the store that showed the prompt
+    has left the bus, at the latest at the end of the session; the next sign-in found then ends
+    it. An account being added needs none of this: the first sign-in found is its only one. The queue lives in the account file and is
+    worked through whenever the store answers (at start, after an unlock, when a keyring or a
+    Secret Service appears, when an entry is added), without ever prompting by itself. Every pass
+    tries every entry (2026-12-22), so one that cannot be deleted holds up no other; a prompt left
+    open is let go of when an entry is added or the user starts something with the store. Nothing is revoked at Microsoft: a public client has no
     per-app revocation, and revoking the user's sessions would sign them out everywhere.
 - **Threads:** the daemon is a Tokio runtime. In the window, Qt's main thread draws; a Tokio thread
   holds the D-Bus proxy and delivers its signals to the Qt thread with `qt_thread().queue`.
@@ -1156,12 +1234,15 @@ Everything goes through freedesktop standards, and through the portal when runni
     keyrings but no default; `Dismissed` is `keyring_still_locked`; `Cancelled` is `aborted`;
     every other error is `no_secret_store` with a reason: `not_running` (`NoService`),
     `no_encryption` (`EncryptionUnsupported`) or `not_answering` (the rest, the cause in the
-    details). `SignOut(refuse)` answers `ok`, `keyring_still_locked` (also when the store shows
+    details). `SignOut(refuse)` answers `ok` (also when the open default
+    keyring holds no sign-in for the account, or a prompt left open may save one later: it is then
+    queued, §4), `keyring_still_locked` (also when the store shows
     no keyring and the user does not open or create one), `no_secret_store{reason}` (`not_running`
     or `not_answering`: a deletion opens no encrypted session, so `no_encryption` never comes),
     `no_default_keyring` (the store has keyrings but no default), `cancelled`, or `failed` with
     details when the account file cannot be written (the account stays as it was);
-    `SignOut(defer)` queues the deletion for every store error. An account's task makes the same
+    `SignOut(defer)` queues the deletion for every store error, and is `failed` when the queue is
+    full (§4). An account's task makes the same
     errors its state (`keyring_locked`, `no_default_keyring`, `secret_store_missing{reason}`);
     `PromptNeeded`, which only the calls that never prompt return, is `keyring_locked` until the
     user deals with the store; a store that answers but holds no sign-in is
@@ -1185,13 +1266,22 @@ Everything goes through freedesktop standards, and through the portal when runni
     `Unlock` with no prompt while things stay locked (it unlocks in a window of its own) is
     waited for like any other unlock; `Dismissed` means only that the service said the prompt
     was dismissed, and a prompt that ends without that while something is still locked is
-    `Locked`. Cancelling a wait never sends `Prompt.Dismiss`: GNOME Keyring before 51 aborts
+    `Locked`. A prompt the service showed is never dismissed (`Prompt.Dismiss`), not even when
+    the wait is cancelled: GNOME Keyring before 51 aborts
     when an unlock prompt is dismissed ("Fix crash when prompt is dismissed [!110, #37]" in
     its 51.0 NEWS; Debian 13 ships 48.0, Fedora 45 51.1), which would take down the user's whole
     keyring, and the service's version is not visible over D-Bus (inside Flatpak not even which
     service it is). The dialog stays for the user to answer or close, and what they answer still
     applies; with GNOME Keyring a second request queues behind it (tested), other services may
-    show a second dialog.
+    show a second dialog. What a left prompt may still save is remembered (§4, "Prompts left
+    open"). `Prompt.Dismiss` is sent in one case only, checked on 2026-12-22: to
+    hand back a prompt that was never shown, when `CreateItem` or `Item.Delete` answers a call
+    that may not prompt with one, the deletions that tidy up after a store included; otherwise the service would keep the prompt and the change
+    waiting in it. GNOME Keyring never gets that message from us: it answers those two calls at
+    once or with `IsLocked`, never with a prompt, by its source and by a test run against 48.0 (in
+    a Debian 13 container) and 51.1 in every state my-drive meets (unlocked, locked, no keyring,
+    a dialog open). As a further check, a `Dismiss` sent by hand to unshown prompts of 48.0
+    left it running.
   - **Cancelling and time limits:** every operation that can wait for the user takes a cancel
     future, which the daemon always passes (the user's Cancel, shutdown); it stops the whole
     operation wherever it is, releases the one-prompt lock and closes the session, also when the

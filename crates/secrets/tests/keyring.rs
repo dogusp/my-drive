@@ -874,3 +874,91 @@ async fn deletions_and_reads_at_the_same_time_in_gnome_keyring() {
         assert!(left.is_empty() && locked.is_empty(), "round {round}");
     }
 }
+
+/// GNOME Keyring never answers a store or a deletion with a prompt, whatever state it is in: a
+/// locked keyring is refused with `IsLocked`. So the calls that take a prompt back
+/// (`Prompt.Dismiss`, only on a prompt that was never shown) never send one to it, and the crash
+/// its releases before 51 have on dismissed prompts cannot be met (ARCHITECTURE §8). Run on
+/// GNOME Keyring 48 (Debian 13) and 51 (Fedora 45).
+#[tokio::test]
+async fn gnome_keyring_never_hands_out_a_prompt_to_take_back() {
+    for state in [
+        KeyringState::Unlocked,
+        KeyringState::Locked,
+        KeyringState::Empty,
+    ] {
+        let bus = TestBus::builder().start_or_fail();
+        let keyring = TestKeyring::start_or_fail(&bus, state).await;
+        let prompter = FakePrompter::serve(&bus, [], PromptAnswer::Hang)
+            .await
+            .unwrap();
+        let store = store_on(&bus).await;
+        let refused = |error: &Error| match state {
+            KeyringState::Unlocked => false,
+            KeyringState::Locked => matches!(error, Error::Locked),
+            KeyringState::Empty => matches!(error, Error::NoKeyring),
+        };
+        let tries = async |when: &str| {
+            for key in ["one", "two"] {
+                let stored = store
+                    .store_without_prompt(
+                        &account(key),
+                        &label("a@example.com"),
+                        &token("t"),
+                        pending(),
+                    )
+                    .await;
+                let deleted = store.delete_without_prompt(&account(key), pending()).await;
+                match (&stored, &deleted) {
+                    (Ok(()), Ok(1)) => assert_eq!(state, KeyringState::Unlocked, "{when}"),
+                    (Err(stored), Err(deleted)) => assert!(
+                        refused(stored) && refused(deleted),
+                        "{state:?} {when}: {stored:?} {deleted:?}"
+                    ),
+                    other => panic!("{state:?} {when}: {other:?}"),
+                }
+            }
+        };
+        tries("at rest").await;
+        if state == KeyringState::Unlocked {
+            // Locked while it holds an item it had unlocked, then again unlocked by the user.
+            store
+                .store(
+                    &account("kept"),
+                    &label("a@example.com"),
+                    &token("kept"),
+                    pending(),
+                )
+                .await
+                .unwrap();
+            keyring.lock().await.unwrap();
+            for result in [
+                store
+                    .store_without_prompt(
+                        &account("kept"),
+                        &label("a@example.com"),
+                        &token("n"),
+                        pending(),
+                    )
+                    .await,
+                store
+                    .delete_without_prompt(&account("kept"), pending())
+                    .await
+                    .map(drop),
+            ] {
+                assert!(matches!(result, Err(Error::Locked)), "{result:?}");
+            }
+        } else {
+            // The same while the desktop's dialog for an unlock (or a new keyring) is open.
+            let opened = store
+                .unlock(async { eventually(|| !prompter.log().asked.is_empty()).await })
+                .await;
+            assert!(matches!(opened, Err(Error::Cancelled)), "{opened:?}");
+            tries("with a dialog open").await;
+            assert_eq!(prompter.log().asked.len(), 1);
+            assert_eq!(prompter.log().stopped, 0);
+        }
+        // Still the same GNOME Keyring, answering.
+        keyring.default_collection().await.unwrap();
+    }
+}

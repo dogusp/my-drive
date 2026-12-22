@@ -20,11 +20,13 @@
 mod account;
 mod cancel;
 mod deletions;
+mod details;
 mod env;
 mod errors;
 mod file;
 mod ids;
 mod names;
+mod saving;
 mod shared;
 mod signin;
 mod signout;
@@ -36,14 +38,15 @@ use std::{sync::Arc, time::Duration};
 use my_drive_ipc::{
     Backend, BoxFuture, DaemonError, Event,
     types::{
-        AccountDetails, AccountStatus, AccountStorage, AccountSummary, PROVIDER_ONEDRIVE, Page,
-        RenameResult, SecretStoreAvailability, SecretStoreState, WhenStoreUnreachable,
+        AccountDetails, AccountProblem, AccountStatus, AccountStorage, AccountSummary,
+        PROVIDER_ONEDRIVE, Page, RenameResult, SecretStoreAvailability, SecretStoreState,
+        WhenStoreUnreachable,
     },
 };
 use my_drive_onedrive::ClientId;
 use my_drive_secrets::Availability;
 use tokio::sync::{mpsc, watch};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use zbus::names::OwnedUniqueName;
 
 /// The entry point of the fuzz target (`fuzz/`) and its property tests: the account file's
@@ -204,10 +207,30 @@ impl Core {
             queued_deletions = stored.pending_key_deletions.len(),
             "the account file was read"
         );
-        let shared = Arc::new(Shared::new(pending.env, file, stored, pending.events));
-        if cleaned {
+        let watch = match pending.env.store.watch().await {
+            Ok(watch) => Some(watch),
+            Err(error) => {
+                warn!(error = %my_drive_log::chain(&error), "cannot watch the password store; only looking at it now and then");
+                None
+            }
+        };
+        let shared = Arc::new(Shared::new(
+            pending.env,
+            file,
+            stored,
+            watch,
+            pending.events,
+        ));
+        if cleaned.set_aside {
+            // What could not be read is only in the copy now: start only with both written, or
+            // the next start would meet it again.
             shared.persist().await?;
+        } else if cleaned.changed {
+            // A change cut short or an older format: the file is whole, and the next start does
+            // the same with it should it not be written now (a full disk).
+            shared.persist_or_log().await;
         }
+        shared.spawn(remove_old_copies(Arc::clone(&shared)));
         shared.spawn(deletions::run(Arc::clone(&shared)));
         for id in &ids {
             account::start(&shared, id, None);
@@ -284,6 +307,19 @@ impl Core {
     }
 }
 
+/// Removes the account files set aside too long ago, once a day: the daemon may run for months.
+/// The start did it for today.
+async fn remove_old_copies(shared: Arc<Shared>) {
+    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(DAY) => {}
+            () = shared.stop.cancelled() => return,
+        }
+        shared.remove_old_copies().await;
+    }
+}
+
 /// The core once it runs: what the calls work on.
 struct Running {
     shared: Arc<Shared>,
@@ -332,34 +368,22 @@ impl Running {
         })
     }
 
-    /// Wakes the account's task, unless a check runs, the last check or wake-up was less than
-    /// `check_now_gap` ago, or Microsoft asked to wait (throttled) and the time has not come:
-    /// however often it is called, the task wakes at most once per gap.
+    /// Wakes the account's task, unless [`shared::Live::may_check`] says it is too soon.
     fn check_now(&self, account: &str) -> Result<(), DaemonError> {
         let gap = self.shared.env.timing.check_now_gap;
         let now = std::time::Instant::now();
-        self.shared
-            .with(|state| {
-                let live = state
-                    .accounts
-                    .iter_mut()
-                    .find(|live| live.record.id == account && live.visible())?;
-                let recent = |at: Option<std::time::Instant>| {
-                    at.is_some_and(|at| now.saturating_duration_since(at) < gap)
-                };
-                let throttled = live.retry_at.is_some_and(|at| now < at);
-                if live.checking || recent(live.last_check) || recent(live.last_wake) || throttled
-                {
-                    debug!(account = %account, "CheckNow ignored: a check runs or just ran, or Microsoft asked to wait");
-                    return Some(());
-                }
-                if let Some(runtime) = &live.runtime {
-                    live.last_wake = Some(now);
-                    runtime.wake.notify_one();
-                }
-                Some(())
-            })
-            .ok_or_else(unknown_account)
+        self.shared.with(|state| {
+            let live = state
+                .live_mut(account)
+                .filter(|live| live.visible())
+                .ok_or_else(unknown_account)?;
+            if live.may_check(now, gap) {
+                live.wake(now);
+            } else {
+                debug!(account = %account, "CheckNow ignored: a check runs or just ran, or Microsoft asked to wait");
+            }
+            Ok(())
+        })
     }
 
     async fn check_secret_store(&self) -> SecretStoreState {
@@ -384,6 +408,8 @@ impl Running {
         }
         let shared = Arc::clone(&self.shared);
         self.shared.spawn(async move {
+            // Background work lets go of a prompt it left open, which would hold this one up.
+            let work = shared.user_work();
             match shared.env.store.unlock(shared.stop.cancelled()).await {
                 Ok(how) => {
                     info!(?how, "the keyring was unlocked on request");
@@ -393,6 +419,7 @@ impl Running {
                     info!(error = %my_drive_log::chain(&error), "the keyring was not unlocked");
                 }
             }
+            drop(work);
             shared.unlocking.store(false, Ordering::SeqCst);
             // The accounts waiting for the keyring see the unlock themselves; one that was not
             // waiting (the store missing a moment ago) looks again now.
@@ -403,7 +430,6 @@ impl Running {
                     }
                 }
             });
-            shared.deletions.notify_one();
         });
     }
 
@@ -418,9 +444,9 @@ impl Running {
         let cancel = Cancel::new();
         self.shared.with(|state| {
             if state.sign_ins.len() >= MAX_SIGN_INS {
-                return Err(DaemonError::Busy(
-                    "too many sign-ins run at once; finish or cancel one first".to_owned(),
-                ));
+                return Err(DaemonError::TooManySignIns(format!(
+                    "{MAX_SIGN_INS} sign-ins run already; finish or cancel one first"
+                )));
             }
             let adding = state
                 .sign_ins
@@ -428,10 +454,18 @@ impl Running {
                 .filter(|op| op.account.is_none())
                 .count();
             if account.is_none() && state.accounts.len() + adding >= file::MAX_ACCOUNTS {
-                return Err(DaemonError::Busy(format!(
+                return Err(DaemonError::TooManyAccounts(format!(
                     "my-drive keeps at most {} accounts; remove one first",
                     file::MAX_ACCOUNTS
                 )));
+            }
+            // An addition cut short queues its sign-in for deletion, and there must be room.
+            if account.is_none() && state.pending_deletions.len() >= file::MAX_QUEUED {
+                return Err(DaemonError::Failed(
+                    "the password store has not let my-drive delete thousands of sign-ins of \
+                     removed accounts; no account can be added until it does"
+                        .to_owned(),
+                ));
             }
             if let Some(account) = &account {
                 let live = state.visible(account).ok_or_else(unknown_account)?;
@@ -633,7 +667,7 @@ impl Running {
         page: Page,
         focused: bool,
     ) -> Result<(), DaemonError> {
-        let stale = self.shared.env.timing.stale;
+        let timing = self.shared.env.timing;
         self.shared.with(|state| {
             if let Some(account) = &account
                 && state.visible(account).is_none()
@@ -655,22 +689,17 @@ impl Running {
             // figure is older than five minutes (DESIGN §5.5).
             if let Some(account) = now_shown
                 && shown(previous.as_ref()).as_deref() != Some(account.as_str())
-                && let Some(live) = state.live(&account)
+                && let Some(live) = state.live_mut(&account)
             {
-                let stale_seconds = i64::try_from(stale.as_secs()).unwrap_or(i64::MAX);
+                let stale_seconds = i64::try_from(timing.stale.as_secs()).unwrap_or(i64::MAX);
                 let old = live.record.storage.as_ref().is_none_or(|storage| {
                     unix_now().saturating_sub(storage.checked_at) >= stale_seconds
                 });
-                let throttled = live
-                    .retry_at
-                    .is_some_and(|at| std::time::Instant::now() < at);
-                if old
-                    && !live.checking
-                    && !throttled
-                    && live.block.is_none()
-                    && let Some(runtime) = &live.runtime
-                {
-                    runtime.wake.notify_one();
+                let now = std::time::Instant::now();
+                // The same gate as `CheckNow`: showing the account again and again, or a
+                // figure that stays old because every check fails, asks no more often.
+                if old && live.block.is_none() && live.may_check(now, timing.check_now_gap) {
+                    live.wake(now);
                 }
             }
             Ok(())
@@ -703,6 +732,13 @@ impl Backend for Core {
         account: String,
     ) -> BoxFuture<'_, Result<AccountDetails, DaemonError>> {
         Box::pin(async move { self.ready().await?.visible(&account, shared::Live::details) })
+    }
+
+    fn account_problem(
+        &self,
+        account: String,
+    ) -> BoxFuture<'_, Result<AccountProblem, DaemonError>> {
+        Box::pin(async move { self.ready().await?.visible(&account, shared::Live::problem) })
     }
 
     fn check_now(&self, account: String) -> BoxFuture<'_, Result<(), DaemonError>> {

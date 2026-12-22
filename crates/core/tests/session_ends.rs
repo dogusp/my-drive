@@ -89,7 +89,7 @@ async fn signed_out_by(answer: RefreshAnswer, who: Account, reason: StatusReason
     let status = daemon.core.account_status(account.clone()).await.unwrap();
     assert_eq!(status.reason, Some(reason), "{answer:?}");
     eventually(|| {
-        let kept = world.account_file_json()["accounts"][0]["signed_out"] == written;
+        let kept = world.account_file_json()["accounts"][0]["signed_out"]["reason"] == written;
         async move { kept }
     })
     .await;
@@ -100,8 +100,23 @@ async fn signed_out_by(answer: RefreshAnswer, who: Account, reason: StatusReason
     assert_eq!(token_requests(&world), asked, "{answer:?}");
     daemon.stop().await;
 
-    // Kept across restarts, and still nothing asked.
+    // Kept across restarts, with what Microsoft said, and still nothing asked.
     let daemon = world.core().await;
+    let problem = daemon.core.account_problem(account.clone()).await.unwrap();
+    let details = problem.details.unwrap();
+    assert!(details.starts_with("my-drive error: "), "{details}");
+    let consent = problem.admin_consent_address;
+    assert_eq!(
+        consent.is_some(),
+        reason == StatusReason::AdminConsentRequired,
+        "{consent:?}"
+    );
+    if let Some(consent) = consent {
+        assert!(consent.contains(common::WORK_TENANT), "{consent}");
+        assert_eq!(problem.organisation.as_deref(), Some("Contoso Test"));
+    }
+    let file = std::fs::read_to_string(world.account_file()).unwrap();
+    assert!(!file.contains("-token-"), "a token in the account file");
     let status = daemon.core.account_status(account.clone()).await.unwrap();
     assert_eq!(status.state, AccountState::SignedOut);
     assert_eq!(status.reason, Some(reason));
@@ -271,10 +286,16 @@ async fn the_storage_is_read_again_on_its_timer() {
     let mut daemon = world.core().await;
     add(&world, &mut daemon, Account::Personal).await;
     let before = quota_requests(&world);
-    tokio::time::sleep(Duration::from_millis(1400)).await;
-    let read = quota_requests(&world) - before;
-    // Every 300 ms after a check ends: three or four times in 1.4 s, never a busy loop.
-    assert!((3..=5).contains(&read), "{read} reads");
+    let started = std::time::Instant::now();
+    eventually(|| {
+        let read = quota_requests(&world) >= before + 4;
+        async move { read }
+    })
+    .await;
+    // Four reads, each 300 ms or more after the one before: at least three whole waits, however
+    // slow the machine, so never a busy loop.
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(900), "{took:?}");
     daemon.stop().await;
 }
 
@@ -361,7 +382,7 @@ async fn the_other_client_id_is_tried_when_microsoft_refuses_the_app() {
     let mut file = world.account_file_json();
     let builtin = file["accounts"][0]["client_id"].clone();
     file["accounts"][0]["client_id"] = OWN_CLIENT_ID.into();
-    file["accounts"][0]["previous_client_id"] = builtin.clone();
+    file["accounts"][0]["other_client_ids"] = serde_json::json!([builtin]);
     std::fs::write(&path, file.to_string()).unwrap();
     world
         .microsoft
@@ -371,7 +392,7 @@ async fn the_other_client_id_is_tried_when_microsoft_refuses_the_app() {
     eventually(|| {
         let file = world.account_file_json();
         let swapped = file["accounts"][0]["client_id"] == builtin
-            && file["accounts"][0].get("previous_client_id").is_none();
+            && file["accounts"][0].get("other_client_ids").is_none();
         async move { swapped }
     })
     .await;
@@ -397,7 +418,7 @@ async fn both_client_ids_refused_sign_the_account_out_once() {
     let mut file = world.account_file_json();
     let builtin = file["accounts"][0]["client_id"].clone();
     file["accounts"][0]["client_id"] = OWN_CLIENT_ID.into();
-    file["accounts"][0]["previous_client_id"] = builtin.clone();
+    file["accounts"][0]["other_client_ids"] = serde_json::json!([builtin]);
     std::fs::write(&path, file.to_string()).unwrap();
     world.microsoft.script(|script| {
         script.unknown_clients = vec![OWN_CLIENT_ID.to_owned()];
@@ -407,12 +428,15 @@ async fn both_client_ids_refused_sign_the_account_out_once() {
     let daemon = world.core().await;
     wait_state(&daemon, &account, AccountState::SignedOut).await;
     eventually(|| {
-        let written = world.account_file_json()["accounts"][0]["signed_out"] == "ended";
+        let written =
+            world.account_file_json()["accounts"][0]["signed_out"]["reason"] == "client_refused";
         async move { written }
     })
     .await;
     let file = world.account_file_json();
-    assert!(file["accounts"][0].get("previous_client_id").is_none());
+    assert!(file["accounts"][0].get("other_client_ids").is_none());
+    // The answer the current id got, and that id: the one the user chose.
+    assert_eq!(file["accounts"][0]["client_id"], OWN_CLIENT_ID);
     // One refresh with each id, then nothing more.
     let refreshes = world.microsoft.script(|script| script.refreshes.len());
     assert_eq!(refreshes, 2);
@@ -451,5 +475,31 @@ async fn a_rotation_is_stored_only_after_the_identity_check() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     // …but the store still holds the sign-in it had.
     assert_eq!(stored_sign_ins(world.keyring()).await[&account].1, original);
+    daemon.stop().await;
+}
+
+/// A message of Microsoft's that repeats the refresh token (as short as the fake's are) and
+/// hides characters in it is kept and shown without either.
+#[tokio::test]
+async fn a_message_that_repeats_the_refresh_token_is_kept_without_it() {
+    let world = World::new(Some(KeyringState::Unlocked)).await;
+    let mut daemon = world.core().await;
+    let account = add(&world, &mut daemon, Account::Personal).await;
+    daemon.stop().await;
+
+    world.microsoft.script(|script| script.echo_secrets = true);
+    let daemon = world.core().await;
+    wait_state(&daemon, &account, AccountState::SignedOut).await;
+    let problem = daemon.core.account_problem(account.clone()).await.unwrap();
+    let details = problem.details.unwrap();
+    assert!(
+        details.contains("AADSTS70008: refused [removed] here"),
+        "{details}"
+    );
+    eventually(|| {
+        let kept = world.account_file_json()["accounts"][0]["signed_out"]["details"] == details;
+        async move { kept }
+    })
+    .await;
     daemon.stop().await;
 }

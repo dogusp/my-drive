@@ -394,6 +394,13 @@ impl OwnerCheck {
             return Ok(known.clone());
         }
         let bus_id = connection.server_guid().clone();
+        #[cfg_attr(
+            not(all(debug_assertions, feature = "dev-unchecked-daemon")),
+            expect(
+                clippy::infallible_destructuring_match,
+                reason = "the other variant exists only in development builds"
+            )
+        )]
         let systemd = match &self.how {
             How::Systemd(systemd) => systemd,
             #[cfg(all(debug_assertions, feature = "dev-unchecked-daemon"))]

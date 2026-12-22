@@ -17,8 +17,8 @@ use my_drive_ipc::{
     BUS_NAME, DaemonInterface, DaemonProxy, Event, NOT_ALLOWED, emit, serve,
     testing::{FakeAccount, FakeBackend, FakeState},
     types::{
-        AccountDetails, AccountKind, AccountState, AccountStatus, AccountStorage, AccountSummary,
-        SignInStep, SignOutResult, SignOutStep, StorageLevel,
+        AccountDetails, AccountKind, AccountProblem, AccountState, AccountStatus, AccountStorage,
+        AccountSummary, SignInStep, SignOutResult, SignOutStep, StorageLevel,
     },
 };
 use my_drive_test_bus::TestBus;
@@ -102,6 +102,11 @@ async fn call_every_method(proxy: &DaemonProxy<'_>) -> Vec<(&'static str, bool, 
             "AccountDetails",
             false,
             outcome(proxy.account_details(ACCOUNT).await),
+        ),
+        (
+            "AccountProblem",
+            true,
+            outcome(proxy.account_problem(ACCOUNT).await),
         ),
         ("CheckNow", false, outcome(proxy.check_now(ACCOUNT).await)),
         (
@@ -210,7 +215,7 @@ async fn call_from_another_program(bus: &TestBus, test: &str, mode: &str) -> Vec
         .filter_map(|line| line.split_once(" = "))
         .map(|(method, outcome)| (method.to_owned(), outcome.to_owned()))
         .collect();
-    assert_eq!(outcomes.len(), 16, "{stdout}");
+    assert_eq!(outcomes.len(), 17, "{stdout}");
     outcomes
 }
 
@@ -256,6 +261,13 @@ async fn our_own_program_may_make_every_call() {
         proxy.account_details(ACCOUNT).await.unwrap(),
         account().details
     );
+    fake.state().problem = AccountProblem {
+        details: Some("my-drive error: sign_in_again\n".to_owned()),
+        organisation: Some("Example".to_owned()),
+        admin_consent_address: None,
+    };
+    let problem = proxy.account_problem(ACCOUNT).await.unwrap();
+    assert_eq!(problem, fake.state().problem);
     proxy.check_now(ACCOUNT).await.unwrap();
     proxy.check_secret_store().await.unwrap();
     proxy.unlock_keyring().await.unwrap();
@@ -274,7 +286,7 @@ async fn our_own_program_may_make_every_call() {
     );
 
     let state = fake.state();
-    assert_eq!(state.calls.len(), 16, "{:?}", state.calls);
+    assert_eq!(state.calls.len(), 17, "{:?}", state.calls);
     // The name was trimmed before the core saw it, and every own call names its caller.
     assert!(
         state
@@ -284,6 +296,76 @@ async fn our_own_program_may_make_every_call() {
     assert!(state.calls.contains(&format!("SignOut({ACCOUNT}, Defer)")));
     let me = client.unique_name().unwrap().to_string();
     assert!(state.callers.iter().flatten().all(|caller| *caller == me));
+}
+
+/// A caller that leaves the bus while its call runs: the interface tells the core once the call
+/// returns, for every call that starts something for its caller, so nothing outlives it. (The
+/// daemon's own watch of departures is not running here: only the interface can tell.)
+#[tokio::test]
+async fn a_caller_that_left_during_its_call_is_forgotten() {
+    let (bus, _daemon, fake) = daemon().await;
+    let watcher = zbus::fdo::DBusProxy::new(&bus.connect().await.unwrap())
+        .await
+        .unwrap();
+    for (method, body) in [
+        ("BeginSignIn", vec!["onedrive", ""]),
+        ("ReauthenticateAccount", vec![ACCOUNT]),
+        ("SetClientId", vec![ACCOUNT, ""]),
+        ("ReportView", vec![ACCOUNT, "account"]),
+    ] {
+        let release = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut state = fake.state();
+            state.calls.clear();
+            state.callers.clear();
+            state.hold = Some(release.clone());
+        }
+        let client = bus.connect().await.unwrap();
+        let caller = client.unique_name().unwrap().to_owned();
+        let message = zbus::Message::method_call(my_drive_ipc::OBJECT_PATH, method)
+            .destination(BUS_NAME)
+            .interface(my_drive_ipc::INTERFACE);
+        let message = match body.as_slice() {
+            [one] => message.build(&(*one,)),
+            [one, two] if method == "ReportView" => message.build(&(*one, *two, true)),
+            [one, two] => message.build(&(*one, *two)),
+            other => panic!("{other:?}"),
+        }
+        .unwrap();
+        client.send(&message).await.unwrap();
+        // The call reached the core, which has not answered yet; the caller leaves meanwhile.
+        until(|| fake.state().calls.len() == 1).await;
+        client.close().await.unwrap();
+        let name = zbus::names::BusName::from(caller.as_ref());
+        tokio::time::timeout(TIMEOUT, async {
+            while watcher.name_has_owner(name.clone()).await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(fake.state().calls.len(), 1, "{method}");
+        release.notify_one();
+        until(|| fake.state().calls.len() == 2).await;
+        let state = fake.state();
+        assert_eq!(state.calls[1], "CallerLeft()", "{method}");
+        assert_eq!(
+            state.callers,
+            [Some(caller.to_string()), Some(caller.to_string())],
+            "{method}"
+        );
+    }
+}
+
+/// Waits until `check` holds.
+async fn until(mut check: impl FnMut() -> bool) {
+    tokio::time::timeout(TIMEOUT, async {
+        while !check() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("it did not happen in time");
 }
 
 #[tokio::test]
@@ -329,7 +411,8 @@ async fn a_caller_whose_process_cannot_be_read_may_not_call_at_all() {
 }
 
 /// The methods only our own window and CLI may call.
-const OWN_ONLY: [&str; 9] = [
+const OWN_ONLY: [&str; 10] = [
+    "AccountProblem",
     "BeginSignIn",
     "CancelSignIn",
     "SignInAddress",

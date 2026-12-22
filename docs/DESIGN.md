@@ -232,7 +232,8 @@ design.
   is deleted here and the copy in memory zeroised.
 - **When the password store can't be reached at sign-out, "Remove anyway" removes the account now
   and the daemon deletes the key the next time the store answers**: no dead end, and no key left
-  behind without a note to delete it.
+  behind without a note to delete it. The daemon also keeps that note, without saying so, when a
+  sign-out finds no key in an open keyring (2026-12-22, §9.4): it may be in another, closed one.
 - **Signing out from Settings stays in Settings**: the user is managing accounts there; jumping to
   another account's page loses their place. The welcome page shows when no account is left.
 - **The password store item is labelled "my-drive: OneDrive sign-in for {email}"**: what users see
@@ -315,8 +316,9 @@ Added the same day, for the states the daemon reports (ARCHITECTURE §4, "The in
 - **When the accounts can't be loaded the window says so and never shows the welcome page**
   (§4.5): an empty list would invite adding accounts again over ones that exist.
 - **The limit of 1,000 accounts is said in plain words if ever reached** (§7.3), and told apart
-  from "too many sign-ins at once" by the window's own count of accounts, since the daemon answers
-  both with `Busy`.
+  from "too many sign-ins at once" by the daemon's own errors, `TooManyAccounts` and
+  `TooManySignIns` (2026-12-22; before, both were `Busy` and the window counted accounts, which
+  is wrong while others are being added).
 - **An account that is already signing in or out elsewhere says where to finish it** (§5.2, §9.4):
   another my-drive window or the command line; the user is not left with a dead button.
 
@@ -821,7 +823,9 @@ These rules apply to every "What the daemon provides" table below. Names there a
   "It accepts this only from the my-drive installed on this system. If you started this window
   another way, start my-drive from your applications menu instead." — with **Close**. Nothing
   else changes.
-- **One keyring prompt at a time.** The daemon keeps at most one Secret Service unlock prompt open;
+- **One keyring prompt at a time.** The daemon keeps at most one Secret Service unlock prompt open
+  (2026-12-22: and stops waiting for one of its background work as soon as the user signs in, signs
+  out or unlocks, so theirs never waits behind it);
   a second request while one is showing waits for it.
 
 ## 5. The account page
@@ -1344,17 +1348,17 @@ open.", **Try again** (primary), **Cancel**. If the store then says it has keyri
 the default, the "No default keyring" error below shows.
 
 **Cancel while the desktop's window is open** (2026-12-15). my-drive never closes the window the
-password store opened (it never sends `Prompt.Dismiss`): GNOME Keyring before version 51 crashes
-when an app dismisses its prompt, and takes the user's keyring down with it (ARCHITECTURE §8).
-So **Cancel** on **Unlock your keyring** and **Set up your keyring** stops my-drive waiting and
-returns to Ready, and the store's window stays until the user answers or closes it there. Whatever
-they answer there still counts for the store (a keyring unlocked or created there stays so), but
-this sign-in attempt is over: nothing of it is kept, and if the store saves the sign-in after all,
-the daemon deletes it again. Under **Cancel** on both pages, one line (`caption`, `muted`): "If you
-cancel, your desktop's window stays open; close it there." On GNOME the store's window is a
-modal of the shell, so **Cancel** is usually reached only after it; on Plasma and with KeePassXC
-it is a separate window. A second request while the window is open waits for it (one prompt at a
-time, §4.5); a store other than GNOME Keyring may show a second window.
+password store opened (it never sends `Prompt.Dismiss` for a prompt that was shown): GNOME Keyring
+before version 51 crashes when an app dismisses its prompt, and takes the user's keyring down with
+it (ARCHITECTURE §8). So **Cancel** on **Unlock your keyring** and **Set up your keyring** stops
+my-drive waiting and returns to Ready, and the store's window stays until the user answers or closes
+it there. Whatever they answer there still counts for the store (a keyring unlocked or created there
+stays so), but this sign-in attempt is over: nothing of it is kept, and if the store saves the
+sign-in after all, the daemon deletes it again. Under **Cancel** on both pages, one line (`caption`,
+`muted`): "If you cancel, your desktop's window stays open; close it there." On GNOME the store's
+window is a modal of the shell, so **Cancel** is usually reached only after it; on Plasma and with
+KeePassXC it is a separate window. A second request while the window is open waits for it (one
+prompt at a time, §4.5); a store other than GNOME Keyring may show a second window.
 
 **Success.** No page of its own: the flow moves to the folder step, whose first line reads "Signed
 in as {email} · {personal account | work or school account}". If the window is not the active
@@ -1387,8 +1391,11 @@ answer from Microsoft, Microsoft's code, `AADSTS` numbers, message, HTTP status,
 correlation ids and time; for anything else, what failed and the system's error. The window shows
 `details` exactly, as plain text (§14); its first line is always "my-drive error: {code}", added
 by the daemon, so a copied report names the case even when Microsoft's text is long or missing.
-Nothing in `details` is a secret (no token, code, verifier or address with a query): the daemon
-builds it from fields that cannot hold one.
+The daemon builds `details` from fields that are not meant to hold a secret (never a token, code,
+verifier or address with a query). Microsoft's message is still text from outside, so the daemon
+takes out of every `details` the secrets it holds at that moment, anything that looks like one, and
+the characters that hide themselves or turn the direction of text (2026-12-22, ARCHITECTURE §4,
+"The account file", which also says what this cannot recognise).
 
 **Which row shows** for each `code` (2026-12-15):
 
@@ -1410,7 +1417,9 @@ builds it from fields that cannot hold one.
 | `provider_error` | Any other |
 | `aborted` | none: the user cancelled here; the page returns to Ready |
 | `sign_in_again`, `account_mismatch`, `drive_replaced` | none at sign-in: they come from a saved sign-in, and show on the account page (§5.2); `drive_replaced` from the Sign in dialog is a success there (§5.2) |
-| `busy` (2026-12-15: `BeginSignIn` answered the D-Bus error `Busy`, so no sign-in started) | Too many accounts when the window's account list holds 1,000 accounts or more; otherwise Too many sign-ins at once. The daemon answers both with `Busy`, and the window's own count tells them apart: at 999 accounts with another one being added elsewhere, "too many sign-ins" is also true. In the Sign in dialog of an existing account, `Busy` is §5.2's "Already signing in or out elsewhere" |
+| `too_many_accounts` (2026-12-22: the call answered the D-Bus error `TooManyAccounts`, so no sign-in started) | Too many accounts |
+| `too_many_sign_ins` (2026-12-22: the D-Bus error `TooManySignIns`, from `BeginSignIn`, `ReauthenticateAccount` or `SetClientId`; no sign-in started) | Too many sign-ins at once |
+| `busy` (the D-Bus error `Busy`, only from the Sign in dialog of an existing account) | §5.2's "Already signing in or out elsewhere" |
 | any code the window doesn't know (a newer daemon) | Any other, with the body "my-drive ran into a problem it can't describe here. The details below say what it was." |
 
 Only `provider_error` uses the words "Microsoft answered with an error": a fault on this computer
@@ -1436,11 +1445,12 @@ or in the password store never says Microsoft did it.
 | Unreadable answer (2026-12-15) | Sign-in didn't work | Microsoft's answer wasn't what my-drive expected. Try again; if it happens again, copy the details and report the problem. | Copy details, Report a problem, **Try again** |
 | Couldn't start (2026-12-15; `local_failure`) | Sign-in couldn't start | The problem is on this computer, not at Microsoft. Try again; if it happens again, copy the details and report the problem. | Copy details, Report a problem, **Try again** |
 | Any other (`provider_error` only) | Sign-in didn't work | Microsoft answered with an error. The details below say what it was. | Copy details, **Try again** |
-| Too many accounts (2026-12-15; `busy` at 1,000 accounts) | my-drive can't add more accounts | my-drive keeps at most 1,000 accounts, and that many are added. Sign out of one you no longer use, then try again. | **Try again** |
-| Too many sign-ins at once (2026-12-15; `busy` otherwise) | Too many sign-ins at once | Other my-drive windows or the command line are signing in right now. Finish or cancel one of those sign-ins, then try again. | **Try again** |
+| Too many accounts (2026-12-15; `too_many_accounts`) | my-drive can't add more accounts | my-drive keeps at most 1,000 accounts, and that many are added. Sign out of one you no longer use, then try again. | **Try again** |
+| Too many sign-ins at once (2026-12-15; `too_many_sign_ins`) | Too many sign-ins at once | Other my-drive windows or the command line are signing in right now. Finish or cancel one of those sign-ins, then try again. | **Try again** |
 
-Neither `busy` row sends anything to Microsoft, and its details, made by the window since no
-sign-in exists to carry them, read "my-drive error: busy" and the daemon's message. The limit is
+Neither "too many" row sends anything to Microsoft, and its details, made by the window since no
+sign-in exists to carry them, read "my-drive error: too_many_accounts" or
+"my-drive error: too_many_sign_ins" and the daemon's message. The limit is
 the daemon's (ARCHITECTURE §4, the account file holds at most 1,000 accounts); nobody is expected
 to reach it, so it is only said when it happens, not shown in advance.
 
@@ -1589,7 +1599,7 @@ change (a polite live region).
 | property | `Accounts` | any | `[{id, name, provider, kind: personal\|work, email, state, setup_finished}]` in the order the accounts were added (the sidebar's order); empty means first run; a failure is never read as empty (2026-12-15, §4.5); announced by invalidation only, since it carries e-mail addresses (§4.5) |
 | property | `Providers` | any | `[{id, display_name}]`; the provider step shows only with two or more |
 | method | `CheckSecretStore()` | any | `Available \| Locked \| NoKeyring \| NoDefaultKeyring \| Missing{reason: not_running\|not_answering\|no_encryption}` (2026-12-15; `NoKeyring`: the daemon will ask the store to create one) |
-| method | `BeginSignIn(provider, client_id?)` | own | a sign-in id; refuses a malformed client id; the client id is stored with the new account; the error `Busy` (2026-12-15) when four sign-ins run already or the accounts and the ones being added reach 1,000 (§7.3, `busy`) |
+| method | `BeginSignIn(provider, client_id?)` | own | a sign-in id; refuses a malformed client id; the client id is stored with the new account; the errors `TooManySignIns` when four sign-ins run already and `TooManyAccounts` when the accounts and the ones being added reach 1,000 (2026-12-22, §7.3) |
 | method | `CancelSignIn(id)` | own | |
 | signal | `SignInProgress(id, step)` | | `CheckingStore`, `WaitingForKeyring`, `CreatingKeyring` (2026-12-15: **Set up your keyring**), `BrowserOpened{host}`, `BrowserFailed`, `Succeeded{account_id}`, `Failed{error}` |
 | method | `SignInAddress(id)` | own | the authorisation address for Copy (it holds the client id, PKCE challenge and state only; nothing pre-authenticated) |
@@ -1886,7 +1896,19 @@ four sentences answer `KeyringStillLocked`, `NoSecretStore{not_running}`,
 **Cancel**, **Remove anyway** (quiet, danger), **Try again** (primary, focused). **Remove anyway**
 removes the account at once and the daemon keeps the account's id on a list of sign-ins to delete,
 which it works through whenever the store answers (at start, when a collection unlocks, when a
-Secret Service appears); the key is never left without that entry.
+Secret Service appears); the key is never left without that entry. The list takes no new entry at
+10,000 (2026-12-22): **Remove anyway** then ends in `failed`, nothing is removed, and the details
+say the list is full. Giving up an older entry instead would leave its key behind unnoticed.
+
+**When the keyring is open but holds no sign-in** (2026-12-22). The sign-out ends in `ok` and the
+account leaves, as the user asked. The daemon cannot tell a sign-in deleted elsewhere from one in
+another, closed keyring, so it puts the account on the same list and deletes the sign-in should
+that keyring open. The entry has no end by age: Microsoft gives no lifetime for the sign-ins of
+personal accounts, and a list that forgets would leave a working key behind (ARCHITECTURE §4). The
+same goes for a sign-in the user may still let the password store save, at a window of its own left
+open when a sign-in was cancelled: the sign-out is `ok`, and what that window saves later is
+deleted again. The dialog and the toast say nothing of it: there is nothing for the user to do, and a
+warning would be wrong most of the time.
 
 **Every step and result of the dialog** (2026-12-15). `SignOut` returns an id at once; the dialog
 then follows `SignOutProgress` (ARCHITECTURE §4, "The interface in M1"), which only this window's
@@ -1901,7 +1923,7 @@ connection receives:
 | `finished` `no_secret_store` `not_running` / `not_answering` | **The sign-in couldn't be deleted**, "No password store is running." / "Your password store isn't answering." | Cancel, Remove anyway, **Try again** |
 | `finished` `no_default_keyring` | **The sign-in couldn't be deleted**, "Your password store has no default keyring." | Cancel, Remove anyway, **Try again** |
 | `finished` `cancelled` | closes, after the user's own **Cancel**; the account stays as it was, no toast | — |
-| `finished` `failed` (the account list couldn't be saved) | **Couldn't sign out of {account}**, "Nothing was changed: my-drive couldn't save its list of accounts on this computer, so {account} stays as it was. Try again; if it happens again, copy the details and report the problem." | Cancel, **Try again**; Report a problem beside Show details |
+| `finished` `failed` (the account list couldn't be saved; or, 2026-12-22, the list of sign-ins to delete is full, which the details say) | **Couldn't sign out of {account}**, "Nothing was changed: my-drive couldn't save its list of accounts on this computer, so {account} stays as it was. Try again; if it happens again, copy the details and report the problem." | Cancel, **Try again**; Report a problem beside Show details |
 | `finished` with a result this window doesn't know (a newer daemon) | if the account has left `ListAccounts`, as `ok`; otherwise **Couldn't sign out of {account}**, "my-drive couldn't finish signing out. The details below say what it was." | Cancel, **Try again** |
 | the call itself answers `Busy` (the account is being signed out already, from another my-drive window or the command line) | **{account} is busy**, "Another my-drive window or the command line is signing out of this account already. When it's done, the account leaves this list." | **Close** |
 
@@ -2351,7 +2373,7 @@ the line under **Cancel** (§7.3, 2026-12-15).
 
 **Errors**: §7.3's table, every row including those added on 2026-12-15 (the password store rows,
 no default keyring, Microsoft asked to wait, permissions missing, unreadable answer, couldn't start,
-and the two `busy` rows, too many accounts and too many sign-ins at once),
+and the two "too many" rows, accounts and sign-ins at once),
 with the icons of §15.1, each with **Show details** and the code and details of §7.3.
 **M1 only**: both "Already added" rows read title **This account is already added**, body
 "{email} is already added.", action **Show account**, which leaves the flow and shows that account. The new sign-in's tokens were discarded by
@@ -2509,11 +2531,11 @@ pass. The rules of §4.5 apply (callers, broadcasts, bounds).
 | method | `CheckNow(account)` | any | checks the sign-in and the storage | §5.4 |
 | method | `CheckSecretStore()` | any | `Available \| Locked \| NoKeyring \| NoDefaultKeyring \| Missing{reason}` | §7.8 |
 | method | `UnlockKeyring()` | any | one prompt at a time; creates the default keyring when there is none; never dismisses a prompt | §5.4 |
-| method | `BeginSignIn(provider, client_id?)` | own | a sign-in id bound to the connection; the error `Busy` at four sign-ins or 1,000 accounts (2026-12-15, §7.3's `busy` rows) | §7.8 |
+| method | `BeginSignIn(provider, client_id?)` | own | a sign-in id bound to the connection; the errors `TooManySignIns` at four sign-ins and `TooManyAccounts` at 1,000 accounts (2026-12-22, §7.3) | §7.8 |
 | method | `CancelSignIn(id)` | own | | §7.8 |
 | method | `SignInAddress(id)` | own | for **Copy sign-in address** | §7.8 |
 | signal | `SignInProgress(id, step)` | unicast to own | `CheckingStore`, `WaitingForKeyring`, `CreatingKeyring`, `BrowserOpened{host}`, `BrowserFailed`, `Succeeded{account_id}`, `Failed{SignInError}`: every error as `{code, details, …}`, with the variants of §7.8 (2026-12-15: `NoSecretStore{reason}`, `NoKeyringOpen`, `NoDefaultKeyring`, `Throttled{retry_at?}`, `PermissionsNotGranted{missing}`, `InvalidResponse`, `LocalFailure`, besides `NoDrive` and the rest) | §7.3, §7.8 |
-| method | `ReauthenticateAccount(account)` | own | a sign-in id; `Failed{DifferentAccount{other_email}}`; a replaced drive is taken without asking, since M1's accounts have no folder; the error `Busy` while the account signs in or out elsewhere (2026-12-15) | §5.2, §5.4 |
+| method | `ReauthenticateAccount(account)` | own | a sign-in id; `Failed{DifferentAccount{other_email}}`; a replaced drive is taken without asking, since M1's accounts have no folder; the error `Busy` while the account signs in or out elsewhere (2026-12-15), `TooManySignIns` at four sign-ins | §5.2, §5.4 |
 | method | `SetClientId(account, id?)` | own | a sign-in id; the ID is replaced only when it succeeds as the same account; no `id` is the built-in one (**Sign in with the built-in ID**); `Busy` as above | §5.2, §9.7 |
 | property | `RedirectUri` | any | for the client ID dialogs | §9.7 |
 | method | `RenameAccount(account, name)` | own | `Invalid{reason}` | §9.7 |
@@ -2529,9 +2551,10 @@ takes no argument and no caller check; `SignOut` returns an id and ends in a uni
 dialog's Cancel; `AccountStatus` carries `email` in place of `detail_values`. `Quitting` comes
 with `Quit` (M6), `Hello` and `Prove` with the Flatpak. The signatures are in
 `crates/ipc/src/lib.rs`. `ListAccounts` answers `Failed` when the core could not start, never an
-empty list (§4.5, "When the accounts can't be loaded"). `AccountProblem` (2026-12-15) is new with
-this section and still to be added to `crates/ipc`; until it is, the status header shows no Show
-details and the admin request has no address (§7.3's sentence without one).
+empty list (§4.5, "When the accounts can't be loaded"). `AccountProblem` (2026-12-15) and the
+errors `TooManyAccounts` and `TooManySignIns` are in the daemon since 2026-12-22; when an older
+daemon answers `AccountProblem` with an unknown method, the status header shows no Show details
+and the admin request has no address (§7.3's sentence without one).
 
 The daemon also keeps, for M1: the Secret Service item per account labelled "my-drive: OneDrive
 sign-in for {email}" (§9.4); the list of sign-ins to delete when the store answers again (§9.4);

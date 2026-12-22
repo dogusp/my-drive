@@ -8,18 +8,19 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use my_drive_ipc::{
     Event,
     types::{
-        AccountDetails, AccountKind, AccountStatus, AccountStorage, AccountSummary,
-        PROVIDER_ONEDRIVE, Page, StatusReason, StorageError, StorageLevel,
+        AccountDetails, AccountKind, AccountProblem, AccountState, AccountStatus, AccountStorage,
+        AccountSummary, PROVIDER_ONEDRIVE, Page, StatusReason, StorageError, StorageLevel,
     },
 };
 use my_drive_log::chain;
 use my_drive_onedrive::{AccountKind as ProviderKind, CancelHandle};
+use my_drive_secrets::StoreWatch;
 use tokio::{
     sync::{Notify, mpsc, watch},
     task::JoinSet,
@@ -30,8 +31,12 @@ use zbus::names::OwnedUniqueName;
 use crate::{
     cancel::Cancel,
     env::Environment,
-    file::{self, AccountFile, AccountRecord, FileError, Pending, Stored},
+    errors,
+    file::{
+        self, AccountFile, AccountRecord, FileError, LeftPrompts, Pending, QueuedDeletion, Stored,
+    },
     status::{self, Facts, StoreBlock},
+    waiting::{Before, UserActions},
 };
 
 /// One account in this run.
@@ -44,6 +49,9 @@ pub(crate) struct Live {
     /// The password store answered and holds no sign-in for it (in this run only: it may come
     /// back, with the keyring that holds it set as the default again).
     pub(crate) token_missing: bool,
+    /// What the password store said, as the text behind **Show details**, while `block` or
+    /// `token_missing` holds.
+    pub(crate) store_details: Option<String>,
     /// A check runs now.
     pub(crate) checking: bool,
     /// When the last check ended.
@@ -80,6 +88,7 @@ impl Live {
             record,
             block: None,
             token_missing: false,
+            store_details: None,
             checking: false,
             last_check: None,
             last_wake: None,
@@ -109,7 +118,8 @@ impl Live {
             signed_out: self
                 .record
                 .signed_out
-                .map(file::SignedOut::reason)
+                .as_ref()
+                .map(|signed_out| signed_out.reason.reason())
                 .or(self.token_missing.then_some(StatusReason::Missing)),
         }
     }
@@ -150,6 +160,68 @@ impl Live {
             updated_at: stored.map(|storage| storage.checked_at),
             checking: self.checking,
             last_error: status::storage_blocked(self.facts()).or(self.last_error),
+        }
+    }
+
+    /// Records what the password store said when the sign-in was needed: `block` (`None`: it
+    /// holds no sign-in for the account), with the text behind **Show details**.
+    pub(crate) fn store_refused(&mut self, block: Option<StoreBlock>, details: String) {
+        self.token_missing = block.is_none();
+        self.block = block;
+        self.store_details = Some(details);
+    }
+
+    /// The password store gave the sign-in.
+    pub(crate) fn store_answered(&mut self) {
+        self.token_missing = false;
+        self.block = None;
+        self.store_details = None;
+    }
+
+    /// What stands behind the state shown (DESIGN §5.4).
+    pub(crate) fn problem(&self) -> AccountProblem {
+        let identity = &self.record.identity;
+        let signed_out = self.record.signed_out.as_ref();
+        let (state, reason) = status::state(self.facts());
+        let details = match state {
+            AccountState::SignedOut if reason != Some(StatusReason::Missing) => {
+                signed_out.and_then(|signed_out| signed_out.details.clone())
+            }
+            AccountState::KeyringLocked if self.block.is_none() => {
+                Some(errors::renewed_sign_in_waits())
+            }
+            AccountState::SetupNotFinished => None,
+            _ => self.store_details.clone(),
+        };
+        let needs_consent = reason == Some(StatusReason::AdminConsentRequired);
+        AccountProblem {
+            details,
+            organisation: identity.organisation().map(str::to_owned),
+            admin_consent_address: identity
+                .tenant_id()
+                .filter(|_| needs_consent)
+                .and_then(|tenant| tenant.admin_consent_address(&self.record.client_id)),
+        }
+    }
+
+    /// Whether the account's task may be woken for a check at `now`, for any caller's request:
+    /// not while a check runs, nor when the last check or wake-up was less than `gap` ago, nor
+    /// before the time Microsoft asked to wait for (throttled). However often it is asked, the
+    /// task wakes at most once per gap.
+    pub(crate) fn may_check(&self, now: Instant, gap: Duration) -> bool {
+        let recent =
+            |at: Option<Instant>| at.is_some_and(|at| now.saturating_duration_since(at) < gap);
+        !self.checking
+            && !recent(self.last_check)
+            && !recent(self.last_wake)
+            && self.retry_at.is_none_or(|at| now >= at)
+    }
+
+    /// Wakes the account's task for a check, when it has one.
+    pub(crate) fn wake(&mut self, now: Instant) {
+        if let Some(runtime) = &self.runtime {
+            self.last_wake = Some(now);
+            runtime.wake.notify_one();
         }
     }
 
@@ -204,7 +276,7 @@ pub(crate) struct View {
 #[derive(Debug, Default)]
 pub(crate) struct State {
     pub(crate) accounts: Vec<Live>,
-    pub(crate) pending_deletions: Vec<String>,
+    pub(crate) pending_deletions: Vec<QueuedDeletion>,
     pub(crate) sign_ins: HashMap<String, SignInOp>,
     pub(crate) sign_outs: HashMap<String, SignOutOp>,
     pub(crate) views: HashMap<OwnedUniqueName, View>,
@@ -232,7 +304,10 @@ impl State {
     /// holds a clone of it).
     pub(crate) fn release_secret_lock(&mut self, id: &str) {
         let needed = self.live(id).is_some()
-            || self.pending_deletions.iter().any(|queued| queued == id)
+            || self
+                .pending_deletions
+                .iter()
+                .any(|queued| queued.account == id)
             || self
                 .secret_locks
                 .get(id)
@@ -248,12 +323,16 @@ pub(crate) struct Shared {
     pub(crate) env: Environment,
     file: AccountFile,
     state: Mutex<State>,
-    file_turn: tokio::sync::Mutex<()>,
+    /// Whose turn it is to write the account file; held until the write is done, also when the
+    /// caller stopped waiting for it.
+    file_turn: Arc<tokio::sync::Mutex<()>>,
     events: mpsc::UnboundedSender<Event>,
     /// Stops everything: the daemon is stopping.
     pub(crate) stop: Cancel,
     /// Wakes the worker that deletes queued sign-ins.
     pub(crate) deletions: Notify,
+    /// The changes of the password store; `None` when it cannot be watched.
+    store_watch: Option<StoreWatch>,
     /// Whether an `UnlockKeyring` runs.
     pub(crate) unlocking: std::sync::atomic::AtomicBool,
     /// Renames run one at a time, so a failed write undoes only its own rename.
@@ -262,6 +341,8 @@ pub(crate) struct Shared {
     /// sign-in or sign-out that reached the store): background work that needs a prompt waits
     /// for the next one and only then may show it.
     user_acted: watch::Sender<u64>,
+    /// How much of the user's own work with the password store runs now ([`UserWork`]).
+    user_works: watch::Sender<usize>,
     tasks: Mutex<JoinSet<()>>,
 }
 
@@ -280,6 +361,7 @@ struct Seen {
     status: AccountStatus,
     storage: AccountStorage,
     details: AccountDetails,
+    problem: AccountProblem,
 }
 
 impl Seen {
@@ -289,6 +371,7 @@ impl Seen {
             status: live.status(),
             storage: live.storage(),
             details: live.details(),
+            problem: live.problem(),
         })
     }
 }
@@ -298,6 +381,7 @@ impl Shared {
         env: Environment,
         file: AccountFile,
         stored: Stored,
+        store_watch: Option<StoreWatch>,
         events: mpsc::UnboundedSender<Event>,
     ) -> Self {
         Self {
@@ -308,13 +392,15 @@ impl Shared {
                 pending_deletions: stored.pending_key_deletions,
                 ..State::default()
             }),
-            file_turn: tokio::sync::Mutex::new(()),
+            file_turn: Arc::default(),
             events,
             stop: Cancel::new(),
             deletions: Notify::new(),
+            store_watch,
             unlocking: std::sync::atomic::AtomicBool::new(false),
             renames: tokio::sync::Mutex::new(()),
             user_acted: watch::Sender::new(0),
+            user_works: watch::Sender::new(0),
             tasks: Mutex::new(JoinSet::new()),
         }
     }
@@ -375,15 +461,44 @@ impl Shared {
             .send_modify(|count| *count = count.wrapping_add(1));
     }
 
-    /// Waits for the next [`Shared::user_acted`] after this call.
-    pub(crate) fn next_user_action(&self) -> impl Future<Output = ()> + Send + 'static {
-        let mut receiver = self.user_acted.subscribe();
-        receiver.mark_unchanged();
-        async move {
-            // An error means the core is gone: nothing will ever come.
-            if receiver.changed().await.is_err() {
-                std::future::pending::<()>().await;
-            }
+    /// Marks work of the user's own with the password store (a sign-in or sign-out reaching it,
+    /// an unlock) as running until the guard is dropped. Background work lets go of a prompt it
+    /// has open and opens none meanwhile: the store shows one prompt at a time, and the user must
+    /// never wait behind one they did not ask for and may have forgotten.
+    pub(crate) fn user_work(&self) -> UserWork<'_> {
+        self.user_works.send_modify(|count| *count += 1);
+        UserWork(self)
+    }
+
+    /// Ends when work of the user's own runs; at once when some does.
+    pub(crate) async fn user_work_begins(&self) {
+        let mut works = self.user_works.subscribe();
+        // The sender lives in `self`: there is no error.
+        let _ = works.wait_for(|count| *count > 0).await;
+    }
+
+    /// Ends when no work of the user's own runs; at once when none does.
+    pub(crate) async fn user_work_ends(&self) {
+        let mut works = self.user_works.subscribe();
+        let _ = works.wait_for(|count| *count == 0).await;
+    }
+
+    /// Whether work of the user's own runs now.
+    pub(crate) fn user_works(&self) -> bool {
+        *self.user_works.borrow() > 0
+    }
+
+    /// The user's dealings with the password store from now on.
+    pub(crate) fn user_actions(&self) -> UserActions {
+        UserActions(self.user_acted.subscribe())
+    }
+
+    /// Where the password store and the user stand now: taken before the store is asked, so
+    /// nothing that changes meanwhile is missed ([`Before`]).
+    pub(crate) fn before(&self) -> Before {
+        Before {
+            changes: self.store_watch.as_ref().map(StoreWatch::changes),
+            user: self.user_actions(),
         }
     }
 
@@ -406,7 +521,7 @@ impl Shared {
 
     /// Writes the account file with the state as it is once this write gets its turn.
     pub(crate) async fn persist(&self) -> Result<(), FileError> {
-        let _turn = self.file_turn.lock().await;
+        let turn = Arc::clone(&self.file_turn).lock_owned().await;
         let stored = self.with(|state| Stored {
             accounts: state
                 .accounts
@@ -416,7 +531,13 @@ impl Shared {
             pending_key_deletions: state.pending_deletions.clone(),
         });
         let file = self.file.clone();
-        tokio::task::spawn_blocking(move || file.save(&stored))
+        // The turn goes with the write: should the caller be cancelled, a later write, which holds
+        // newer state, still comes after this one.
+        let write = move || {
+            let _turn = turn;
+            file.save(&stored)
+        };
+        tokio::task::spawn_blocking(write)
             .await
             .map_err(|error| FileError::Io {
                 what: "write",
@@ -434,9 +555,18 @@ impl Shared {
         }
     }
 
-    /// Queues the sign-in of account `id` for deletion (the caller wakes the worker).
-    pub(crate) fn queue_deletion(state: &mut State, id: &str) {
-        file::queue_deletion(&mut state.pending_deletions, id);
+    /// Removes the account files set aside too long ago.
+    pub(crate) async fn remove_old_copies(&self) {
+        let file = self.file.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || file.remove_old_copies()).await {
+            warn!(%error, "cannot remove old account files set aside");
+        }
+    }
+
+    /// Queues the sign-in of account `id` for deletion (the caller writes the file and wakes the
+    /// worker); the password store may still save it through `prompts`.
+    pub(crate) fn queue_deletion(state: &mut State, id: &str, prompts: Vec<LeftPrompts>) {
+        file::queue_deletion(&mut state.pending_deletions, id, prompts);
     }
 
     /// Runs `task` until the daemon stops; [`Shared::join`] waits for it.
@@ -448,7 +578,7 @@ impl Shared {
     }
 
     /// Waits for the tasks to end, at most `limit`; aborts what is left.
-    pub(crate) async fn join(&self, limit: std::time::Duration) {
+    pub(crate) async fn join(&self, limit: Duration) {
         let mut tasks =
             std::mem::take(&mut *self.tasks.lock().unwrap_or_else(PoisonError::into_inner));
         let all = async { while tasks.join_next().await.is_some() {} };
@@ -458,9 +588,102 @@ impl Shared {
     }
 }
 
+/// Work of the user's own with the password store, running until this is dropped
+/// ([`Shared::user_work`]).
+#[must_use]
+pub(crate) struct UserWork<'a>(&'a Shared);
+
+impl Drop for UserWork<'_> {
+    fn drop(&mut self) {
+        self.0
+            .user_works
+            .send_modify(|count| *count = count.saturating_sub(1));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file::{SignedOut, SignedOutRecord, tests::record};
+
+    #[test]
+    fn a_problem_belongs_to_the_state_shown() {
+        let mut live = Live::new(record(1));
+        let organisation = Some("Example".to_owned());
+        let nothing = AccountProblem {
+            organisation: organisation.clone(),
+            ..AccountProblem::default()
+        };
+        assert_eq!(live.problem(), nothing);
+
+        live.record.signed_out = Some(SignedOutRecord::new(
+            SignedOut::Ended,
+            "my-drive error: sign_in_again\nCodes: AADSTS700082\n",
+        ));
+        let problem = live.problem();
+        assert_eq!(
+            problem.details.as_deref(),
+            Some("my-drive error: sign_in_again\nCodes: AADSTS700082\n")
+        );
+        assert_eq!(problem.admin_consent_address, None);
+
+        // Only for this reason, built from the account's tenant and its client id.
+        live.record.signed_out = Some(SignedOutRecord::new(SignedOut::AdminConsentRequired, "x"));
+        let problem = live.problem();
+        assert_eq!(problem.organisation, organisation);
+        let address = problem.admin_consent_address.unwrap();
+        assert!(
+            address.starts_with(
+                "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/"
+            ) && address.contains(&live.record.client_id.to_string()),
+            "{address}"
+        );
+
+        // The password store's state is shown first, and so are its details.
+        live.store_refused(Some(StoreBlock::Locked), "the store's".to_owned());
+        assert_eq!(live.problem().details.as_deref(), Some("the store's"));
+        assert_eq!(live.problem().admin_consent_address, None);
+        live.store_answered();
+        live.record.signed_out = None;
+        assert_eq!(live.problem(), nothing);
+        live.store_refused(None, "none found".to_owned());
+        assert_eq!(live.status().reason, Some(StatusReason::Missing));
+        assert_eq!(live.problem().details.as_deref(), Some("none found"));
+        live.store_answered();
+        live.writes_blocked = Some(1);
+        assert_eq!(live.status().state, AccountState::KeyringLocked);
+        let waiting = live.problem().details.unwrap();
+        assert!(
+            waiting.starts_with("my-drive error: keyring_locked\n"),
+            "{waiting}"
+        );
+    }
+
+    /// The gate every request for a check goes through.
+    #[test]
+    fn a_check_is_due_once_per_gap_and_never_before_microsofts_time() {
+        let gap = Duration::from_secs(30);
+        let long_ago = Instant::now();
+        let just_now = long_ago + Duration::from_secs(2);
+        let now = long_ago + Duration::from_secs(31);
+        let mut live = Live::new(record(1));
+        assert!(live.may_check(now, gap));
+        live.last_check = Some(long_ago);
+        live.last_wake = Some(long_ago);
+        assert!(live.may_check(now, gap));
+        live.last_check = Some(just_now);
+        assert!(!live.may_check(now, gap));
+        live.last_check = Some(long_ago);
+        live.last_wake = Some(just_now);
+        assert!(!live.may_check(now, gap));
+        live.last_wake = Some(long_ago);
+        live.retry_at = Some(now + Duration::from_secs(1));
+        assert!(!live.may_check(now, gap));
+        live.retry_at = Some(now);
+        assert!(live.may_check(now, gap));
+        live.checking = true;
+        assert!(!live.may_check(now, gap));
+    }
 
     #[test]
     fn a_secret_lock_is_forgotten_only_when_nothing_needs_it() {
@@ -468,9 +691,7 @@ mod tests {
         let id = format!("{:032x}", 1);
         let lock = Arc::new(tokio::sync::Mutex::new(()));
         state.secret_locks.insert(id.clone(), Arc::clone(&lock));
-        state
-            .accounts
-            .push(Live::new(crate::file::tests::record(1)));
+        state.accounts.push(Live::new(record(1)));
         // The account exists.
         state.release_secret_lock(&id);
         assert!(state.secret_locks.contains_key(&id));
@@ -480,7 +701,7 @@ mod tests {
         assert!(state.secret_locks.contains_key(&id));
         drop(lock);
         // Its sign-in waits to be deleted.
-        state.pending_deletions.push(id.clone());
+        file::queue_deletion(&mut state.pending_deletions, &id, Vec::new());
         state.release_secret_lock(&id);
         assert!(state.secret_locks.contains_key(&id));
         state.pending_deletions.clear();

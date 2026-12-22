@@ -18,11 +18,12 @@
 //! | the caller's `cancel` completed first | [`Error::Cancelled`] (the desktop's dialog stays open, see [`SecretStore`]) |
 //! | the user unlocked it some other way | [`SecretStore::wait_until_unlocked`] returns |
 //! | a Secret Service appeared on the bus | [`SecretStore::wait_for_service`] returns |
+//! | anything about the service changed | [`StoreChanges::next`] returns, from [`SecretStore::watch`] |
 //! | the service quit or was replaced during the call | [`Error::ServiceVanished`] |
 //! | the service did not answer a call in time | [`Error::TimedOut`] |
 //! | our session bus connection closed | [`Error::BusClosed`] |
 //! | the service cannot encrypt secrets in transit | [`Error::EncryptionUnsupported`] |
-//! | no token stored for the account, searched with nothing locked | `Ok(None)` from [`SecretStore::read`], `Ok(0)` from [`SecretStore::delete`] |
+//! | no token found for the account, and no locked keyring in sight | `Ok(None)` from [`SecretStore::read`], `Ok(0)` from [`SecretStore::delete`] (a keyring the service does not show may still hold one) |
 //! | success | `Ok` |
 //!
 //! [`Error`] maps each of these to the daemon's sign-in states and `SignOut` results.
@@ -58,7 +59,9 @@ mod store;
 pub use account::{ACCOUNT_KEY_MAX, AccountKey, InvalidAccountKey, ItemLabel, LABEL_NAME_MAX};
 pub use error::{CryptoFailure, Error};
 pub use secrecy::{ExposeSecret, SecretString};
-pub use store::{Availability, CALL_TIMEOUT, SecretStore, Unlocked};
+pub use store::{
+    Availability, CALL_TIMEOUT, PromptOwner, SecretStore, StoreChanges, StoreWatch, Unlocked,
+};
 
 /// The `xdg:schema` attribute of every item my-drive stores: a refresh token.
 pub const SCHEMA: &str = "io.github.dogusp.MyDrive.RefreshToken";

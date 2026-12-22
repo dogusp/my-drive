@@ -7,6 +7,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 use zbus::{
@@ -23,9 +24,9 @@ use crate::{
     caller::{Admitted, CallerPolicy, Refusal},
     error::DaemonError,
     types::{
-        AccountDetails, AccountStatus, AccountStorage, AccountSummary, PROVIDER_ONEDRIVE,
-        PROVIDER_ONEDRIVE_NAME, Page, RenameResult, SecretStoreState, SignInStep, SignOutData,
-        SignOutStep, StepData, WhenStoreUnreachable, is_id,
+        AccountDetails, AccountProblem, AccountStatus, AccountStorage, AccountSummary,
+        PROVIDER_ONEDRIVE, PROVIDER_ONEDRIVE_NAME, Page, RenameResult, SecretStoreState,
+        SignInStep, SignOutData, SignOutStep, StepData, WhenStoreUnreachable, is_id,
     },
 };
 
@@ -60,6 +61,11 @@ pub trait Backend: Send + Sync + 'static {
         &self,
         account: String,
     ) -> BoxFuture<'_, Result<AccountDetails, DaemonError>>;
+    /// What stands behind an account's error state.
+    fn account_problem(
+        &self,
+        account: String,
+    ) -> BoxFuture<'_, Result<AccountProblem, DaemonError>>;
     /// Checks the sign-in and the storage of an account now (ignored while a check runs and
     /// within 30 seconds of the last one).
     fn check_now(&self, account: String) -> BoxFuture<'_, Result<(), DaemonError>>;
@@ -162,13 +168,70 @@ pub struct DaemonInterface {
     about: About,
     backend: Arc<dyn Backend>,
     policy: CallerPolicy,
-    /// The callers refused so far, so only the first refusal of each is logged at info.
-    refused: Arc<Mutex<HashSet<OwnedUniqueName>>>,
+    refusals: Arc<Mutex<Refusals>>,
 }
 
 /// How many refused callers are remembered; past it the set starts again, and the next refusal
-/// of each is logged at info once more. Unique names are never reused on a bus.
+/// of each may be logged at info once more. Unique names are never reused on a bus.
 const REFUSED_REMEMBERED: usize = 4096;
+
+/// How many refusals are logged at info in one [`REFUSALS_WINDOW`], whoever they are of.
+const REFUSALS_AT_INFO: u32 = 10;
+
+/// The time [`REFUSALS_AT_INFO`] counts in.
+const REFUSALS_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// Which refused calls are logged at info: the first of each caller, and of all callers
+/// together a few per ten minutes. A program that keeps calling, on one connection or on a new
+/// one each time, cannot fill the journal.
+#[derive(Debug, Default)]
+struct Refusals {
+    /// The callers refused so far.
+    callers: HashSet<OwnedUniqueName>,
+    /// When the current window began.
+    since: Option<Instant>,
+    /// Refusals logged at info in it.
+    logged: u32,
+}
+
+/// How a refusal is logged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogAs {
+    /// At info.
+    Info,
+    /// At info, the last one of this window.
+    LastInfo,
+    /// At debug.
+    Debug,
+}
+
+impl Refusals {
+    /// How the refusal of `caller` at `now` is logged.
+    fn log_as(&mut self, caller: &OwnedUniqueName, now: Instant) -> LogAs {
+        if self.callers.len() >= REFUSED_REMEMBERED {
+            self.callers.clear();
+        }
+        if !self.callers.insert(caller.clone()) {
+            return LogAs::Debug;
+        }
+        if self
+            .since
+            .is_none_or(|since| now.saturating_duration_since(since) >= REFUSALS_WINDOW)
+        {
+            self.since = Some(now);
+            self.logged = 0;
+        }
+        if self.logged >= REFUSALS_AT_INFO {
+            return LogAs::Debug;
+        }
+        self.logged += 1;
+        if self.logged == REFUSALS_AT_INFO {
+            LogAs::LastInfo
+        } else {
+            LogAs::Info
+        }
+    }
+}
 
 impl std::fmt::Debug for DaemonInterface {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -188,18 +251,38 @@ impl DaemonInterface {
             about,
             backend,
             policy,
-            refused: Arc::default(),
+            refusals: Arc::default(),
         }
     }
 
-    /// Whether `caller` is refused for the first time: a program that keeps calling is logged
-    /// once at info, then at debug, so it cannot fill the journal.
-    fn first_refusal(&self, caller: &OwnedUniqueName) -> bool {
-        let mut refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
-        if refused.len() >= REFUSED_REMEMBERED {
-            refused.clear();
+    /// Logs the refusal of `caller`'s call of `member`, `reason` in a fixed sentence.
+    fn log_refusal(
+        &self,
+        caller: &OwnedUniqueName,
+        member: Option<&str>,
+        reason: &(dyn std::fmt::Display + Sync),
+    ) {
+        let log_as = self
+            .refusals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .log_as(caller, Instant::now());
+        match log_as {
+            LogAs::Info | LogAs::LastInfo => tracing::info!(
+                caller = %caller,
+                member,
+                %reason,
+                "refused a call; later refusals of this caller are logged at debug"
+            ),
+            LogAs::Debug => {
+                tracing::debug!(caller = %caller, member, %reason, "refused a call");
+            }
         }
-        refused.insert(caller.clone())
+        if log_as == LogAs::LastInfo {
+            tracing::info!(
+                "many callers were refused; for the next minutes refusals are logged at debug only"
+            );
+        }
     }
 
     /// Checks the caller of the call `header` belongs to; `own` for the calls only our own
@@ -222,16 +305,11 @@ impl DaemonInterface {
             Ok(Admitted::Own) => Ok(caller),
             Ok(Admitted::Other) if !own => Ok(caller),
             Ok(Admitted::Other) => {
-                if self.first_refusal(&caller) {
-                    tracing::info!(
-                        caller = %sender,
-                        member,
-                        "refused a call only my-drive's own window and CLI may make; \
-                         later refusals of this caller are logged at debug"
-                    );
-                } else {
-                    tracing::debug!(caller = %sender, member, "refused an own-only call again");
-                }
+                self.log_refusal(
+                    &caller,
+                    member.as_deref(),
+                    &"only my-drive's own window and CLI may make this call",
+                );
                 Err(DaemonError::NotAllowed(
                     "my-drive's background service accepts this only from the my-drive window \
                      and my-drive-cli installed on this system"
@@ -239,17 +317,7 @@ impl DaemonInterface {
                 ))
             }
             Err(refusal) => {
-                if self.first_refusal(&caller) {
-                    tracing::info!(
-                        caller = %sender,
-                        member,
-                        reason = %refusal,
-                        "refused a caller it does not admit; later refusals of this caller are \
-                         logged at debug"
-                    );
-                } else {
-                    tracing::debug!(caller = %sender, member, reason = %refusal, "refused a caller again");
-                }
+                self.log_refusal(&caller, member.as_deref(), &refusal);
                 Err(DaemonError::NotAllowed(refusal_text(&refusal)))
             }
         }
@@ -402,6 +470,18 @@ impl DaemonInterface {
     ) -> Result<AccountDetails, DaemonError> {
         self.admit(connection, &header, false).await?;
         self.backend.account_details(account_id(account)?).await
+    }
+
+    /// What stands behind an account's error state (DESIGN §5.4). Own: it carries Microsoft's
+    /// messages.
+    async fn account_problem(
+        &self,
+        account: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<AccountProblem, DaemonError> {
+        self.admit(connection, &header, true).await?;
+        self.backend.account_problem(account_id(account)?).await
     }
 
     /// Checks an account's sign-in and storage now (DESIGN §5.4). Any admitted caller.
@@ -727,15 +807,16 @@ impl Registration {
 /// Serves `daemon` at [`OBJECT_PATH`] on `connection`, then claims [`BUS_NAME`].
 ///
 /// The object is registered first, so a call that started the daemon through D-Bus activation,
-/// which the bus delivers as soon as the name has an owner, always finds it. The name is asked
-/// for without queueing and without allowing replacement: owning it is the lock that keeps one
+/// which the bus delivers as soon as the name has an owner, always finds it; and the name is
+/// asked for only once a call to this connection was answered, because zbus begins to take calls
+/// in the background and never answers one that comes before. The name is asked for without queueing and without allowing replacement: owning it is the lock that keeps one
 /// daemon per session, and no other program can take it over.
 ///
 /// # Errors
 ///
 /// [`Error::AlreadyRunning`] when another connection owns the name (the object is removed again
-/// before returning), [`Error::Register`] when the object cannot be registered or this
-/// connection already serves one, [`Error::RequestName`] when the bus fails the request.
+/// before returning), [`Error::Register`] when the object cannot be registered, this connection
+/// already serves one or it takes no calls within 20 seconds, [`Error::RequestName`] when the bus fails the request.
 pub async fn serve(
     connection: &Connection,
     daemon: DaemonInterface,
@@ -751,6 +832,10 @@ pub async fn serve(
             // `OBJECT_PATH` is a valid object path: `at` above has just parsed it.
             zbus::ObjectPath::from_static_str_unchecked(OBJECT_PATH),
         )));
+    }
+    if let Err(error) = takes_calls(connection).await {
+        remove_object(connection).await;
+        return Err(Error::Register(error));
     }
 
     match connection
@@ -780,6 +865,42 @@ pub async fn serve(
     }
 }
 
+/// How long [`serve`] waits for the connection to take calls. It is a matter of milliseconds,
+/// on a machine so busy that it is not, of seconds.
+const TAKES_CALLS_WITHIN: Duration = Duration::from_secs(20);
+
+/// How long one `Ping` of [`takes_calls`] is waited for before the next: one that came too early
+/// gets no answer at all.
+const PING_AGAIN_AFTER: Duration = Duration::from_millis(50);
+
+/// Waits until calls to `connection` are answered, by calling itself through the bus. A direct
+/// connection (without a bus, and so without a name to wait for) is not looked at.
+async fn takes_calls(connection: &Connection) -> zbus::Result<()> {
+    let Some(this) = connection.unique_name().filter(|_| connection.is_bus()) else {
+        return Ok(());
+    };
+    let answered = async {
+        loop {
+            let ping = connection.call_method(
+                Some(this),
+                OBJECT_PATH,
+                Some("org.freedesktop.DBus.Peer"),
+                "Ping",
+                &(),
+            );
+            if let Ok(answer) = tokio::time::timeout(PING_AGAIN_AFTER, ping).await {
+                return answer.map(drop);
+            }
+        }
+    };
+    tokio::time::timeout(TAKES_CALLS_WITHIN, answered)
+        .await
+        .unwrap_or_else(|_| {
+            let late = std::io::Error::from(std::io::ErrorKind::TimedOut);
+            Err(zbus::Error::InputOutput(Arc::new(late)))
+        })
+}
+
 /// Removes the object [`serve`] registered, when serving failed. A failure here is not
 /// reported: the caller already gets the error that matters, and a daemon that cannot claim the
 /// name exits right after.
@@ -792,12 +913,16 @@ async fn remove_object(connection: &Connection) {
 
 #[cfg(test)]
 mod tests {
-    use super::{DaemonInterface, choice};
+    use super::{
+        DaemonInterface, LogAs, REFUSALS_AT_INFO, REFUSALS_WINDOW, REFUSED_REMEMBERED, Refusals,
+        choice,
+    };
     use crate::{
         ERROR_PREFIX, INTERFACE, OBJECT_PATH,
         error::{SERVICE_ANSWERS, error_name},
         types::{Page, WhenStoreUnreachable},
     };
+    use std::time::{Duration, Instant};
     use zbus::{Guid, Variant, connection::Builder, object_server::Interface};
 
     /// A caller gone by the time its call returns is forgotten; one still there is not.
@@ -826,22 +951,44 @@ mod tests {
         assert_eq!(fake.state().callers, [Some(gone.to_string())]);
     }
 
+    fn unique(name: &str) -> zbus::names::OwnedUniqueName {
+        zbus::names::UniqueName::try_from(name).unwrap().into()
+    }
+
     #[test]
     fn a_refused_caller_is_logged_at_info_once() {
-        let daemon = DaemonInterface::for_tests("1");
-        let caller: zbus::names::OwnedUniqueName =
-            zbus::names::UniqueName::try_from(":1.7").unwrap().into();
-        assert!(daemon.first_refusal(&caller));
-        assert!(!daemon.first_refusal(&caller));
-        for n in 0..super::REFUSED_REMEMBERED {
-            let other: zbus::names::OwnedUniqueName =
-                zbus::names::UniqueName::try_from(format!(":2.{n}"))
-                    .unwrap()
-                    .into();
-            daemon.first_refusal(&other);
+        let mut refusals = Refusals::default();
+        let now = Instant::now();
+        assert_eq!(refusals.log_as(&unique(":1.7"), now), LogAs::Info);
+        assert_eq!(refusals.log_as(&unique(":1.7"), now), LogAs::Debug);
+        // Nor in a later window.
+        assert_eq!(
+            refusals.log_as(&unique(":1.7"), now + REFUSALS_WINDOW),
+            LogAs::Debug
+        );
+        assert_eq!(refusals.log_as(&unique(":1.8"), now), LogAs::Info);
+        // What is remembered is bounded.
+        for n in 0..=REFUSED_REMEMBERED {
+            refusals.log_as(&unique(&format!(":2.{n}")), now);
         }
-        // The memory is bounded: past it, a caller is logged at info again.
-        assert!(daemon.first_refusal(&caller));
+        assert!(refusals.callers.len() <= REFUSED_REMEMBERED);
+    }
+
+    /// A program that connects again for every call is a new caller each time: all of them
+    /// together get a few lines per window.
+    #[test]
+    fn callers_that_keep_coming_back_cannot_fill_the_journal() {
+        let mut refusals = Refusals::default();
+        let start = Instant::now();
+        let mut lines = 0;
+        for n in 0..20_000_u32 {
+            // 20,000 connections in just under an hour: six windows.
+            let now = start + Duration::from_millis(u64::from(n) * 179);
+            if refusals.log_as(&unique(&format!(":3.{n}")), now) != LogAs::Debug {
+                lines += 1;
+            }
+        }
+        assert_eq!(lines, 6 * REFUSALS_AT_INFO);
     }
 
     #[test]
@@ -892,6 +1039,7 @@ mod tests {
         "AccountStatus",
         "AccountStorage",
         "AccountDetails",
+        "AccountProblem",
         "CheckNow",
         "CheckSecretStore",
         "UnlockKeyring",
@@ -946,6 +1094,7 @@ mod tests {
             "AccountStatus"
             | "AccountStorage"
             | "AccountDetails"
+            | "AccountProblem"
             | "CheckNow"
             | "CancelSignIn"
             | "SignInAddress"

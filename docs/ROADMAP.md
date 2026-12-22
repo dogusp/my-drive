@@ -57,7 +57,7 @@ against real GNOME Keyring (48.0 on Debian 13, 51.1 on Fedora 45), a fake Secret
 GNOME Keyring cannot show, and the real portal under GNOME Shell and KWin; both reviews' findings
 are fixed. KWallet and KeePassXC are still to be tried by hand.
 
-The daemon half is built (2026-12-15, waiting for review and for live tests): the daemon runs the
+The daemon half is built (2026-12-15, reviewed; waiting for live tests): the daemon runs the
 core (`crates/core`) behind the M1 interface (ARCHITECTURE §4, "The interface in M1"): accounts
 kept in `$XDG_STATE_HOME/my-drive/accounts.json` (never a token), sign-in with the store made
 ready first and every failure mapped to DESIGN §7.3's codes, signing in again as the same account
@@ -73,7 +73,15 @@ the sign-in, every answer that ends a session signs the account out with its own
 user did not start never prompts, a rotated token is stored only after its session's identity
 check, sign-out cannot race a rotation or a sign-in again, the account file refuses unknown
 fields and keeps what it drops, a newer account file exits with status 4 (not restarted), and
-`CheckNow` cannot make the daemon ask Microsoft or the store in a loop. Still to come in M1: the window's pages on this
+`CheckNow` cannot make the daemon ask Microsoft or the store in a loop. A second review's
+findings are fixed too, each with a test (2026-12-22, ARCHITECTURE §4 and §8): a sign-out that
+finds nothing keeps the deletion queued, one undeletable sign-in holds up no other, several
+changes of client id cut short lose none of the ids, files set aside are few and kept a month, and
+the window can ask for an account's problem (`AccountProblem`). A third review's too (2026-12-22):
+a store's prompt accepted after the sign-out leaves no sign-in behind, no queued deletion ends by
+age or clock, the user's own work never waits behind a background prompt, error details are
+tidied wherever they are built, and the call that starts the daemon is never lost on a busy
+machine. Still to come in M1: the window's pages on this
 interface, the CLI, the live tests against the test accounts, and the app on GNOME and KDE Plasma.
 
 **M2, in progress.** QuickXorHash is implemented and tested (2026-12-15, ARCHITECTURE §5):
@@ -171,3 +179,14 @@ involved.
   for this project. Until then work and school users need their administrator's consent or their
   own client id (ARCHITECTURE §5).
 - Create OneDrive test accounts (one personal, one work or school) for the integration tests.
+## Small points to close before the first release
+
+Findings of the reviews that lose no file, leak nothing and crash nothing (CLAUDE.md, "Check what
+changed, once"). They are closed together before the first release.
+
+- **A late prompt of a cancelled sign-in** (2026-12-22): the store's prompt for a sign-in with
+  another client id, accepted long after the user cancelled, can overwrite a newer stored sign-in.
+  The account then shows as signed out; signing in again repairs it.
+- **A stall seen once** (2026-12-22): a window took over 30 s to start in one of 20 loaded test runs
+  and never again in thousands. The cause is unknown; the test now records the threads' state.
+

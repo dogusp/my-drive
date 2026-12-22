@@ -87,10 +87,13 @@ pub(crate) enum ChangeMode {
     Prompt,
     /// A prompt the user dismisses; nothing changes.
     PromptDismissed,
-    /// A prompt that never completes; nothing changes.
+    /// A prompt that stays open; nothing changes until the user answers it
+    /// ([`FakeService::answer_open_prompts`]).
     PromptHanging,
     /// A prompt that does the change but never completes.
     PromptDoingItAndHanging,
+    /// `IsLocked`, from a collection that says it is unlocked.
+    ClaimsLocked,
 }
 
 /// What the service does; tests change it at will through [`FakeService::behaviour`].
@@ -109,6 +112,8 @@ pub(crate) struct Behaviour {
     /// An item method (by member name) before which the item goes away, as if another program
     /// deleted it just then; once, for the first item the method is called on.
     pub(crate) vanish_before: Option<&'static str>,
+    /// A method (by member name) before which every collection opens, without a signal; once.
+    pub(crate) unlock_before: Option<&'static str>,
     /// The error name for an object that does not exist.
     pub(crate) gone_error: &'static str,
     /// Store a different secret than the one sent.
@@ -128,6 +133,7 @@ impl Default for Behaviour {
             silent: HashSet::new(),
             wrong_shape: HashSet::new(),
             vanish_before: None,
+            unlock_before: None,
             gone_error: "org.freedesktop.Secret.Error.NoSuchObject",
             corrupt_stored: false,
             signals: true,
@@ -155,7 +161,7 @@ struct Collection {
     locked: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Job {
     Unlock(Vec<String>, UnlockMode),
     CreateItem(Item, ChangeMode),
@@ -171,6 +177,8 @@ struct State {
     items: Vec<Item>,
     sessions: HashMap<String, [u8; 16]>,
     prompts: HashMap<String, Job>,
+    /// The hanging prompts shown and not answered yet, with their jobs, in order.
+    open: Vec<(String, Job)>,
     calls: Vec<String>,
     next: u64,
     clock: u64,
@@ -339,6 +347,41 @@ impl FakeService {
             }
         }
         self.announce().await;
+    }
+
+    /// The prompts shown that hang, waiting for the user.
+    pub(crate) fn open_prompts(&self) -> usize {
+        self.state().open.len()
+    }
+
+    /// Answers every hanging prompt as the user does at last, however long ago the client
+    /// stopped waiting: accepted, its change is made; either way it completes.
+    pub(crate) async fn answer_open_prompts(&self, accept: bool) {
+        let open = std::mem::take(&mut self.state().open);
+        self.answer(open, accept).await;
+    }
+
+    /// The same for the newest hanging prompt alone.
+    pub(crate) async fn answer_newest_prompt(&self, accept: bool) {
+        let newest = self.state().open.pop();
+        self.answer(newest, accept).await;
+    }
+
+    async fn answer(&self, open: impl IntoIterator<Item = (String, Job)>, accept: bool) {
+        for (prompt, job) in open {
+            let mode = if accept {
+                ChangeMode::Prompt
+            } else {
+                ChangeMode::PromptDismissed
+            };
+            let job = match job {
+                Job::CreateItem(item, _) => Job::CreateItem(item, mode),
+                Job::Delete(item, _) => Job::Delete(item, mode),
+                other => other,
+            };
+            self.state().prompts.insert(prompt.clone(), job);
+            run_prompt(&self.connection, &self.state, &prompt).await;
+        }
     }
 
     /// Sends `CollectionChanged` when the behaviour says so.
@@ -518,6 +561,12 @@ fn answer(
         state.behaviour.vanish_before = None;
         state.items.remove(index);
     }
+    if state.behaviour.unlock_before == Some(member) {
+        state.behaviour.unlock_before = None;
+        for collection in &mut state.collections {
+            collection.locked = false;
+        }
+    }
     let body = message.body();
     match (interface, member) {
         (SERVICE, "ReadAlias") => {
@@ -688,6 +737,7 @@ fn answer(
                     put(&mut state, item);
                     Answer::Reply(Body::PathPair(item_path, "/".to_owned()))
                 }
+                ChangeMode::ClaimsLocked => Answer::Error(IS_LOCKED),
                 mode => {
                     let prompt = new_prompt(&mut state, Job::CreateItem(item, mode));
                     Answer::Reply(Body::PathPair("/".to_owned(), prompt))
@@ -706,6 +756,7 @@ fn answer(
                     state.items.retain(|item| item.path != path);
                     Answer::Reply(Body::Path("/".to_owned()))
                 }
+                ChangeMode::ClaimsLocked => Answer::Error(IS_LOCKED),
                 mode => {
                     let prompt = new_prompt(&mut state, Job::Delete(path.to_owned(), mode));
                     Answer::Reply(Body::Path(prompt))
@@ -821,6 +872,12 @@ async fn run_prompt(connection: &Connection, state: &Arc<Mutex<State>>, prompt: 
         let Some(job) = state.prompts.remove(prompt) else {
             return;
         };
+        if let Job::CreateItem(_, ChangeMode::PromptHanging)
+        | Job::Delete(_, ChangeMode::PromptHanging) = &job
+        {
+            state.open.push((prompt.to_owned(), job));
+            return;
+        }
         let dismissed = || Some((true, Variant::from("").try_into().unwrap()));
         let done = |value: Variant<'_>| Some((false, value.try_into().unwrap()));
         match job {
@@ -850,7 +907,7 @@ async fn run_prompt(connection: &Connection, state: &Arc<Mutex<State>>, prompt: 
                 let path = OwnedObjectPath::try_from(item.path.clone()).unwrap();
                 match mode {
                     ChangeMode::PromptDismissed => dismissed(),
-                    ChangeMode::PromptHanging => None,
+                    ChangeMode::PromptHanging | ChangeMode::ClaimsLocked => None,
                     ChangeMode::PromptDoingItAndHanging => {
                         put(&mut state, item);
                         None
@@ -863,7 +920,7 @@ async fn run_prompt(connection: &Connection, state: &Arc<Mutex<State>>, prompt: 
             }
             Job::Delete(item, mode) => match mode {
                 ChangeMode::PromptDismissed => dismissed(),
-                ChangeMode::PromptHanging => None,
+                ChangeMode::PromptHanging | ChangeMode::ClaimsLocked => None,
                 ChangeMode::PromptDoingItAndHanging => {
                     state.items.retain(|found| found.path != item);
                     None
