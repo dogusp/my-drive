@@ -1,0 +1,26 @@
+[package]
+name = "my-drive-watch"
+description = "my-drive's local watcher: inotify over a whole sync folder, telling the engine where to look again; a hint, never the truth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+# inotify itself, poll and eventfd, and folders opened through descriptors without following links.
+rustix = { workspace = true, features = ["event", "fs", "process"] }
+thiserror.workspace = true
+# The channel the engine reads: usable from async code and from a plain thread.
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[lints]
+workspace = true

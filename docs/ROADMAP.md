@@ -187,6 +187,11 @@ altered.
   to an upload address" then changes for `sharepoint.com` alone. An administrator can already switch
   the old addresses off, so a tenant can show the new behaviour before the date.
 
+The watcher for M4 is built (2026-12-22; ARCHITECTURE §6, "Watching the local side"): `crates/watch`
+tells the engine where to look again. Tested with scenarios, property tests on a real folder, a real
+queue overflow, limits and lost permissions simulated, and real mounts in a user namespace. Not
+used by the engine yet; its live tests come with the engine's.
+
 **Recorded for M3 and M4** (ARCHITECTURE §5 and §6): plan only against a settled tree and act on an
 absence only when `fate` says `Gone`; after a resync
 match missing and new items by path and hash before planning, and carry exclusions and sync roots

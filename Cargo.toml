@@ -9,6 +9,7 @@ members = [
     "crates/secrets",
     "crates/state",
     "crates/test-bus",
+    "crates/watch",
     "daemon",
     "app",
     "app/qml-tests",

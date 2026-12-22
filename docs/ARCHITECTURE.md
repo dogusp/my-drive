@@ -40,7 +40,8 @@ crates/
   remote/                  the Remote trait every provider implements (§5)
   onedrive/                Microsoft Graph drive client and Microsoft sign-in (code + PKCE, loopback redirect, device code, refresh)
   gdrive/                  Google Drive API v3 client (phase 2)
-  local/                   the local side: scanning, inotify watching, hashing
+  local/                   the local side: scanning, hashing
+  watch/                   inotify over a whole sync folder: tells the engine where to look again, never what happened (§6)
   state/                   SQLite, one file per account: the remote tree and its delta link, selective-sync exclusions, sync roots and the base (§6)
   sync/                    the sync engine: compare, plan, execute, conflicts (§6)
   desktop/                 freedesktop integration: trash, notifications, portals (the sign-in browser), the tray icon, inhibit, network (§8)
@@ -1323,13 +1324,71 @@ the folder with `O_DIRECTORY | O_NOFOLLOW` before comparing its identity.
 
 ### Watching the local side
 
-- `inotify` (through `notify`) watches every folder of a sync root. Linux limits the watches and
-  the inotify instances per user (`fs.inotify.max_user_watches`, `max_user_instances`); when a
-  limit is reached the root falls back to periodic scans and the user is told how to raise it, in
-  one sentence they can copy.
-- A new folder is scanned once its own watch is in place, so files created in between are not missed.
-- inotify can drop events (queue overflow): an overflow triggers a full scan of that root, and every
-  root is scanned in full at start and periodically anyway. Events speed sync up; scans make it right.
+`crates/watch` (`my-drive-watch`, decided and built 2026-12-22) watches; it depends on no other
+crate of ours. It only says **where to look again**, never what happened: a report too many costs
+a look, and whatever it is not sure of becomes a wider place, up to "scan everything".
+
+- **inotify directly, through `rustix`**, not the `notify` crate: watching through descriptors,
+  recognising a moved folder by its watch, and falling back on a limit all need the watch numbers
+  that `notify` hides, and it adds watches by path, following what is there. No new dependency.
+- **Watch, then list, the same open folder** (through `/proc/self/fd`), so nothing created in
+  between is missed. Folders are opened below the root with `openat2` (`BENEATH`, `NO_SYMLINKS`,
+  `NO_XDEV`): links, loops and other mounts are not followed; Btrfs subvolumes are. Before a
+  folder's content is trusted its watch number proves that the path still leads to it.
+- **The disk is asked, not the event**: a folder's event makes the watcher look at that name now. A
+  moved folder keeps its watches and is reported whole at its new place; one that left the root
+  loses them. Nothing is reported about a name because of its kind of event, only that it changed.
+- **Mounts** inside the root give no inotify event; `/proc/self/mountinfo` is polled for them. No
+  descriptor inside the root stays open between events, so its disk can be unmounted.
+- **The root gone** (unmounted, deleted, moved, replaced) ends the watcher with that reason; the
+  root's identity is checked before every report. It is a fault, never a deletion. Running out of
+  descriptors or memory says nothing about the root: the watcher leaves the events in the queue and
+  tries again a second later. A mistake inside the watcher ends it with a reason too, never silently.
+- **An overflow** of the kernel's queue makes a new walk over all folders and then a full scan. The
+  engine still scans every root at start and periodically: writes through a memory map, through a
+  hard link outside the root or by another machine never reach inotify. Events speed sync up;
+  scans make it right.
+- **Hard links:** a write is told only under the name it was made through, so when a file that is, or
+  was in the base, at a reported place or below it has other names (the same identity), the engine
+  looks at those too, and a file named as open is open under all its names.
+- **Limits.** `fs.inotify.max_user_watches` and `max_user_instances` are per user. When one is
+  reached the watcher gives **all** its watches back, so editors and other programs are not left
+  without, asks for a full scan every 5 minutes, and tries again when the limit was raised or after
+  an hour. It reports the limit, its value, the folders of this root and a value that is enough,
+  for the one sentence the user can copy.
+- **Folders without permission** are named (at most 1,000) and watched once permissions change. A
+  folder the disk does not list to the end is named with them and tried again every 5 minutes; what
+  was found in it is watched. With more than 1,000, a change of permissions makes a new walk at most
+  every 5 minutes.
+- **When a report comes:** after 1 s without a change, at the latest 10 s after the first (60 s
+  while folders are still being added), everything together, so both ends of a move are in one
+  report. While moves never pause, a report may fall between the two halves of one; the first half
+  is then left for the next report, so it does not look like a deletion.
+- **Files being written:** one created or written to and not closed since is named as open in every
+  report until it is closed, deleted or its folder leaves. While it is written to it must not be
+  uploaded, and it is reported every 60 s; once nobody wrote to it for 10 s it is reported as
+  **settled** and may be uploaded as it is, still open. So nothing is held back for ever: a program
+  may keep a file open for days, and one changed with `truncate(2)` by its path is never closed at
+  all. Should a program write on after such a pause, the file is uploaded again. Files opened
+  before they could be seen (at start, in a new or moved-in folder, under a skipped name, after an
+  overflow) cannot be known; for 10 s the reports say so (`more_open`), and the engine then treats files changed in the
+  last 10 s as open and looks again itself. inotify does not say who closed a file: of two programs
+  writing to one, the first to finish closes it.
+- **Bounded:** memory only for folders (about 130 bytes each), at most 1,000 changed names per folder
+  and 20,000 places before they become "this folder" and "everything", one undelivered report into
+  which later changes are merged, no wake-up while nothing changes. Measured on Btrfs: 50,000
+  folders with 450,000 files 5 MiB and 4 to 6 s until watched, 500,000 folders with as many files 65 MiB
+  and 30 s (the kernel's own memory for watches comes on top, about 1 KiB each).
+- **Our own writes are marked, never left out.** Before an operation the engine announces what the
+  name will be: nothing, or a file's inode, birth time, size and modification time, read from the
+  finished temporary file **before** the rename; when the operation fails it withdraws that. The
+  next report that covers the name spends the announcement whatever it finds, and marks the name
+  `own` if the disk shows exactly what was announced. Kept for longer, an announcement would speak
+  for the user: a download put in the trash and taken back is the same file with the same times.
+  **The engine's rule: it leaves a name alone only when the disk equals its base as it is now.** The
+  mark is a reason to make that comparison cheaply, never to do without it: it does not say that
+  nobody else touched the name meanwhile, and the check right before acting stays. Filtering by
+  time ("ignore this path for a second") was rejected: it hides a save made in that second.
 - A sync folder on a network or FUSE file system (NFS, SMB, sshfs, rclone mount) or on a removable
   disk without stable inodes (FAT, exFAT) is refused with an explanation: changes made elsewhere
   are invisible to inotify, and identity by inode does not hold.
