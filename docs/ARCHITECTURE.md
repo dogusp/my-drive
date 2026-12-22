@@ -941,7 +941,9 @@ and the [OneDrive error codes](https://learn.microsoft.com/onedrive/developer/re
   before the folder stays away. The state database takes either (§6, "What comes back"). To check
   with it: a folder this database never saw (deleted before the first enumeration, restored after)
   that is listed alone cannot be told from a new, empty one; if Graph does that, its
-  `folder.childCount` has to be compared.
+  `folder.childCount` has to be compared. And a file deleted at one poll, then its folder deleted
+  and all of it restored before the next: whether that poll lists the file, since it stays deleted
+  here if only the folder is listed (§6, "What comes back").
 - **For uploads (M4), recorded 2026-12-22:** a report
   ([#1934](https://github.com/OneDrive/onedrive-api-docs/issues/1934), not checked by us) says that
   uploading a file named like `v1.0.0` by path to a personal drive answers `201` but creates
@@ -1552,8 +1554,50 @@ a look, and whatever it is not sure of becomes a wider place, up to "scan everyt
 `crates/state` (`my-drive-state`, built with M2, decided 2026-12-15) keeps, for each account, the
 remote tree as the provider last described it (item id, parent id, name, kind, size, content
 hash, `eTag`, `cTag`, modified time, and whether it exists) with the drive's delta link, the
-selective-sync exclusions, the sync roots and the base with each local file's identity. M3 and
-M4 add the plan journal, the temporary files and the upload sessions to it, each as a migration.
+selective-sync exclusions, the sync roots (each with its folder's identity, the number in its
+marker file, the UUID of its disk and the round, which `Store::record_round` moves on by one at a
+time and no other way) and the base with each local file's identity. M3 and M4 add the plan journal, the
+temporary files and the upload sessions to it.
+
+- **Version 1 changes in place until the first release** (decided 2026-12-22), with its pinned
+  fingerprint: nobody has a database to keep, and migrations between versions that nobody ever ran
+  would be code to carry for ever. From the first release on, each change is a migration. A
+  database made by a build in between is deleted by hand.
+- **The base keeps two descriptions of a file's content apart** (2026-12-22): size and hash as the
+  provider describes them, compared with the remote file only, and size and hash of the content
+  here (`local_size`, `local_hash`), compared with the local file only. They differ for a file that
+  is served otherwise than described (§5), which would else look edited on every scan.
+- **A step is recorded whole** (2026-12-22). `Store::update_base` takes everything a step of the plan
+  changes (`BaseUpdate`: forget, another id, the place, the facts, what is gone) in one
+  transaction, so a crash leaves the base before the step or after it. What a step writes down
+  before it acts is a call of its own: `forget` alone, `mark_interim` for a name given for a moment,
+  with who was given it here, and `mark_removing` for everything a deletion will take. A recorded
+  place takes the first mark away, recorded facts the second; a place alone keeps `removing`, since
+  forgetting it too early could delete and keeping it too long only brings a file back. An item
+  the base does not have is recorded only with a place and facts: with less it stays unknown, which
+  is new and never deleted. `replace_root_id` gives the binding and what is in it the drive
+  folder's new id; `rebind_root` binds a root to another folder and empties its base in the same
+  transaction, so the old base can never be held against the new folder. Tested against a model
+  with every step stopped by a crash or a full disk, and with a writer killed in between. The
+  planner's types are its own (`crates/sync`); the engine converts them.
+- **Deletions add up over time** (2026-12-22, from the planner's review). A limit on one plan is
+  walked around by deleting in portions, so the transaction that removes base items also counts the
+  files among them, for the root, the side and the time (`recent_deletion`); the planner is given
+  the sum since the start of its window (`Store::recent_deletions`). The user's answer to a stop
+  begins the count anew (`clear_deletions`), and what they agreed to delete is not counted
+  (`BaseUpdate::deleted` is left out). A clock that is put back leaves times in the future, which
+  count as recent. A count is forgotten only when it is 30 days old *and* 1,000 later ones exist,
+  so a clock that is wrong for a while loses none. **Limit:** a clock put forward looks like time
+  that passed, and the window ends early; the limit on each plan holds all the same.
+- **The base has no loops** (2026-12-22, from the planner's review): writing an item looks whether
+  it is now in itself, however deep, in the same transaction, and refuses (`InvalidBase`). Only the
+  item written can close a loop, so none is ever stored, and a walk of the base needs no bound. The
+  engine that meets the refusal forgets the item, which makes it new and never deleted.
+- **An upload session's address is a secret** (whoever has it can write the file) and gets a table
+  of its own when the executor is built, not a column of the base: a row lives from the session's
+  start until the upload ends or the session expires, and is then deleted. `secure_delete` is on,
+  so the database file does not keep it; the write-ahead log does until its next checkpoint, in a
+  folder only the user can read. It is redacted in every log and error, like a delta link.
 
 - **SQLite, through `rusqlite`, with the SQLite that `libsqlite3-sys` bundles** (3.55.0 today).
   SQLite is what sync clients use for this (OneDrive's and Nextcloud's own clients, abraunegg's
@@ -1583,11 +1627,23 @@ M4 add the plan journal, the temporary files and the upload sessions to it, each
   changes nothing. The daemon's bus name alone did not do it: two session buses of one user share
   one home folder. **On a file system of another machine** (NFS, SMB, FUSE, Ceph, AFS, 9p, by
   `statfs`) the write-ahead log is not used, since its index is memory shared within one machine:
-  the rollback journal is, which is as safe, only without readers beside a writer. Refusing would
-  have shut out networked home folders. The lock is as good there as the file system's.
+  the rollback journal is, which is as safe, only without readers beside a writer: they wait for
+  each other, up to 30 seconds instead of five, since the longest write measured took 6.7. Refusing
+  would have shut out networked home folders. The lock is as good there as the file system's.
+- **Renaming where the kernel cannot check** (2026-12-22). NFS, Ceph, 9p, eCryptfs and FUSE refuse
+  `RENAME_NOREPLACE`, and an account could never open there. The file then gets its new name by a
+  hard link, which never replaces a file either, and loses the old one; a crash between the two
+  leaves both names on one file, and the next open undoes or finishes it. Where there are no hard
+  links either, the name is looked at first and then renamed to, which is safe because the folder
+  is the user's alone and the account is locked. Tested at every step both ways, and on a real
+  sshfs mount with hard links and without; on NFS, Ceph, 9p and eCryptfs not yet.
 - **Removing an account** is `Store::delete`: under the lock, the copies set aside, the database
   with SQLite's files, and the lock file last, since all of them hold names of the user's files.
-  Deleting what is not there succeeds, so it is called again until it does.
+  Deleting what is not there succeeds, so it is called again until it does. The account inside the
+  file is checked first, as at opening: another account's or another program's file stays, with
+  everything beside it, and the core stops trying (it would never end). A file that cannot be read is deleted (decided 2026-12-22): it is under the
+  account's name, and keeping it would keep the names of the user's files after they asked for
+  them to go, with nothing in the app left to remove it.
 - **Each connection:** the write-ahead log, so the daemon answers D-Bus calls from a read-only
   connection (`Store::reader`) while the engine writes; `synchronous = FULL`, because every plan
   step is recorded before it runs and that record must survive a power cut (with the log,
@@ -1600,36 +1656,45 @@ M4 add the plan journal, the temporary files and the upload sessions to it, each
   its version bump, so a crash leaves the version before or after it; a released migration is
   never edited (a test pins each one's fingerprint), a change is a new one. A database of a newer
   version is refused and left as it is (`Newer`), like the account file.
-- **Creating, and the final name:** a new database is built as `<name>.new` with a rollback
-  journal, synced, renamed into place with `RENAME_NOREPLACE`, and the folder synced, so the final
-  name only ever holds a whole, initialised database; a `.new` left by a crash is removed at the
-  next open, and nothing else ever is. SQLite files left without their database (`-wal`, `-shm`,
-  `-journal`) are renamed aside as `.orphaned-<time>` before a new database takes the name: a log
-  of another database would be replayed into it. Each database gets a random 128-bit id at
-  creation (`DatabaseId`); the core keeps the last one it used for each account and gives it to
-  `Store::open`, which then says `Lost` or `Exchanged` instead of passing for a new account's.
+- **Creating, and the final name:** a new database is built as `<name>.new` with a rollback journal,
+  synced, renamed into place with `RENAME_NOREPLACE`, and the folder synced, so the final name only
+  ever holds a whole, initialised database; a `.new` left by a crash is removed at the next open,
+  and nothing else ever is. SQLite files left without their database (`-wal`, `-shm`, `-journal`)
+  are renamed aside as `.orphaned-<time>` before a new database takes the name: a log of another
+  database would be replayed into it. Each database gets a random 128-bit id at creation
+  (`DatabaseId`); the core keeps the last one it used for each account and gives it to
+  `Store::open`, which then says `Lost` or `Exchanged` instead of passing for a new account's. A log
+  without its database says `Lost` too.
 - **Damage is set aside, never reset in silence.** Every open runs `PRAGMA integrity_check` and
   `foreign_key_check` (a few seconds once per start on a very large drive). Only SQLite's own
   verdict (`SQLITE_CORRUPT`, `SQLITE_NOTADB`), a failed check, a file under the final name that
   holds no my-drive data (an empty or truncated file), or a record it cannot read makes a file
   unreadable; it is then renamed, with its `-wal`, `-shm` and `-journal`, to
-  `<name>.unreadable-<time>` (a number added rather than replace anything), a new database is made
-  that records it replaced one (`Origin::ReplacedUnreadable`, kept across restarts), and the
-  caller is told (`OpenEvent::Replaced`) to tell the user. Every other failure (I/O, a lock held
-  past the busy wait, a full disk, permissions, a newer version, another program's or account's
-  file) is an error that leaves its content as it was. **No step can lose that record** (decided
-  2026-12-22): exclusions and sync roots are nowhere else, so an account must never look new after
-  a crash or on a full disk. The new database, with what it replaces written in it, is built and
-  synced first; then the old one is renamed aside, then the new one into place. A full disk stops
-  it before anything moved, and a database that is missing while a copy lies beside it was
-  replaced, whatever moment the crash came at. Tests stop it at every step both ways. The checks
-  run with SQLite's checkpoint at close turned off, which would otherwise delete the log of the
-  file to be set aside. The newest five copies are kept. An empty new database can never look
-  like "everything was deleted": its base is empty, so no local file looks deleted (sync-safety,
-  invariant 3: unknown base means both changed), and its remote tree is incomplete until a full
-  enumeration ends (`TreeStatus::settled`), before which the engine plans nothing. Damage found
-  while running (`SQLITE_CORRUPT`, or a value that breaks its type's rule) is `Error::Corrupt`:
-  the account stops, and the next open checks the file and sets it aside if it is.
+  `<name>.unreadable-<time>` (a number added rather than replace anything, and never earlier than
+  the copies there are, whatever the clock says), a new database is made that records it replaced
+  one (`Origin::ReplacedUnreadable`, kept across restarts), and the caller is told
+  (`OpenEvent::Replaced`) to tell the user. Every other failure (I/O, a lock held past the busy
+  wait, a full disk, permissions, a newer version, another program's or account's file) is an error
+  that leaves its content as it was. **No step can lose that record** (decided 2026-12-22):
+  exclusions and sync roots are nowhere else, so an account must never look new after a crash or on
+  a full disk. The new database, with what it replaces written in it, is built and synced first;
+  then the old one is renamed aside, then the new one into place. A full disk stops it before
+  anything moved, and a database that is missing while a copy lies beside it was replaced, whatever
+  moment the crash came at. Tests stop it at every step both ways. The checks run with SQLite's
+  checkpoint at close turned off, which would otherwise delete the log of the file to be set aside.
+  At most five copies are kept. The first to go are those that can be read far enough to show that
+  they hold no choice of the user's, as a database made in place of another often does; of those
+  that cannot be read the oldest stays, the one the user had when it began, and of those that show
+  choices the newest (2026-12-22). An empty new database can never look like "everything was
+  deleted": its base is empty, so no local file looks deleted (sync-safety, invariant 3: unknown
+  base means both changed), and its remote tree is incomplete until a full enumeration ends
+  (`TreeStatus::settled`), before which the engine plans nothing. Damage found while running
+  (`SQLITE_CORRUPT`, or a value that breaks its type's rule) is `Error::Corrupt`: the account stops,
+  and the next open checks the file and sets it aside if it is.
+- **What this program could not read back is damage too** (2026-12-22). An id with a space in it or
+  a text that is not UTF-8 passed SQLite's check at open and then failed at each use, for ever. Every
+  rule that reading applies is now a `CHECK` of the schema, which `integrity_check` verifies, and
+  every text is read once at open: the file is set aside there, like any damaged one.
 - **The change feed, one page at a time:** each delta page is applied with its link in one
   `IMMEDIATE` transaction, all of it or nothing; a test kills a writer at random moments,
   mostly inside a page's transaction, and every time the database opens unharmed with the tree
@@ -1660,15 +1725,68 @@ M4 add the plan journal, the temporary files and the upload sessions to it, each
   first. An item that was created and deleted again, and that only an abandoned attempt listed,
   can stay in the tree until the next full enumeration: a `404` for it means it is gone, never
   that something was lost.
-- **Silence is not a deletion** (decided 2026-12-22). Two absences are our conclusion, not the
-  provider's word: what went with a deleted folder (`WentWithFolder`) and what a full enumeration
-  did not list (`Missing`). A provider that leaves an item out by mistake would have had it
-  trashed. So both begin as `Presumed` and become `Confirmed` only when one further sequence of
-  changes completes without listing the item. A folder the provider did report deleted waits for
-  its contents (`held`), since trashing it trashes them. `SettledTree::fate` is what the engine
-  asks: `Present`, `Gone` (the only one an absence may be acted on), `Wait` or `Unknown` (never
-  listed, which is no deletion). The cost is one more check, a minute or so, before a deleted
-  folder is trashed here; the approval and the safety limits come after that.
+- **Silence is not a deletion** (decided 2026-12-22, corrected the same day). Two absences are our
+  conclusion, not the drive's word: what went with a deleted folder (`WentWithFolder`) and what a
+  full enumeration did not list (`Missing`). A drive that leaves an item out by mistake, or moves
+  it while it is being listed, would have had it trashed. The first answer to that was to wait for
+  one more sequence of changes. It proved nothing: a sequence lists what changed, so it is silent
+  about an unchanged item however often it runs. Now both are **questions**, and only the drive can
+  answer them: the daemon asks for the item by its id, and only proof that it is gone counts, which
+  is a `404` that the provider's code has checked (§5, "One item by id"), never the bare status. A
+  `403`, throttling, an error or no network is no answer.
+  `SettledTree::fate` is what the engine asks: `Present`, `Gone` (the drive said so, in its feed or
+  asked), `Ask` with the question, `Wait` (nothing may be done now) or `Unknown` (never listed,
+  which is no deletion). A folder reported deleted
+  waits until everything known in it is answered for (`held`), since trashing it trashes that. The
+  cost is a request for each such item, and a second one as proof when it is gone, after a folder
+  is deleted on a personal drive: bounded by what was in it, and paid once. `$batch` would put
+  twenty into one call; the provider does not do that yet.
+- **What was in a folder goes with it, however its end is learned** (2026-12-22, two cases found by
+  the property test). A full enumeration can miss a folder and still list what is in it. When the
+  folder above is then deleted, or the drive answers `404` for the missed one, nobody ever says what
+  became of the items inside: they stayed there without a path for good. Both now go on through
+  folders that were gone already, and what they find becomes a question, never a deletion. So
+  answers can bring new questions (`Answered::questions`): the daemon reads them again until there
+  are none.
+- **An answer that comes late is not used** (2026-12-22, found in review). Asked, the drive says
+  `404`; then a sequence lists a folder that was new or restored, with the item in it; recorded only
+  now, the `404` would look newer than the folder, and the living file would be trashed. So a
+  question holds the last sequence that listed anything (`listed_in`), and `record_answers` counts
+  every answer to an older one as `outdated`, "it is there" as well as `404`: the item stays a
+  question. Sequences that list nothing do not count. **For the daemon:** the change feed waits
+  while it asks: read all questions, ask, record all the answers in one call, and only then apply
+  the next page, or a busy drive would make every answer too old. One call, because each call that
+  finds a folder there after all costs one full listing: folder by folder that is one each.
+- **A deletion can go out of date** (2026-12-22, both cases found by the property test). An item
+  reported deleted may be restored while the change feed is given up, and the enumeration after it
+  may miss it. And an item may be moved into a folder nobody here saw, deleted and restored with it:
+  the folder then arrives alone and looks like any new one. So `fate` asks again about a deletion
+  from before the last full enumeration, or from before a sequence that listed a folder for the
+  first time (`doubted_before`). `questions` lists of these only the folders that hold something the
+  drive did list: there can be years of the others, and only those the base still has matter.
+- **A root whose place another took is never gone and never asked about** (2026-12-22): its fate is
+  `Wait`. A `404` for it would be true, and would send the whole sync folder to the trash. It is
+  remembered for good (`was_root`), whatever facets the provider gives it later.
+- **A folder that is there after all** may hold more that was left out, new items among it, so the
+  drive is listed in full because of it; so it is for an item in a folder that nobody listed. Once
+  for each item (`vouched`), or one that is left out of every listing would have the drive listed
+  for ever.
+- **Item ids are compared without regard to letter case** (2026-12-22). Graph writes a personal
+  drive's ids in either case and takes either, so a delta that wrote a known id otherwise made a
+  second item of it, and an answer that did never closed its question. The columns are `COLLATE
+  NOCASE` and `ItemId` compares the same way. The first spelling of an id is kept and is the only
+  one the database hands out, parents and the base included (a base id can come first, from the
+  answer to an upload; it follows once the change feed lists the item), so the planner may compare
+  what it reads byte for byte. Google's ids do tell the cases apart, but are long and random: two
+  that differ in nothing else will not meet.
+- **A drive that was replaced** is removed with `Store::remove_drive`, tree and exclusions, once no
+  folder is bound to it. Its key is never given again, so a page or an answer still under way for
+  it cannot reach the drive that took its place.
+- **`Gone` speaks of where things are now, not of where they were at the last sync.** A folder can
+  be gone while a file last synced in it lives in another folder: moved out, and then the folder
+  deleted. **For the engine:** before a folder goes to the trash, everything the base has in it
+  (`base_children`, all the way down) gets its own fate; what lives elsewhere is moved there first,
+  what waits keeps the folder where it is, and only what is gone too goes with it.
 - **Planning needs the settled tree's own type** (decided 2026-12-22): `Tree::settled(|tree| …)`
   checks and reads in one transaction and gives a `SettledTree`, which nothing else can make;
   otherwise it is `Error::NotSettled`. A check made before the reads could be out of date by then.
@@ -1680,7 +1798,12 @@ M4 add the plan journal, the temporary files and the upload sessions to it, each
   gone before it, the drive is listed in full (`Applied::relisting`), unsettled until that ends.
   It costs a full enumeration for a rare event, and it counts on the ladder below: with a provider
   that does this in every sequence, the fourth waits as long as after giving up. A folder reported
-  deleted and there within one sequence was there before, and is not one that came back.
+  deleted and there within one sequence was there before, and is not one that came back. **Open:** a
+  folder deleted and restored between two polls is listed like any folder that changed, since Graph
+  has no sign for "restored". An earlier deletion in it then stays `Gone` though it came back.
+  Doubting every deletion whenever any folder is listed would close that, but Graph lists the
+  folders above everything that changes, so each poll would ask again about all deletions that wait
+  for the user's yes. The live check on restored folders (§5) shows whether it can happen.
 - **Contradictions are held back** (decided 2026-12-22): the provider lists an item in a folder it
   deleted, or in one it never listed. The item has no path and is reported (`FolderGone`,
   `FolderUnknown`), and every folder above it that is gone is `held`, looked for at the end of each

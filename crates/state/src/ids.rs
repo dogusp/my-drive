@@ -95,7 +95,7 @@ pub const MAX_ID_LEN: usize = 512;
 macro_rules! provider_id {
     ($(#[$doc:meta])* $name:ident, $what:literal) => {
         $(#[$doc])*
-        #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        #[derive(Debug, Clone)]
         pub struct $name(String);
 
         impl $name {
@@ -145,17 +145,55 @@ macro_rules! provider_id {
 
 provider_id!(
     /// A drive's id as the provider gives it (Graph's `/me/drive` id in the canonical form of
-    /// ARCHITECTURE §5).
+    /// ARCHITECTURE §5). Compared byte for byte.
+    #[derive(PartialEq, Eq, Hash, PartialOrd, Ord)]
     DriveId,
     "a drive id"
 );
 
 provider_id!(
     /// An item's id as the provider gives it: the identity of a remote file or folder, kept
-    /// across renames and moves (ARCHITECTURE §6). Compared byte for byte.
+    /// across renames and moves (ARCHITECTURE §6).
+    ///
+    /// Compared without regard to the case of its letters: Graph writes the ids of personal drives
+    /// in either, and takes either. The database does the same, keeps the first spelling it was
+    /// given, and hands out only that one, so an id read from it can also be compared byte for
+    /// byte with another. (Ids that differ in nothing else would be one item. Google's do tell
+    /// the cases apart, but are random and long: two such will not meet.)
     ItemId,
     "an item id"
 );
+
+impl PartialEq for ItemId {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(&other.0)
+    }
+}
+
+impl Eq for ItemId {}
+
+impl std::hash::Hash for ItemId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        for byte in self.0.bytes() {
+            state.write_u8(byte.to_ascii_lowercase());
+        }
+        state.write_u8(0xff);
+    }
+}
+
+impl PartialOrd for ItemId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ItemId {
+    /// As `COLLATE NOCASE` orders them.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let folded = |id: &'_ Self| id.0.to_ascii_lowercase();
+        folded(self).cmp(&folded(other))
+    }
+}
 
 /// The longest delta link accepted, in bytes.
 pub const MAX_LINK_LEN: usize = 16 * 1024;

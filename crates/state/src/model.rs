@@ -135,33 +135,26 @@ impl ItemKind {
     }
 }
 
-/// How sure it is that an item the provider never reported deleted is gone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Certainty {
-    /// Concluded at the end of one sequence, from what it did not list. Nothing is deleted
-    /// because of it: that sequence may have been incomplete.
-    Presumed,
-    /// A further sequence of changes completed, and did not list the item either.
-    Confirmed,
-}
-
 /// Whether a remote item exists, as far as the provider has said.
 ///
-/// Only [`Deleted`](Self::Deleted) is something the provider said. The engine does not judge by
-/// this alone: [`SettledTree::fate`](crate::SettledTree::fate) also knows what is still there
-/// below a folder that is gone.
+/// Only [`Deleted`](Self::Deleted) is something the provider said; the two others are what we make
+/// of its silence. A sequence of changes says nothing of an item that did not change, so however
+/// many complete without it, they never become proof: the provider has to be asked for the item
+/// by its id ([`SettledTree::questions`](crate::SettledTree::questions)). The engine does not
+/// judge by this at all, but by [`SettledTree::fate`](crate::SettledTree::fate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ItemState {
     /// It exists.
     Present,
-    /// The provider reported it deleted (Graph's `deleted` facet). The row is a tombstone
-    /// keeping its last known name, parent and content.
+    /// The provider reported it deleted (Graph's `deleted` facet), or answered that it is not
+    /// there when asked for it by id. The row is a tombstone keeping its last known name, parent
+    /// and content.
     Deleted,
     /// A folder above it was reported deleted and the sequence did not list the item: it went
     /// with the folder, as far as can be told.
-    WentWithFolder(Certainty),
+    WentWithFolder,
     /// A full enumeration did not list it.
-    Missing(Certainty),
+    Missing,
 }
 
 impl ItemState {
@@ -169,10 +162,8 @@ impl ItemState {
         match text {
             "present" => Some(Self::Present),
             "deleted" => Some(Self::Deleted),
-            "with_folder" => Some(Self::WentWithFolder(Certainty::Presumed)),
-            "with_folder_confirmed" => Some(Self::WentWithFolder(Certainty::Confirmed)),
-            "missing" => Some(Self::Missing(Certainty::Presumed)),
-            "missing_confirmed" => Some(Self::Missing(Certainty::Confirmed)),
+            "with_folder" => Some(Self::WentWithFolder),
+            "missing" => Some(Self::Missing),
             _ => None,
         }
     }
@@ -409,7 +400,7 @@ pub struct RemoteItem {
     pub modified_ms: Option<i64>,
     /// Whether it exists.
     pub state: ItemState,
-    /// It is gone, but something below it is present, or only presumed gone: nothing acts on its
-    /// absence.
+    /// It is gone, but something below it is present, or not answered for by the provider: nothing
+    /// acts on its absence.
     pub held: bool,
 }

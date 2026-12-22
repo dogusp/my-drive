@@ -3,9 +3,12 @@
 //! Graph's delta does (each changed item's latest state, in a random order, split into random
 //! pages, the children of a deleted folder sometimes left out); a resync enumerates everything
 //! again, sometimes with a new id for every item, the root included. Items sometimes come
-//! without a usable name or parent, a restored folder sometimes alone, and some attempts at a sequence are abandoned after a few
-//! pages and restarted. After every sync:
+//! without a usable name or parent, a restored folder sometimes alone; a full enumeration
+//! sometimes misses items that are there; and some attempts at a sequence are abandoned after a
+//! few pages and restarted. After every sync the drive is asked about what it did not list, and
+//! then:
 //!
+//! - nothing that exists was ever taken for gone, before the drive answered or after;
 //! - the database's present items are exactly the model's, each with the model's path, kind,
 //!   name and size; what is unreachable is exactly the unusable items and what is below them (no
 //!   orphans, no loops), all of it reported. The one thing the database cannot know is that an
@@ -31,8 +34,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use common::{id, link};
 use my_drive_state::{
-    DeltaItem, DeltaPage, DriveKey, HeldReason, ItemKind, ItemState, PageLink, Position,
-    RemoteEntry, ResyncKind, Store, Tombstone, UnusableItem, UnusableReason,
+    Answer, DeltaItem, DeltaPage, DriveKey, Error, Fate, HeldReason, ItemKind, ItemState, PageLink,
+    Position, Question, RemoteEntry, ResyncKind, SettledTree, Store, Tombstone, UnusableItem,
+    UnusableReason,
     fuzzing::{abandon, all_items, check_tree, memory_store, resync},
 };
 use proptest::prelude::*;
@@ -155,6 +159,9 @@ struct Model {
     /// Deleted, but the provider left them out and the database cannot tell: they were last
     /// listed without a parent, or below an item that was.
     untold: BTreeSet<String>,
+    /// Deleted when the last sync ended, and the database knew it. One of these restored and
+    /// deleted again without a word stays deleted there, rightly.
+    known_gone: BTreeSet<String>,
     /// Every id the provider ever listed, as it sent it.
     listed: BTreeSet<my_drive_state::ItemId>,
 }
@@ -427,19 +434,31 @@ impl Model {
         }
         self.listed
             .extend(items.iter().map(|item| item.id().clone()));
-        left_out.retain(|id| self.cut_off(id, &told));
+        left_out.retain(|id| !self.known_gone.contains(id) && self.cut_off(id, &told));
         self.untold.extend(left_out);
         self.touched.clear();
         rng.shuffle(&mut items);
         items
     }
 
-    /// Every item that exists, as a full enumeration sends it.
-    fn enumeration(&mut self, rng: &mut Rng) -> Vec<DeltaItem> {
+    /// The item as the provider answers for it, asked by the id it had when it was sent.
+    fn answer(&self, sent: &my_drive_state::ItemId) -> Answer {
+        self.nodes
+            .iter()
+            .find(|(id, node)| node.alive && self.sent_id(id) == *sent)
+            .map_or(Answer::NotFound, |(id, _)| Answer::Item(self.entry(id)))
+    }
+
+    /// Every item that exists, as a full enumeration sends it. One that `misses` some leaves out
+    /// a few it had listed before: they were moved while it ran, or it is just wrong.
+    fn enumeration(&mut self, rng: &mut Rng, misses: bool) -> Vec<DeltaItem> {
         self.changed.clear();
         self.touched.clear();
         self.untold.clear();
         let mut items: Vec<DeltaItem> = self.alive(false).iter().map(|id| self.entry(id)).collect();
+        if misses {
+            items.retain(|item| !self.listed.contains(item.id()) || rng.below(6) != 0);
+        }
         items.push(self.root_entry());
         self.listed
             .extend(items.iter().map(|item| item.id().clone()));
@@ -453,6 +472,9 @@ struct Pair {
     paged: (Store, DriveKey),
     whole: (Store, DriveKey),
     syncs: u32,
+    /// Answers the drive gave in an earlier sync that have not been recorded yet, for `paged` and
+    /// for `whole`: by now they may be wrong.
+    late: [Vec<(Question, Answer)>; 2],
 }
 
 impl Pair {
@@ -461,11 +483,17 @@ impl Pair {
             paged: memory_store(),
             whole: memory_store(),
             syncs: 0,
+            late: [Vec::new(), Vec::new()],
         }
     }
 
     fn send(&mut self, items: Vec<DeltaItem>, rng: &mut Rng) {
         self.syncs += 1;
+        // Graph writes an id in either case, each time as it likes.
+        let items: Vec<DeltaItem> = items
+            .into_iter()
+            .map(|item| in_any_case(item, rng))
+            .collect();
         let final_link = link(&format!("final-{}", self.syncs));
         // Paged: cut at random places; a reader checks every intermediate state.
         let (store, drive) = (&mut self.paged.0, self.paged.1);
@@ -554,6 +582,122 @@ impl Pair {
     }
 }
 
+fn in_any_case(mut item: DeltaItem, rng: &mut Rng) -> DeltaItem {
+    let mut write = |id: &mut my_drive_state::ItemId| {
+        if rng.below(4) == 0 {
+            *id = common::id(&id.as_str().to_ascii_uppercase());
+        }
+    };
+    let (id, parent) = match &mut item {
+        DeltaItem::Present(item) => (&mut item.id, &mut item.parent),
+        DeltaItem::Unusable(item) => (&mut item.id, &mut item.parent),
+        DeltaItem::Deleted(item) => (&mut item.id, &mut item.parent),
+    };
+    write(id);
+    if let Some(parent) = parent {
+        write(parent);
+    }
+    item
+}
+
+/// Nothing that exists is gone, as far as the engine is told.
+fn nothing_alive_is_gone(model: &Model, tree: &SettledTree<'_>) -> Result<(), Error> {
+    for id in model.alive(false) {
+        let fate = tree.fate(&model.sent_id(&id))?;
+        assert!(!matches!(fate, Fate::Gone(_)), "{id}: {fate:?}");
+    }
+    Ok(())
+}
+
+/// Everything the database asks about, after a look at what it tells the engine.
+fn questions(model: &Model, store: &Store, drive: DriveKey) -> Vec<Question> {
+    store
+        .tree(drive)
+        .settled(|tree| {
+            nothing_alive_is_gone(model, tree)?;
+            let mut questions = Vec::new();
+            for item in all_items(tree) {
+                if let Fate::Ask(question) = tree.fate(&item.id)? {
+                    questions.push(question);
+                }
+            }
+            for question in tree.questions(None, usize::MAX)? {
+                assert!(questions.contains(&question));
+            }
+            Ok(questions)
+        })
+        .unwrap()
+}
+
+/// Asks the drive about everything it did not list, in both databases, and lists it in full when
+/// they want that. Whatever they made of its silence, nothing that exists is gone. With `slow`
+/// the answers are there, but recorded only after the next sync; then `false`.
+fn ask(model: &mut Model, pair: &mut Pair, rng: &mut Rng, slow: bool) -> bool {
+    loop {
+        let mut asked = false;
+        let mut open = BTreeSet::new();
+        let stores = [&mut pair.paged, &mut pair.whole];
+        for ((store, drive), late) in stores.into_iter().zip(&mut pair.late) {
+            if !store.tree(*drive).status().unwrap().settled() {
+                continue;
+            }
+            // What came late is used only when it is still true.
+            let given = std::mem::take(late);
+            let answered = store.record_answers(*drive, &given).unwrap();
+            assert_eq!(answered.refused, []);
+            check_tree(&store.tree(*drive));
+            if !store.tree(*drive).status().unwrap().settled() {
+                asked = true;
+                continue;
+            }
+            asked = true;
+            // A folder that is gone makes questions of what was in it.
+            for round in 0..=20 {
+                assert!(round < 20, "the questions do not end");
+                let questions = questions(model, store, *drive);
+                if questions.is_empty() {
+                    break;
+                }
+                let answers: Vec<_> = questions
+                    .into_iter()
+                    .map(|question| {
+                        let answer = model.answer(question.id());
+                        (question, answer)
+                    })
+                    .collect();
+                if slow {
+                    open.extend(answers.iter().map(|(question, _)| question.id().clone()));
+                    *late = answers;
+                    break;
+                }
+                let answered = store.record_answers(*drive, &answers).unwrap();
+                assert_eq!(answered.refused, []);
+                assert_eq!(answered.deleted + answered.present, answers.len());
+                check_tree(&store.tree(*drive));
+                if !store.tree(*drive).status().unwrap().settled() {
+                    break;
+                }
+            }
+        }
+        if !pair.wants_everything() {
+            assert!(asked);
+            // What the database asks about is not there for it, whatever became of it.
+            model.known_gone = model
+                .nodes
+                .iter()
+                .filter(|(id, node)| {
+                    let asked_about = open.contains(&model.sent_id(id));
+                    asked_about || !node.alive && !model.untold.contains(*id)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            return open.is_empty();
+        }
+        let items = model.enumeration(rng, false);
+        pair.send(items, rng);
+    }
+}
+
 /// The database holds exactly the model's tree.
 fn check_against(model: &Model, store: &Store, drive: DriveKey) {
     let tree = store.tree(drive);
@@ -561,7 +705,7 @@ fn check_against(model: &Model, store: &Store, drive: DriveKey) {
     let present: BTreeSet<String> = all_items(&tree)
         .into_iter()
         .filter(|item| item.state == ItemState::Present && item.kind != Some(ItemKind::Root))
-        .map(|item| item.id.as_str().to_owned())
+        .map(|item| item.id.as_str().to_ascii_lowercase())
         .collect();
     let mut alive: BTreeSet<String> = model.alive(false).into_iter().collect();
     // Never fewer than there are, and more only where the database could not be told; those are
@@ -582,14 +726,19 @@ fn check_against(model: &Model, store: &Store, drive: DriveKey) {
         .collect();
     let unreachable: BTreeSet<String> = common::without_path(&tree)
         .iter()
-        .map(|id| id.as_str().to_owned())
+        .map(|id| id.as_str().to_ascii_lowercase())
         .collect();
     assert_eq!(unreachable, sent(&held));
     let outline = tree.outline().unwrap();
     let reported: BTreeSet<_> = outline
         .held_back()
         .iter()
-        .map(|held| (held.id.as_str().to_owned(), format!("{:?}", held.reason)))
+        .map(|held| {
+            (
+                held.id.as_str().to_ascii_lowercase(),
+                format!("{:?}", held.reason),
+            )
+        })
         .collect();
     let broken: BTreeSet<_> = alive
         .iter()
@@ -635,7 +784,7 @@ fn run(ops: &[Op]) {
     let mut enumerated = false;
     for op in ops {
         model.apply(op);
-        match *op {
+        let all_answered = match *op {
             Op::Sync {
                 seed,
                 omit_children,
@@ -644,40 +793,33 @@ fn run(ops: &[Op]) {
                 let items = if enumerated {
                     model.delta(&mut rng, omit_children)
                 } else {
-                    model.enumeration(&mut rng)
+                    model.enumeration(&mut rng, false)
                 };
                 pair.send(items, &mut rng);
                 enumerated = true;
                 // A folder came back, and the database does not know with what: it asks for
                 // everything, as it did for both.
                 if pair.wants_everything() {
-                    let items = model.enumeration(&mut rng);
+                    let items = model.enumeration(&mut rng, true);
                     pair.send(items, &mut rng);
                 }
+                let slow = rng.below(3) == 0;
+                ask(&mut model, &mut pair, &mut rng, slow)
             }
             Op::Resync { seed, new_ids } if enumerated => {
                 let mut rng = Rng(seed);
                 model.ids += u32::from(new_ids);
                 pair.resync();
-                let items = model.enumeration(&mut rng);
+                let items = model.enumeration(&mut rng, true);
                 pair.send(items, &mut rng);
-                // Whatever the database had that the enumeration did not list is missing, and
-                // the model agrees it is gone.
-                let tree = pair.paged.0.tree(pair.paged.1);
-                for item in all_items(&tree) {
-                    if matches!(item.state, ItemState::Missing(_)) {
-                        let (id, ids) = item
-                            .id
-                            .as_str()
-                            .split_once('~')
-                            .unwrap_or((item.id.as_str(), "0"));
-                        assert!(ids != model.ids.to_string() || !model.nodes[id].alive);
-                    }
-                }
+                let slow = rng.below(3) == 0;
+                ask(&mut model, &mut pair, &mut rng, slow)
             }
             _ => continue,
+        };
+        if all_answered {
+            check_against(&model, &pair.paged.0, pair.paged.1);
         }
-        check_against(&model, &pair.paged.0, pair.paged.1);
         assert_eq!(
             all_items(&pair.paged.0.tree(pair.paged.1)),
             all_items(&pair.whole.0.tree(pair.whole.1)),

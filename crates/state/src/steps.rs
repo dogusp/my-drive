@@ -69,3 +69,43 @@ pub(crate) fn step(what: &'static str) -> Result<(), Error> {
 pub(crate) fn step(_what: &'static str) -> Result<(), Error> {
     Ok(())
 }
+
+/// What the file system can do towards renaming without replacing a file, in a test
+/// (`Folder::rename_new`).
+#[cfg(any(test, feature = "fuzzing"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Renames {
+    /// The kernel checks, in the one call that renames.
+    Checked,
+    /// Not that, but hard links, which never replace (NFS, some FUSE file systems).
+    Linked,
+    /// Neither.
+    Looked,
+}
+
+#[cfg(any(test, feature = "fuzzing"))]
+thread_local! {
+    static RENAMES: std::cell::Cell<Renames> = const { std::cell::Cell::new(Renames::Checked) };
+}
+
+/// Makes this thread's renames as on a file system that can do no more than `renames`.
+#[cfg(any(test, feature = "fuzzing"))]
+pub fn rename_as(renames: Renames) {
+    RENAMES.set(renames);
+}
+
+/// Whether to try the kernel's own check; always, but in a test.
+pub(crate) fn may_check() -> bool {
+    #[cfg(any(test, feature = "fuzzing"))]
+    return RENAMES.get() == Renames::Checked;
+    #[cfg(not(any(test, feature = "fuzzing")))]
+    true
+}
+
+/// Whether to try hard links; always, but in a test.
+pub(crate) fn may_link() -> bool {
+    #[cfg(any(test, feature = "fuzzing"))]
+    return RENAMES.get() != Renames::Looked;
+    #[cfg(not(any(test, feature = "fuzzing")))]
+    true
+}

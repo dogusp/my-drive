@@ -2,7 +2,7 @@
 
 | Target | Input |
 | --- | --- |
-| `delta_sequence` | delta-shaped calls on a state database: Graph's change feed as the provider hands it over (entries present, unusable and deleted, page and sequence ends), with abandoned attempts, failures of every kind, resyncs, old cursors and selective-sync exclusions between them |
+| `delta_sequence` | delta-shaped calls on a state database: Graph's change feed as the provider hands it over (entries present, unusable and deleted, page and sequence ends), with abandoned attempts, failures of every kind, resyncs, old cursors, answers about single items and selective-sync exclusions between them |
 
 Six bytes make one step (`src/fuzzing.rs` says how they are read). Besides not panicking, the
 target checks after every step that touched the database that a refused page changed nothing and

@@ -31,10 +31,11 @@
 //! that exists and, on Graph, not reliably the ones that were deleted. When it completes, every
 //! present item it did not list becomes [`ItemState::Missing`](crate::ItemState::Missing).
 //!
-//! Both are conclusions from silence, and a provider can leave something out by mistake. So they
-//! are kept apart from what it reported, and begin as [`Certainty::Presumed`](crate::Certainty):
-//! only when a further sequence of changes completes without listing the item are they
-//! confirmed, and only then may the engine act on them.
+//! Both are conclusions from silence, and a provider can leave something out by mistake, or move it
+//! while it is being listed. No later sequence of changes settles that, since it says nothing of
+//! an item that did not change. So they are kept apart from what the provider said, and are
+//! questions to it, by the item's id, before anything may act on them: see
+//! [`Store::record_answers`](crate::Store::record_answers).
 //!
 //! # What comes back
 //!
@@ -53,8 +54,8 @@
 //! At the end of a sequence an item can be present in a folder that is not: the provider left the
 //! folder out, or reported it deleted and the item not. The item has no path, so it is held back,
 //! and every folder above it that is gone is marked `held`, so nothing acts on their absence. The
-//! same mark is on every folder above something only presumed gone, until that is confirmed:
-//! deleting a folder deletes what is in it.
+//! same mark is on every folder above something the provider has yet to answer for: deleting a
+//! folder deletes what is in it.
 //!
 //! # A settled tree
 //!
@@ -85,7 +86,7 @@ use rusqlite::{OptionalExtension as _, Transaction, TransactionBehavior};
 use tracing::{info, warn};
 
 use crate::{
-    error::{Error, from_sqlite},
+    error::{Error, from_sqlite, is_constraint},
     ids::{DeltaLink, ItemId},
     model::{
         Applied, Cursor, DeltaItem, DeltaPage, Failure, ItemKind, PageLink, Position, Recovery,
@@ -104,19 +105,23 @@ pub const MAX_IDLE_PAGES: u32 = 100;
 pub const MAX_FAILURES: u32 = 3;
 
 /// The present items below the folders a sequence reported deleted, which it did not list itself.
-/// The walk stops at an item the sequence listed, and `UNION` ends it on a loop.
+/// The walk stops at an item the sequence listed, and `UNION` ends it on a loop. It goes on through
+/// what was gone before: a full enumeration may have missed a folder and listed what is in it, and
+/// that went with the folder above both.
 const GO_WITH_FOLDER: &str = "\
     WITH RECURSIVE below (item_id) AS ( \
-      SELECT child.item_id FROM remote_item AS top INDEXED BY remote_item_tombstones \
-          CROSS JOIN remote_item AS child INDEXED BY remote_item_children \
-          ON child.drive_key = top.drive_key AND child.parent_id = top.item_id \
-         AND child.state = 'present' AND child.seen_generation < ?2 \
-       WHERE top.drive_key = ?1 AND top.state = 'deleted' AND top.seen_generation = ?2 \
+      SELECT item_id FROM remote_item INDEXED BY remote_item_tombstones \
+       WHERE drive_key = ?1 AND state = 'deleted' AND seen_generation = ?2 \
       UNION \
       SELECT child.item_id FROM below \
           CROSS JOIN remote_item AS child INDEXED BY remote_item_children \
           ON child.drive_key = ?1 AND child.parent_id = below.item_id \
-         AND child.state = 'present' AND child.seen_generation < ?2) \
+         AND child.state = 'present' AND child.seen_generation < ?2 \
+      UNION \
+      SELECT child.item_id FROM below \
+          CROSS JOIN remote_item AS child INDEXED BY remote_item_gone_children \
+          ON child.drive_key = ?1 AND child.parent_id = below.item_id \
+         AND child.state <> 'present' AND child.seen_generation < ?2) \
     UPDATE remote_item SET state = 'with_folder' \
      WHERE drive_key = ?1 AND state = 'present' AND item_id IN (SELECT item_id FROM below)";
 
@@ -128,10 +133,11 @@ const FOLDER_CAME_BACK: &str = "\
        WHERE drive_key = ?1 AND before = 'gone' AND state = 'present' \
          AND (kind = 'folder' OR kind GLOB 'unusable_*'))";
 
-/// Everything that was still only presumed, and that this sequence did not list.
-const CONFIRM: &str = "\
-    UPDATE remote_item INDEXED BY remote_item_unconfirmed SET state = state || '_confirmed' \
-     WHERE drive_key = ?1 AND state IN ('with_folder', 'missing')";
+/// Whether a sequence of changes listed what may be a folder for the first time.
+const FOLDER_IS_NEW: &str = "\
+    SELECT EXISTS ( \
+      SELECT 1 FROM remote_item INDEXED BY remote_item_turned \
+       WHERE drive_key = ?1 AND before = 'unknown' AND state = 'present')";
 
 /// Forgets what was gone or present before the sequence, which has ended.
 const FORGET_BEFORE: &str = "\
@@ -165,11 +171,11 @@ const HOLD_ABOVE_PRESENT: &str = "\
     UPDATE remote_item SET held = 1 \
      WHERE drive_key = ?1 AND state <> 'present' AND item_id IN (SELECT item_id FROM held)";
 
-/// The same above what is only presumed gone: a folder the provider reported deleted takes its
-/// contents with it, so nobody may act on it before they are confirmed too.
-const HOLD_ABOVE_PRESUMED: &str = "\
+/// The same above what the provider has yet to answer for: a folder it reported deleted takes its
+/// contents with it, so nobody may act on it while one of them may be somewhere else.
+const HOLD_ABOVE_UNANSWERED: &str = "\
     WITH RECURSIVE held (item_id) AS ( \
-      SELECT folder.item_id FROM remote_item AS this INDEXED BY remote_item_unconfirmed \
+      SELECT folder.item_id FROM remote_item AS this INDEXED BY remote_item_unanswered \
           CROSS JOIN remote_item AS folder ON folder.drive_key = ?1 \
          AND folder.item_id = this.parent_id AND folder.state <> 'present' \
        WHERE this.drive_key = ?1 AND this.state IN ('with_folder', 'missing') \
@@ -181,24 +187,49 @@ const HOLD_ABOVE_PRESUMED: &str = "\
     UPDATE remote_item SET held = 1 \
      WHERE drive_key = ?1 AND state <> 'present' AND item_id IN (SELECT item_id FROM held)";
 
+/// Gives the children of `?2` its spelling, the present ones and the others.
+pub(crate) const RESPELL: [&str; 5] = [
+    "UPDATE remote_item INDEXED BY remote_item_children SET parent_id = ?2 \
+      WHERE drive_key = ?1 AND parent_id = ?2 AND state = 'present' \
+        AND parent_id <> ?2 COLLATE BINARY",
+    "UPDATE remote_item INDEXED BY remote_item_gone_children SET parent_id = ?2 \
+      WHERE drive_key = ?1 AND parent_id = ?2 AND state <> 'present' \
+        AND parent_id <> ?2 COLLATE BINARY",
+    // The base may have it first, from the answer to an upload.
+    "UPDATE base_item SET item_id = ?2 \
+      WHERE root_key IN (SELECT root_key FROM sync_root WHERE drive_key = ?1) \
+        AND item_id = ?2 AND item_id <> ?2 COLLATE BINARY",
+    "UPDATE base_item INDEXED BY base_item_children SET parent_id = ?2 \
+      WHERE root_key IN (SELECT root_key FROM sync_root WHERE drive_key = ?1) \
+        AND parent_id = ?2 AND parent_id <> ?2 COLLATE BINARY",
+    "UPDATE sync_root SET remote_folder_id = ?2 \
+      WHERE drive_key = ?1 AND remote_folder_id = ?2 AND remote_folder_id <> ?2 COLLATE BINARY",
+];
+
 const PRESENT_ROOT: &str = "\
     SELECT item_id, seen_generation FROM remote_item INDEXED BY remote_item_one_root \
      WHERE drive_key = ?1 AND kind = 'root' AND state = 'present'";
 
 /// A drive's cursor columns.
-struct DriveRow {
-    delta_link: Option<DeltaLink>,
-    next_link: Option<DeltaLink>,
-    generation: i64,
-    revision: i64,
-    idle_pages: i64,
-    failures: i64,
-    listed_any: bool,
+pub(crate) struct DriveRow {
+    pub(crate) delta_link: Option<DeltaLink>,
+    pub(crate) next_link: Option<DeltaLink>,
+    pub(crate) generation: i64,
+    pub(crate) revision: i64,
+    pub(crate) idle_pages: i64,
+    pub(crate) failures: i64,
+    pub(crate) listed_any: bool,
+    pub(crate) listed_in: i64,
+    pub(crate) settled: bool,
 }
 
-fn drive_row(conn: &rusqlite::Connection, drive: DriveKey) -> rusqlite::Result<Option<DriveRow>> {
+pub(crate) fn drive_row(
+    conn: &rusqlite::Connection,
+    drive: DriveKey,
+) -> rusqlite::Result<Option<DriveRow>> {
     conn.query_row(
-        "SELECT delta_link, next_link, generation, revision, idle_pages, failures, listed_any \
+        "SELECT delta_link, next_link, generation, revision, idle_pages, failures, listed_any, \
+                listed_in, settled \
          FROM drive WHERE drive_key = ?1",
         [drive.0],
         |row| {
@@ -210,6 +241,8 @@ fn drive_row(conn: &rusqlite::Connection, drive: DriveKey) -> rusqlite::Result<O
                 idle_pages: row.get(4)?,
                 failures: row.get(5)?,
                 listed_any: row.get(6)?,
+                listed_in: row.get(7)?,
+                settled: row.get(8)?,
             })
         },
     )
@@ -229,14 +262,14 @@ fn cursor_of(drive: DriveKey, row: &DriveRow) -> Cursor {
 }
 
 /// `value` as SQLite's signed integer.
-fn to_sql_size(value: u64, id: &ItemId) -> Result<i64, Error> {
+pub(crate) fn to_sql_size(value: u64, id: &ItemId) -> Result<i64, Error> {
     i64::try_from(value)
         .map_err(|_| Error::InvalidPage(format!("the size of {id} is beyond any file")))
 }
 
 /// Checks the rules a page's entries must keep before anything is written.
-fn check(page: &DeltaPage) -> Result<(), Error> {
-    for item in &page.items {
+pub(crate) fn check(items: &[DeltaItem]) -> Result<(), Error> {
+    for item in items {
         match item {
             DeltaItem::Present(entry) => {
                 match (entry.kind, &entry.parent) {
@@ -294,7 +327,7 @@ fn check(page: &DeltaPage) -> Result<(), Error> {
 
 /// Writes an item listed as existing. `before` keeps what it was when the sequence first changed
 /// that, through every later entry and attempt.
-fn write_present(
+pub(crate) fn write_present(
     transaction: &Transaction<'_>,
     drive: DriveKey,
     generation: i64,
@@ -304,12 +337,17 @@ fn write_present(
     transaction
         .prepare_cached(
             "INSERT INTO remote_item (drive_key, item_id, parent_id, name, kind, size, \
-             content_hash, etag, ctag, modified_ms, state, seen_generation) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'present', ?11) \
+             content_hash, etag, ctag, modified_ms, state, seen_generation, was_root, before) \
+             VALUES (?1, ?2, \
+                     coalesce((SELECT item_id FROM remote_item \
+                                WHERE drive_key = ?1 AND item_id = ?3), ?3), ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'present', ?11, ?5 = 'root', \
+                     CASE WHEN ?5 = 'folder' AND EXISTS (SELECT 1 FROM drive \
+                       WHERE drive_key = ?1 AND delta_link IS NOT NULL) THEN 'unknown' END) \
              ON CONFLICT (drive_key, item_id) DO UPDATE SET parent_id = excluded.parent_id, \
              name = excluded.name, kind = excluded.kind, size = excluded.size, \
              content_hash = excluded.content_hash, etag = excluded.etag, ctag = excluded.ctag, \
-             modified_ms = excluded.modified_ms, state = 'present', held = 0, \
+             modified_ms = excluded.modified_ms, state = 'present', held = 0, vouched = 0, \
+             was_root = max(was_root, excluded.was_root), \
              before = CASE WHEN state = 'present' THEN before \
                       ELSE coalesce(before, 'gone') END, \
              seen_generation = excluded.seen_generation",
@@ -334,7 +372,7 @@ fn write_present(
 
 /// Writes an item that exists but cannot be used, over whatever was known of it: its content
 /// is not kept, since it is never compared or synced (the base still has what was).
-fn write_unusable(
+pub(crate) fn write_unusable(
     transaction: &Transaction<'_>,
     drive: DriveKey,
     generation: i64,
@@ -343,10 +381,16 @@ fn write_unusable(
     transaction
         .prepare_cached(
             "INSERT INTO remote_item (drive_key, item_id, parent_id, name, kind, state, \
-             seen_generation) VALUES (?1, ?2, ?3, ?4, ?5, 'present', ?6) \
+             seen_generation, before) VALUES (?1, ?2, \
+                     coalesce((SELECT item_id FROM remote_item \
+                                WHERE drive_key = ?1 AND item_id = ?3), ?3), \
+                     ?4, ?5, 'present', ?6, \
+                     CASE WHEN EXISTS (SELECT 1 FROM drive \
+                       WHERE drive_key = ?1 AND delta_link IS NOT NULL) THEN 'unknown' END) \
              ON CONFLICT (drive_key, item_id) DO UPDATE SET parent_id = excluded.parent_id, \
              name = excluded.name, kind = excluded.kind, size = NULL, content_hash = NULL, \
              etag = NULL, ctag = NULL, modified_ms = NULL, state = 'present', held = 0, \
+             vouched = 0, \
              before = CASE WHEN state = 'present' THEN before \
                       ELSE coalesce(before, 'gone') END, \
              seen_generation = excluded.seen_generation",
@@ -371,14 +415,20 @@ fn write_deleted(
     tombstone: &Tombstone,
 ) -> rusqlite::Result<()> {
     // What the provider leaves out keeps its last known value: a tombstone can still say what
-    // was deleted, and where.
+    // was deleted, and where. What was the root stays one, whatever facets come with it.
     transaction
         .prepare_cached(
             "INSERT INTO remote_item (drive_key, item_id, parent_id, name, kind, state, \
-             seen_generation) VALUES (?1, ?2, ?3, ?4, ?5, 'deleted', ?6) \
+             seen_generation, was_root) VALUES (?1, ?2, \
+                     coalesce((SELECT item_id FROM remote_item \
+                                WHERE drive_key = ?1 AND item_id = ?3), ?3), \
+                     ?4, ?5, 'deleted', ?6, ?5 IS 'root') \
              ON CONFLICT (drive_key, item_id) DO UPDATE SET \
              parent_id = coalesce(excluded.parent_id, parent_id), \
-             name = coalesce(excluded.name, name), kind = coalesce(excluded.kind, kind), \
+             name = coalesce(excluded.name, name), \
+             kind = CASE WHEN kind = 'root' THEN kind \
+                    ELSE coalesce(excluded.kind, kind) END, \
+             was_root = max(was_root, excluded.was_root), \
              before = CASE WHEN state = 'present' THEN coalesce(before, 'present') \
                       ELSE before END, \
              state = 'deleted', seen_generation = excluded.seen_generation",
@@ -396,13 +446,13 @@ fn write_deleted(
         .map(drop)
 }
 
-/// Whether this attempt at the sequence has listed `id` already.
+/// Whether this attempt at the sequence has listed `id` already; `None` when nobody ever did.
 fn is_listed(
     transaction: &Transaction<'_>,
     drive: DriveKey,
     generation: i64,
     id: &ItemId,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<Option<bool>> {
     transaction
         .prepare_cached(
             "SELECT seen_generation = ?3 FROM remote_item WHERE drive_key = ?1 AND item_id = ?2",
@@ -412,7 +462,19 @@ fn is_listed(
                 .query_row((drive.0, id, generation), |row| row.get(0))
                 .optional()
         })
-        .map(Option::unwrap_or_default)
+}
+
+/// Gives what arrived before its folder `id` the folder's own spelling of the id, which is the one
+/// kept from here on: an id is written one way everywhere in the database.
+fn respell_children(
+    transaction: &Transaction<'_>,
+    drive: DriveKey,
+    id: &ItemId,
+) -> rusqlite::Result<()> {
+    for sql in RESPELL {
+        transaction.prepare_cached(sql)?.execute((drive.0, id))?;
+    }
+    Ok(())
 }
 
 /// The drive's present root and the generation that listed it.
@@ -500,7 +562,7 @@ fn write_item(
 
 /// A constraint an item broke (a second root) refuses the page; anything else is SQLite's.
 fn item_error(path: &std::path::Path, error: rusqlite::Error) -> Error {
-    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
+    if is_constraint(&error) {
         Error::InvalidPage(format!("it breaks a rule of the tree: {error}"))
     } else {
         from_sqlite(path, error)
@@ -523,6 +585,14 @@ fn check_root(
     }
 }
 
+/// What a sequence that ended leaves to do.
+struct Concluded {
+    /// The drive has to be listed in full.
+    relist: bool,
+    /// What was said of deletions before is out of date (`drive.doubted_before`).
+    doubted: bool,
+}
+
 /// Draws the conclusions at the end of a sequence (see the module documentation); whether the
 /// drive has to be listed in full to know them all.
 fn conclude(
@@ -531,37 +601,48 @@ fn conclude(
     row: &DriveRow,
     listed_any: bool,
     applied: &mut Applied,
-) -> rusqlite::Result<bool> {
-    let run = |sql: &str| transaction.execute(sql, [drive.0]);
-    let run_for_sequence = |sql: &str| transaction.execute(sql, (drive.0, row.generation));
-    let mut confirmed = 0;
-    let mut relist = false;
-    if row.delta_link.is_some() {
-        if listed_any {
-            relist = transaction.query_row(FOLDER_CAME_BACK, [drive.0], |row| row.get(0))?;
-        }
-        // Before this sequence's own conclusions: those wait for the next one.
-        confirmed = run(CONFIRM)?;
+) -> rusqlite::Result<Concluded> {
+    // A sequence that listed nothing changed nothing.
+    if !listed_any {
+        return Ok(Concluded {
+            relist: false,
+            doubted: row.delta_link.is_none(),
+        });
     }
-    if listed_any {
-        applied.went_with_folder = run_for_sequence(GO_WITH_FOLDER)?;
-        if row.delta_link.is_none() {
-            applied.missing = run_for_sequence(MISS)?;
-        }
-        run(FORGET_BEFORE)?;
+    let run = |sql: &str| transaction.execute(sql, (drive.0, row.generation));
+    let changes = row.delta_link.is_some();
+    let relist = changes && transaction.query_row(FOLDER_CAME_BACK, [drive.0], |row| row.get(0))?;
+    let doubted = !changes || transaction.query_row(FOLDER_IS_NEW, [drive.0], |row| row.get(0))?;
+    applied.went_with_folder = run(GO_WITH_FOLDER)?;
+    if !changes {
+        applied.missing = run(MISS)?;
     }
-    if listed_any || confirmed > 0 {
-        run(RELEASE_HELD)?;
-        let held = run(HOLD_ABOVE_PRESENT)?;
-        run(HOLD_ABOVE_PRESUMED)?;
-        if held > 0 {
-            warn!(
-                folders = held,
-                "folders that are gone still hold items the provider lists; they are held back"
-            );
-        }
+    transaction.execute(FORGET_BEFORE, [drive.0])?;
+    mark_held(transaction, drive)?;
+    Ok(Concluded { relist, doubted })
+}
+
+/// Works out which absences nothing may act on.
+pub(crate) fn mark_held(transaction: &Transaction<'_>, drive: DriveKey) -> rusqlite::Result<()> {
+    transaction.execute(RELEASE_HELD, [drive.0])?;
+    let held = transaction.execute(HOLD_ABOVE_PRESENT, [drive.0])?;
+    transaction.execute(HOLD_ABOVE_UNANSWERED, [drive.0])?;
+    if held > 0 {
+        warn!(
+            folders = held,
+            "folders that are gone still hold items the provider lists; they are held back"
+        );
     }
-    Ok(relist)
+    Ok(())
+}
+
+/// Whether the drive is listed in full now or much later, after `failures` in a row.
+pub(crate) fn relisting(failures: i64) -> Relisting {
+    if failures > i64::from(MAX_FAILURES) {
+        Relisting::Later
+    } else {
+        Relisting::Now
+    }
 }
 
 /// Starts the sequence in progress again, from the same position it started from.
@@ -654,7 +735,7 @@ impl Store {
         fetched_with: &Cursor,
         page: &DeltaPage,
     ) -> Result<Applied, Error> {
-        check(page)?;
+        check(&page.items)?;
         let path = self.path.clone();
         let fail = |error| from_sqlite(&path, error);
         let transaction = self
@@ -677,9 +758,12 @@ impl Store {
         let mut applied = Applied::default();
         let mut brought_new = false;
         for item in &page.items {
-            brought_new |=
-                !is_listed(&transaction, drive, row.generation, item.id()).map_err(fail)?;
+            let listed = is_listed(&transaction, drive, row.generation, item.id()).map_err(fail)?;
+            brought_new |= listed != Some(true);
             write_item(&transaction, &path, drive, &row, item, &mut applied)?;
+            if listed.is_none() {
+                respell_children(&transaction, drive, item.id()).map_err(fail)?;
+            }
         }
         let root = present_root(&transaction, drive).map_err(fail)?;
         check_root(
@@ -711,7 +795,7 @@ impl Store {
                         "the full enumeration ended without listing the root".to_owned(),
                     ));
                 }
-                let relist =
+                let Concluded { relist, doubted } =
                     conclude(&transaction, drive, &row, listed_any, &mut applied).map_err(fail)?;
                 // Only a sequence of changes that leaves nothing to ask shows that the feed works.
                 let failures = if relist {
@@ -723,19 +807,19 @@ impl Store {
                 };
                 if relist {
                     info!("a folder came back; the drive is listed in full to know what is in it");
-                    applied.relisting = if failures > i64::from(MAX_FAILURES) {
-                        Relisting::Later
-                    } else {
-                        Relisting::Now
-                    };
+                    applied.relisting = relisting(failures);
                 }
                 let link = (!relist).then_some(delta);
                 transaction
                     .execute(
                         "UPDATE drive SET delta_link = ?2, next_link = NULL, complete = 1, \
                          settled = ?5, idle_pages = 0, listed_any = 0, failures = ?4, \
+                         doubted_before = CASE WHEN ?6 THEN generation ELSE doubted_before END, \
+                         listed_in = CASE WHEN ?7 THEN generation ELSE listed_in END, \
                          generation = generation + 1, revision = ?3 WHERE drive_key = ?1",
-                        (drive.0, link, revision, failures, !relist),
+                        (
+                            drive.0, link, revision, failures, !relist, doubted, listed_any,
+                        ),
                     )
                     .map_err(fail)?;
                 applied.completed = true;
@@ -897,27 +981,36 @@ mod tests {
             (
                 GO_WITH_FOLDER,
                 &[
-                    "SEARCH top USING COVERING INDEX remote_item_tombstones \
+                    "SEARCH remote_item USING COVERING INDEX remote_item_tombstones \
                      (drive_key=? AND seen_generation=?)",
                     children,
+                    "SEARCH child USING INDEX remote_item_gone_children (drive_key=? AND parent_id=?",
                     by_id,
                 ][..],
+            ),
+            (
+                crate::answers::WENT_WITH,
+                &[
+                    "SEARCH child USING COVERING INDEX remote_item_children (drive_key=? AND parent_id=?)",
+                    "SEARCH child USING COVERING INDEX remote_item_gone_children (drive_key=? AND parent_id=?",
+                    by_id,
+                ],
             ),
             (
                 FOLDER_CAME_BACK,
                 &["INDEX remote_item_turned (drive_key=? AND before=? AND state=?)"],
             ),
             (
-                CONFIRM,
-                &["SEARCH remote_item USING INDEX remote_item_unconfirmed (drive_key=?)"],
-            ),
-            (
                 HOLD_ABOVE_PRESENT,
                 &["COVERING INDEX remote_item_children (drive_key=?", by_id],
             ),
             (
-                HOLD_ABOVE_PRESUMED,
-                &["INDEX remote_item_unconfirmed (drive_key=?)", by_id],
+                HOLD_ABOVE_UNANSWERED,
+                &["INDEX remote_item_unanswered (drive_key=?)", by_id],
+            ),
+            (
+                FOLDER_IS_NEW,
+                &["INDEX remote_item_turned (drive_key=? AND before=? AND state=?)"],
             ),
             (RELEASE_HELD, &["INDEX remote_item_held (drive_key=?)"]),
             (FORGET_BEFORE, &["INDEX remote_item_turned (drive_key=?"]),

@@ -137,13 +137,17 @@ which `live_root_children_agree_with_delta` allows and counts.
 A review the same day found that not ready; its findings are fixed, each with a test, and wait for
 the live tests too: walks of the tree no longer read the whole drive for each folder; an unreadable
 database can be replaced without the loss ever going unnoticed; what the provider only left out is
-not acted on before one more sequence confirms it; a folder that comes back is listed in full; one
-ladder leads out of every failure of the change feed; the engine can plan only through
-`SettledTree`; one process works on a database at a time, and `Store::delete` removes an account's.
+not acted on before the drive, asked for the item by its id, says that it is gone; a folder that
+comes back is listed in full; one ladder leads out of every failure of the change feed; the engine
+can plan only through `SettledTree`; one process works on a database at a time, and
+`Store::delete` removes an account's.
 **For the core and the daemon:** keep each account's `DatabaseId` and give it to `Store::open`; tell
 the user about `Replaced`, `Lost` and `Exchanged`; call `Store::delete` when an account is removed;
-keep the `Outline` by revision and work it out off the D-Bus thread. **Live check added:** what delta
-lists when a folder is restored from the recycle bin, on both drive types.
+keep the `Outline` by revision and work it out off the D-Bus thread; ask the drive about
+`SettledTree::questions` by id and give what it says to `Store::record_answers`, all of it in one
+call, with the change feed waiting meanwhile, and again until there are no questions left; call
+`Store::remove_drive` for a drive that was replaced and has no folder. **Live
+check added:** what delta lists when a folder is restored from the recycle bin, on both drive types.
 
 **M3, begun: downloads** (2026-12-22, waiting for live tests; ARCHITECTURE §5, "Downloads" and "One
 item by id"): `crates/onedrive` fetches a file's content with resume, checked by size and
@@ -200,7 +204,8 @@ queue overflow, limits and lost permissions simulated, and real mounts in a user
 used by the engine yet; its live tests come with the engine's.
 
 **Recorded for M3 and M4** (ARCHITECTURE §5 and §6): plan only against a settled tree and act on an
-absence only when `fate` says `Gone`; after a resync
+absence only when `fate` says `Gone`, and look at everything the base has in a folder before it goes
+to the trash; after a resync
 match missing and new items by path and hash before planning, and carry exclusions and sync roots
 over by path; hold back unusable items and what is below them, never delete them; check the name
 and parent an upload returns, with live uploads of names like `v1.0.0`; report a local name that

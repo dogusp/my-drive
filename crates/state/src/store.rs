@@ -8,13 +8,16 @@
 //! locked for as long as a [`Store`] lives, so no second process works on the same database. The
 //! final name only ever holds a whole, initialised database: a new one is built as `<name>.new`
 //! (rollback journal, synced), then renamed into place without replacing anything, and the folder
-//! synced. A `<name>.new` left by a crash is removed at the next open.
+//! synced. A `<name>.new` left by a crash is removed at the next open. On a file system that
+//! cannot rename that way a file has both names for a moment (`Folder::rename_new`); a crash
+//! then leaves both, and the next open drops the newer one and starts the step again.
 //!
 //! # Checks at open
 //!
 //! The SQLite library's version; the folder and the file (ours, not links); the file's
-//! application id and schema version; `PRAGMA integrity_check` and `foreign_key_check`; the
-//! account it belongs to. A file SQLite calls damaged or not a database, one that fails the
+//! application id and schema version; `PRAGMA integrity_check`, which also checks the schema's
+//! `CHECK`s (every rule this crate applies when it reads a value back), and `foreign_key_check`;
+//! that every text is UTF-8; the account it belongs to. A file SQLite calls damaged or not a database, one that fails the
 //! checks, or one that holds no my-drive data under the final name is **set aside**: renamed to
 //! `<name>.unreadable-<unix seconds>` with its `-wal`, `-shm` and `-journal`. Any other failure
 //! (I/O, a lock, a full disk, a newer schema, another program's or another account's file) leaves
@@ -28,24 +31,28 @@
 //! the old one in place, to be tried again. Only then is the old one renamed aside and the new one
 //! renamed into place. A crash between the two leaves no database but a copy set aside, and that
 //! is how the next open knows ([`OpenEvent::Replaced`], and [`Origin`] in the new database for as
-//! long as it lives). A database that is gone without a trace is noticed by a caller that knew it
-//! ([`OpenEvent::Lost`]). An empty state then means "nothing known yet", never "everything
+//! long as it lives). A database that is gone is noticed by a caller that knew it, or by the log
+//! it left behind ([`OpenEvent::Lost`]). An empty state then means "nothing known yet", never "everything
 //! deleted": the engine compares only with what it knows, and a new remote tree is incomplete
 //! until a full enumeration ends.
 //!
-//! The newest [`MAX_SET_ASIDE`] copies are kept; older ones are removed once a replacement is in
-//! place, or a failing disk would fill itself with them.
+//! At most [`MAX_SET_ASIDE`] copies are kept, or a failing disk would fill itself with them. The
+//! ones that hold no choice of the user's go first: a database made in place of an unreadable one
+//! is often unreadable before anyone has used it. Of the ones that cannot be read at all the
+//! oldest is kept, the database the user had when it began, and of those that show choices the
+//! newest. Which copy is older is in their names, which only ever count up, whatever the clock
+//! says.
 
 use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension as _, config::DbConfig};
+use rusqlite::{Connection, OpenFlags, OptionalExtension as _, config::DbConfig, types::ValueRef};
 use tracing::{info, warn};
 
 use crate::{
-    error::{Error, from_sqlite, is_corruption},
+    error::{Error, from_sqlite, is_constraint, is_corruption},
     folder::{Entry, Folder, Lock},
     ids::{AccountKey, DatabaseId, DriveId},
     model::HashKind,
@@ -61,10 +68,15 @@ const MIN_SQLITE_TEXT: &str = "3.45.3";
 /// How long a statement waits for another connection's lock before giving up.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The same on a file system without the write-ahead log, where a reader waits for a whole page of
+/// changes to be written, and the writer for the readers. The longest write measured in review
+/// took 6.7 seconds.
+const REMOTE_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The largest the write-ahead log stays after a checkpoint, in bytes.
 const WAL_SIZE_LIMIT: i64 = 32 * 1024 * 1024;
 
-/// How many unreadable databases are kept for each account, the newest ones.
+/// How many unreadable databases are kept for each account (the module documentation says which).
 pub const MAX_SET_ASIDE: usize = 5;
 
 /// What follows a database's name in the name of a copy set aside, before the time.
@@ -90,7 +102,7 @@ pub enum Origin {
         /// The set-aside file's name.
         set_aside_as: String,
     },
-    /// Created because the one the caller knew was gone, with nothing set aside.
+    /// Created because there had been one and it was gone, with nothing set aside.
     Lost,
 }
 
@@ -123,8 +135,9 @@ pub enum OpenEvent {
         /// What was wrong with it.
         reason: String,
     },
-    /// The database the caller knew was not there any more, nor a copy set aside: a new one was
-    /// made. As after [`Replaced`](Self::Replaced), what it held is not known any more.
+    /// The account had a database (the caller knew it, or its log is still there), and it is gone,
+    /// with no copy set aside: a new one was made. As after [`Replaced`](Self::Replaced), what it
+    /// held is not known any more.
     Lost,
     /// A good database of this account is there, but not the one the caller knew: a replacement
     /// it was never told of (the program stopped too early; [`StoreInfo::origin`] says), or a
@@ -152,6 +165,8 @@ pub struct Store {
     pub(crate) conn: Connection,
     pub(crate) path: PathBuf,
     info: StoreInfo,
+    /// On a file system of another machine, where readers and the writer wait for each other.
+    remote: bool,
     /// None only for a database in memory.
     lock: Option<Lock>,
 }
@@ -314,7 +329,36 @@ fn integrity(conn: &Connection) -> rusqlite::Result<Option<String>> {
     let broken: Option<String> = conn
         .query_row("PRAGMA foreign_key_check", [], |row| row.get(0))
         .optional()?;
-    Ok(broken.map(|table| format!("a reference in {table} points at nothing")))
+    if let Some(table) = broken {
+        return Ok(Some(format!("a reference in {table} points at nothing")));
+    }
+    broken_text(conn)
+}
+
+/// The first table with a text that is not UTF-8, which no check of SQLite's finds and which would
+/// fail each time it is read.
+fn broken_text(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    let tables: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for table in tables {
+        let mut statement = conn.prepare(&format!("SELECT * FROM \"{table}\""))?;
+        let columns = statement.column_count();
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            for column in 0..columns {
+                if let ValueRef::Text(text) = row.get_ref(column)?
+                    && std::str::from_utf8(text).is_err()
+                {
+                    return Ok(Some(format!("a text in {table} is not UTF-8")));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 impl Store {
@@ -343,6 +387,7 @@ impl Store {
         let name = file_name(account);
         let lock = take_lock(&folder, account)?;
         remove_unfinished(&folder, &name)?;
+        undo_half_set_aside(&folder, &name)?;
         for sidecar in SIDECARS {
             folder.entry(&format!("{name}{sidecar}"))?;
         }
@@ -372,14 +417,24 @@ impl Store {
     /// Readers of the account ([`Store::reader`]) are closed first: they would go on reading the
     /// deleted file.
     ///
+    /// The account inside the file has to be this one, as at opening: a file put there by hand is
+    /// not deleted for its name. One that cannot be read is: it is under the account's name, it is
+    /// most likely the account's, and it would keep the names of the user's files on the disk
+    /// after they asked for them to be removed, with nothing in the app left to remove it.
+    ///
     /// # Errors
     ///
-    /// [`Error::InUse`] while a [`Store`] has it open, here or in another process (nothing is
-    /// deleted); [`Error::NotOurs`], [`Error::Io`]: some of it may be deleted already.
+    /// [`Error::InUse`] while a [`Store`] has it open, here or in another process,
+    /// [`Error::OtherAccount`], [`Error::Foreign`], [`Error::Unavailable`] (it could not be looked
+    /// at now): nothing is deleted. [`Error::NotOurs`], [`Error::Io`]: some of it may be deleted
+    /// already.
     pub fn delete(folder: &Path, account: &AccountKey) -> Result<(), Error> {
         let folder = Folder::open(folder)?;
         let name = file_name(account);
         let _lock = take_lock(&folder, account)?;
+        if folder.entry(&name)? == Entry::File {
+            may_delete(&folder.file(&name), account)?;
+        }
         // The copies first and the database last: while the database is there, opening the
         // account again finds it, and not a copy that says one was lost.
         for prefix in [UNREADABLE, ORPHANED] {
@@ -425,6 +480,7 @@ impl Store {
                 created_at,
                 origin: Origin::New,
             },
+            remote: false,
             lock: None,
         })
     }
@@ -451,6 +507,9 @@ impl Store {
         let fail = |error| from_sqlite(&self.path, error);
         let conn = Connection::open_with_flags(&self.path, flags(Role::Reader)).map_err(fail)?;
         configure(&conn, Role::Reader).map_err(fail)?;
+        if self.remote {
+            conn.busy_timeout(REMOTE_BUSY_TIMEOUT).map_err(fail)?;
+        }
         let id: Option<String> = conn
             .query_row("SELECT database_id FROM store", [], |row| row.get(0))
             .optional()
@@ -527,6 +586,27 @@ impl Store {
     /// [`Error::Unavailable`], [`Error::Corrupt`].
     pub fn drive(&self, drive: &DriveId) -> Result<Option<DriveKey>, Error> {
         find_drive(&self.conn, &self.path, drive)
+    }
+
+    /// Removes everything known of `drive`, its tree and its exclusions: for a drive the account
+    /// does not have any more, because another one was put in its place. Its key is never given to
+    /// another drive, so what is still under way for it is refused.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DriveHasRoots`] while a folder is bound to it (nothing is removed: what becomes
+    /// of the folder is decided first); [`Error::UnknownDrive`], [`Error::Unavailable`],
+    /// [`Error::Corrupt`].
+    pub fn remove_drive(&mut self, drive: DriveKey) -> Result<(), Error> {
+        match self
+            .conn
+            .execute("DELETE FROM drive WHERE drive_key = ?1", [drive.0])
+        {
+            Ok(0) => Err(Error::UnknownDrive),
+            Ok(_) => Ok(()),
+            Err(error) if is_constraint(&error) => Err(Error::DriveHasRoots),
+            Err(error) => Err(from_sqlite(&self.path, error)),
+        }
     }
 
     /// Closes the database, checkpointing its write-ahead log.
@@ -618,8 +698,101 @@ fn remove_unfinished(folder: &Folder, name: &str) -> Result<(), Error> {
     folder.remove_ours(&building)
 }
 
-/// Makes the database of an account that has none: a new account's, unless `known` or a copy set
-/// aside says there was one.
+/// A database being set aside when the program stopped can have both names (see the module
+/// documentation, "The files"): it goes back to where it was, and is set aside again.
+fn undo_half_set_aside(folder: &Folder, name: &str) -> Result<(), Error> {
+    for copy in copies(folder, name)? {
+        if folder.is_one_file(name, &copy)? {
+            folder.remove_ours(&copy)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a file beside `name`, or one found without it before, shows that there was a database.
+fn left_a_trace(folder: &Folder, name: &str) -> Result<bool, Error> {
+    for sidecar in SIDECARS {
+        if folder.entry(&format!("{name}{sidecar}"))? == Entry::File {
+            return Ok(true);
+        }
+    }
+    Ok(!folder.names(&format!("{name}{ORPHANED}"))?.is_empty())
+}
+
+/// The name to set `name` aside under: later than every copy there is, whatever the clock says.
+fn next_copy(folder: &Folder, name: &str) -> Result<String, Error> {
+    let now = u64::try_from(now_secs()).unwrap_or(0);
+    let last = copies(folder, name)?
+        .pop()
+        .and_then(|copy| set_aside_at(name, &copy));
+    let (time, first) = match last {
+        Some((time, number)) if time >= now => (time, number.saturating_add(1)),
+        _ => (now, 0),
+    };
+    folder.free_name(&format!("{name}{UNREADABLE}{time}"), first, &SIDECARS)
+}
+
+/// Opens the database at `path` only to look at it: nothing is written, not even beside it, and
+/// its log is not read.
+fn peek(path: &Path) -> rusqlite::Result<Connection> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut address = String::from("file:");
+    for byte in path.as_os_str().as_bytes() {
+        // Writing to a `String` cannot fail.
+        let _ = std::fmt::Write::write_fmt(&mut address, format_args!("%{byte:02X}"));
+    }
+    address.push_str("?immutable=1");
+    let conn =
+        Connection::open_with_flags(address, flags(Role::Reader) | OpenFlags::SQLITE_OPEN_URI)?;
+    configure(&conn, Role::Reader)?;
+    Ok(conn)
+}
+
+/// Whether the database at `path` may be deleted as `account`'s (see [`Store::delete`]).
+fn may_delete(path: &Path, account: &AccountKey) -> Result<(), Error> {
+    let look = || -> rusqlite::Result<(i32, Option<String>)> {
+        let conn = peek(path)?;
+        let application = schema::application_id(&conn)?;
+        if application == 0 && schema::version(&conn)? == 0 {
+            // Blank, as a truncated file is: opening would set it aside.
+            return Ok((schema::APPLICATION_ID, None));
+        }
+        if application != schema::APPLICATION_ID {
+            return Ok((application, None));
+        }
+        let owner = conn
+            .query_row("SELECT account_id FROM store", [], |row| row.get(0))
+            .optional()?;
+        Ok((application, owner))
+    };
+    match look() {
+        // Without a record of whose it is.
+        Ok((schema::APPLICATION_ID, None)) => Ok(()),
+        Ok((schema::APPLICATION_ID, Some(owner))) if owner == account.as_str() => Ok(()),
+        Ok((schema::APPLICATION_ID, Some(_))) => Err(Error::OtherAccount {
+            path: path.to_owned(),
+        }),
+        Ok(_) => Err(Error::Foreign {
+            path: path.to_owned(),
+        }),
+        // Not readable as a database of ours: damaged, or without the table.
+        Err(error)
+            if is_corruption(&error)
+                || error.sqlite_error_code() == Some(rusqlite::ErrorCode::Unknown)
+                || matches!(
+                    error,
+                    rusqlite::Error::InvalidColumnType(..)
+                        | rusqlite::Error::FromSqlConversionFailure(..)
+                ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(from_sqlite(path, error)),
+    }
+}
+
+/// Makes the database of an account that has none: a new account's, unless `known`, a copy set
+/// aside or a log left behind says there was one.
 fn create_missing(
     folder: &Folder,
     name: &str,
@@ -638,6 +811,7 @@ fn create_missing(
             },
         ),
         (None, Some(_)) => (Origin::Lost, OpenEvent::Lost),
+        (None, None) if left_a_trace(folder, name)? => (Origin::Lost, OpenEvent::Lost),
         (None, None) => (Origin::New, OpenEvent::Created),
     };
     match &event {
@@ -664,7 +838,7 @@ fn replace(
     account: &AccountKey,
     reason: String,
 ) -> Result<(Store, OpenEvent), Error> {
-    let copy = folder.free_name(&format!("{name}{UNREADABLE}{}", now_secs()), &SIDECARS)?;
+    let copy = next_copy(folder, name)?;
     build_unfinished(
         folder,
         name,
@@ -690,7 +864,7 @@ fn replace(
         "the state database could not be read; it was set aside and a new one made"
     );
     let store = put_in_place(folder, name, account)?;
-    forget_old_copies(folder, name);
+    forget_copies(folder, name, &copy);
     Ok((
         store,
         OpenEvent::Replaced {
@@ -700,13 +874,79 @@ fn replace(
     ))
 }
 
-/// Removes the copies beyond [`MAX_SET_ASIDE`]. What cannot be removed now is tried again when
-/// the next one is set aside; the new database is good either way.
-fn forget_old_copies(folder: &Folder, name: &str) {
+/// What a copy set aside shows of the user's choices (exclusions and sync roots).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choices {
+    /// It can be read that far, and holds none.
+    None,
+    /// It cannot be told.
+    Unknown,
+    /// It holds some.
+    Some,
+}
+
+fn choices(folder: &Folder, copy: &str) -> Choices {
+    let count = peek(&folder.file(copy)).and_then(|conn| {
+        conn.query_row(
+            "SELECT (SELECT count(*) FROM excluded_folder) + (SELECT count(*) FROM sync_root)",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+    });
+    match count {
+        // A log beside it, which was not read, may hold them.
+        Ok(0) => {
+            let has_log = ["-wal", "-journal"]
+                .iter()
+                .any(|log| folder.entry(&format!("{copy}{log}")).ok() != Some(Entry::Absent));
+            if has_log {
+                Choices::Unknown
+            } else {
+                Choices::None
+            }
+        }
+        Err(_) => Choices::Unknown,
+        Ok(_) => Choices::Some,
+    }
+}
+
+/// Which of `copies`, the oldest first, to remove so that [`MAX_SET_ASIDE`] are left (see the
+/// module documentation). The newest was just made, and always stays.
+fn surplus(copies: &[(String, Choices)]) -> Vec<&str> {
+    let surplus = copies.len().saturating_sub(MAX_SET_ASIDE);
+    let Some((_, older)) = copies.split_last() else {
+        return Vec::new();
+    };
+    let of = |wanted: Choices| {
+        older
+            .iter()
+            .filter(move |(_, choices)| *choices == wanted)
+            .map(|(copy, _)| copy.as_str())
+    };
+    let shown = of(Choices::Some).count();
+    of(Choices::None)
+        .chain(of(Choices::Unknown).skip(1))
+        .chain(of(Choices::Some).take(shown.saturating_sub(1)))
+        .take(surplus)
+        .collect()
+}
+
+/// Removes the copies beyond [`MAX_SET_ASIDE`], never `newest`. What cannot be removed now is
+/// tried again when the next one is set aside; the new database is good either way.
+fn forget_copies(folder: &Folder, name: &str, newest: &str) {
     let forget = || -> Result<(), Error> {
         let copies = copies(folder, name)?;
-        let old = copies.len().saturating_sub(MAX_SET_ASIDE);
-        for copy in &copies[..old] {
+        if copies.len() <= MAX_SET_ASIDE {
+            return Ok(());
+        }
+        let copies: Vec<(String, Choices)> = copies
+            .into_iter()
+            .map(|copy| {
+                let choices = choices(folder, &copy);
+                (copy, choices)
+            })
+            .collect();
+        for copy in surplus(&copies).into_iter().filter(|copy| *copy != newest) {
             step("remove an old copy")?;
             folder.remove_ours(copy)?;
             for sidecar in SIDECARS {
@@ -813,7 +1053,7 @@ fn build(
 /// while they stayed) out of the way, keeping them: beside the copy they belong to when a crash
 /// kept them from following it, else under a name of their own.
 fn move_orphaned_sidecars(folder: &Folder, name: &str, copy: Option<&str>) -> Result<(), Error> {
-    let stamp = folder.free_name(&format!("{name}{ORPHANED}{}", now_secs()), &SIDECARS)?;
+    let stamp = folder.free_name(&format!("{name}{ORPHANED}{}", now_secs()), 0, &SIDECARS)?;
     for sidecar in SIDECARS {
         let from = format!("{name}{sidecar}");
         if folder.entry(&from)? == Entry::Absent {
@@ -895,7 +1135,11 @@ fn open_existing_on(folder: &Folder, name: &str, account: &AccountKey, remote: b
     if let Err(error) = configure(&conn, Role::Writer) {
         return classify(error);
     }
-    if remote && let Err(error) = conn.pragma_update(None, "locking_mode", "EXCLUSIVE") {
+    if remote
+        && let Err(error) = conn
+            .busy_timeout(REMOTE_BUSY_TIMEOUT)
+            .and_then(|()| conn.pragma_update(None, "locking_mode", "EXCLUSIVE"))
+    {
         return classify(error);
     }
     let header = schema::application_id(&conn).and_then(|id| Ok((id, schema::version(&conn)?)));
@@ -954,6 +1198,7 @@ fn open_existing_on(folder: &Folder, name: &str, account: &AccountKey, remote: b
         conn,
         path: path.to_owned(),
         info,
+        remote,
         lock: None,
     })
 }
@@ -993,6 +1238,13 @@ mod tests {
             assert!(store.drive(&DriveId::new("d").unwrap()).unwrap().is_some());
             // Nothing stays locked: a reader opens beside it.
             let reader = store.reader().unwrap();
+            // They wait for each other, longer than the longest write.
+            for conn in [&store.conn, &reader.conn] {
+                let wait: i64 = conn
+                    .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+                    .unwrap();
+                assert_eq!(wait, if remote { 30_000 } else { 5_000 });
+            }
             assert!(reader.drive(&DriveId::new("d").unwrap()).unwrap().is_some());
             assert_eq!(killed.join(format!("{name}-shm")).exists(), !remote);
         }
@@ -1016,6 +1268,32 @@ mod tests {
         ] {
             assert_eq!(set_aside_at(name, other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn the_copy_with_the_users_choices_is_never_the_one_to_go() {
+        use Choices::{None as Empty, Some as Shown, Unknown};
+        for (choices, gone) in [
+            (&[Unknown; 5][..], &[][..]),
+            // The first one, from before it all began, and the newest stay.
+            (&[Unknown; 7], &[1, 2]),
+            (&[Unknown, Empty, Unknown, Empty, Empty, Unknown], &[1]),
+            (
+                &[Shown, Unknown, Empty, Unknown, Unknown, Unknown, Unknown],
+                &[2, 3],
+            ),
+            (&[Shown, Shown, Shown, Shown, Shown, Shown, Shown], &[0, 1]),
+            (&[Empty, Empty, Empty, Empty, Empty, Shown, Empty], &[0, 1]),
+        ] {
+            let copies: Vec<(String, Choices)> = choices
+                .iter()
+                .enumerate()
+                .map(|(number, choices)| (number.to_string(), *choices))
+                .collect();
+            let gone: Vec<String> = gone.iter().map(i32::to_string).collect();
+            assert_eq!(surplus(&copies), gone, "{choices:?}");
+        }
+        assert_eq!(surplus(&[]), Vec::<&str>::new());
     }
 
     #[test]

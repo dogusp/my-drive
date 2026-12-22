@@ -19,7 +19,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row, TransactionBehavior};
 use crate::{
     error::{Error, from_sqlite},
     ids::ItemId,
-    model::{Certainty, ItemKind, ItemState, RemoteItem, ResyncKind},
+    model::{ItemKind, ItemState, RemoteItem, ResyncKind},
     outline::HeldBack,
     store::{DriveKey, Reader, Store},
 };
@@ -48,7 +48,8 @@ const FILES: &str = "\
       FROM remote_item INDEXED BY remote_item_children \
      WHERE drive_key = ?1 AND parent_id = ?2 AND state = 'present' AND kind = 'file'";
 
-/// The folders directly in the folder `?2`, and whether each has folders of its own.
+/// The folders directly in the folder `?2`, and whether each has folders of its own: at most `?5`,
+/// after the one named `?3` with the id `?4`, if they are given.
 const SUBFOLDERS: &str = "\
     SELECT child.item_id, child.name, EXISTS ( \
              SELECT 1 FROM remote_item AS below INDEXED BY remote_item_children \
@@ -57,11 +58,31 @@ const SUBFOLDERS: &str = "\
       FROM remote_item AS child INDEXED BY remote_item_children \
      WHERE child.drive_key = ?1 AND child.parent_id = ?2 AND child.state = 'present' \
        AND child.kind = 'folder' \
-     ORDER BY child.name, child.item_id";
+       AND (?3 IS NULL OR (child.name, child.item_id) > (?3, ?4)) \
+     ORDER BY child.name, child.item_id LIMIT ?5";
 
 /// The columns [`item_from_row`] reads, in its order.
 const ITEM_COLUMNS: &str =
     "item_id, parent_id, name, kind, size, content_hash, etag, ctag, modified_ms, state, held";
+
+/// The questions after the id `?2`, `?3` at most: [`ITEM_COLUMNS`] and the generation. The second
+/// part is the tombstones that are out of date and hold something back.
+const QUESTIONS: &str = "\
+    SELECT item_id, parent_id, name, kind, size, content_hash, etag, ctag, modified_ms, state, \
+           held, seen_generation, \
+           (SELECT listed_in FROM drive WHERE drive.drive_key = ?1) \
+      FROM remote_item INDEXED BY remote_item_unanswered \
+     WHERE drive_key = ?1 AND state IN ('with_folder', 'missing') AND item_id > ?2 \
+       AND was_root = 0 \
+    UNION ALL \
+    SELECT item_id, parent_id, name, kind, size, content_hash, etag, ctag, modified_ms, state, \
+           held, seen_generation, \
+           (SELECT listed_in FROM drive WHERE drive.drive_key = ?1) \
+      FROM remote_item INDEXED BY remote_item_held \
+     WHERE drive_key = ?1 AND held = 1 AND state = 'deleted' AND item_id > ?2 \
+       AND was_root = 0 \
+       AND seen_generation < (SELECT doubted_before FROM drive WHERE drive.drive_key = ?1) \
+     ORDER BY item_id LIMIT ?3";
 
 pub(crate) fn conversion(column: usize, what: &'static str) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Text, what.into())
@@ -213,14 +234,58 @@ pub struct Tree<'c> {
 pub enum Fate {
     /// It exists, and has a path.
     Present(RemoteItem),
-    /// It is gone: the provider said so, or did not list it in two sequences; and nothing that
-    /// is, or may be, still there is below it. Only now may its absence be acted on.
+    /// It is gone: the provider said so, in its change feed or when asked, and it has nothing
+    /// below it that is, or may be, still there. The only answer an absence may be acted on.
+    ///
+    /// It speaks of where the provider has things now, not of where they were at the last sync: a
+    /// folder can be gone while a file last synced in it lives in another folder. So before a
+    /// folder goes to the trash, everything the base has in it
+    /// ([`Store::base_children`](crate::Store::base_children), all the way down) is given its
+    /// own fate, and only what is gone too may go with the folder; the rest is moved out first.
     Gone(RemoteItem),
-    /// Nothing may be done because of it: it exists but is held back, or its absence is not
-    /// certain enough ([`RemoteItem::state`] and [`RemoteItem::held`] say which).
+    /// The provider did not list it where it should have, which proves nothing; or it reported it
+    /// deleted before the drive was last listed in full, or before a folder nobody knew was
+    /// listed, and it may have been restored since without being listed: ask it for the item by its
+    /// id, and record what it says ([`Store::record_answers`]). Until then nothing may be done
+    /// because of it.
+    Ask(Question),
+    /// Nothing may be done because of it: it exists but is held back, or it is a folder that is
+    /// gone while something below it is not, or may not be ([`RemoteItem::held`]). So is a root
+    /// whose place another took, always: a drive without its root is one to look at, never a tree
+    /// to delete.
     Wait(RemoteItem),
     /// The provider never listed it. That is no deletion.
     Unknown,
+}
+
+/// An item the provider has to be asked about by its id: it is
+/// [`WentWithFolder`](ItemState::WentWithFolder), [`Missing`](ItemState::Missing), or
+/// [`Deleted`](ItemState::Deleted) that is out of date ([`Fate::Ask`]). Only
+/// [`SettledTree::fate`] and [`SettledTree::questions`] make one. It holds good until a sequence that
+/// lists anything has completed: an answer that comes after that is not used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    pub(crate) drive: DriveKey,
+    /// The generation that last listed the item: another one means it was listed since.
+    pub(crate) seen: i64,
+    /// The last completed sequence that listed anything, when the question was made: after another
+    /// one the answer may be older than the tree.
+    pub(crate) listed_in: i64,
+    pub(crate) item: RemoteItem,
+}
+
+impl Question {
+    /// The id to ask for (Graph: `GET /drives/{drive-id}/items/{id}`).
+    #[must_use]
+    pub fn id(&self) -> &ItemId {
+        &self.item.id
+    }
+
+    /// What was last known of the item.
+    #[must_use]
+    pub fn item(&self) -> &RemoteItem {
+        &self.item
+    }
 }
 
 /// A drive's tree known to be settled, for as long as [`Tree::settled`] runs: what the engine
@@ -257,17 +322,73 @@ impl SettledTree<'_> {
         let Some(item) = self.item(id)? else {
             return Ok(Fate::Unknown);
         };
-        Ok(match item.state {
-            ItemState::Present if self.ancestry(id)?.is_some() => Fate::Present(item),
-            ItemState::Deleted
-            | ItemState::WentWithFolder(Certainty::Confirmed)
-            | ItemState::Missing(Certainty::Confirmed)
-                if !item.held =>
-            {
-                Fate::Gone(item)
-            }
-            _ => Fate::Wait(item),
+        if item.state == ItemState::Present {
+            return Ok(if self.ancestry(id)?.is_some() {
+                Fate::Present(item)
+            } else {
+                Fate::Wait(item)
+            });
+        }
+        let (seen, out_of_date, was_root, listed_in): (i64, bool, bool, i64) = self
+            .conn
+            .prepare_cached(
+                "SELECT seen_generation, seen_generation < doubted_before, was_root, listed_in \
+                 FROM remote_item JOIN drive USING (drive_key) \
+                 WHERE drive_key = ?1 AND item_id = ?2",
+            )
+            .and_then(|mut statement| {
+                statement.query_row((self.drive.0, id), |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+            })
+            .map_err(|error| self.fail(error))?;
+        Ok(if was_root {
+            Fate::Wait(item)
+        } else if item.state != ItemState::Deleted || out_of_date {
+            Fate::Ask(Question {
+                drive: self.drive,
+                seen,
+                listed_in,
+                item,
+            })
+        } else if item.held {
+            Fate::Wait(item)
+        } else {
+            Fate::Gone(item)
         })
+    }
+
+    /// The items the provider has to be asked about, by id, after `after`, at most `limit`: every
+    /// one that a folder that is gone waits for, also those the base does not have.
+    ///
+    /// Not among them are the tombstones that are out of date and hold nothing back, which
+    /// [`fate`](Self::fate) asks about too: there can be years of them, and only the few that the
+    /// base still has matter. Answers can bring new questions
+    /// ([`Answered::questions`](crate::Answered::questions)), so read them until there are none.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unavailable`], [`Error::Corrupt`].
+    pub fn questions(&self, after: Option<&ItemId>, limit: usize) -> Result<Vec<Question>, Error> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.conn
+            .prepare_cached(QUESTIONS)
+            .and_then(|mut statement| {
+                statement
+                    .query_map(
+                        (self.drive.0, after.map_or("", ItemId::as_str), limit),
+                        |row| {
+                            Ok(Question {
+                                drive: self.drive,
+                                seen: row.get(11)?,
+                                listed_in: row.get(12)?,
+                                item: item_from_row(row)?,
+                            })
+                        },
+                    )?
+                    .collect()
+            })
+            .map_err(|error| self.fail(error))
     }
 }
 
@@ -745,21 +866,7 @@ impl Tree<'_> {
                 statement.query_row(key, |row| Ok((row.get(0)?, row.get(1)?)))
             })
             .map_err(fail)?;
-        let subfolders = self
-            .conn
-            .prepare_cached(SUBFOLDERS)
-            .and_then(|mut statement| {
-                statement
-                    .query_map(key, |row| {
-                        Ok(Subfolder {
-                            id: row.get(0)?,
-                            name: row.get(1)?,
-                            has_subfolders: row.get(2)?,
-                        })
-                    })?
-                    .collect()
-            })
-            .map_err(fail)?;
+        let subfolders = self.subfolders(folder, None, usize::MAX)?;
         Ok(FolderListing {
             folder: item,
             path,
@@ -767,6 +874,45 @@ impl Tree<'_> {
             file_bytes: count(file_bytes),
             subfolders,
         })
+    }
+
+    /// At most `limit` of the subfolders of `folder`, by name, after `after` (the last one of the
+    /// page before; `None` for the first page): what [`folder`](Self::folder) gives, for a
+    /// level too long to show at once. Pages read at different revisions of the tree may miss or
+    /// repeat a folder that was renamed in between.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unavailable`], [`Error::Corrupt`]. A folder that is not there has none.
+    pub fn subfolders(
+        &self,
+        folder: &ItemId,
+        after: Option<&Subfolder>,
+        limit: usize,
+    ) -> Result<Vec<Subfolder>, Error> {
+        self.conn
+            .prepare_cached(SUBFOLDERS)
+            .and_then(|mut statement| {
+                statement
+                    .query_map(
+                        (
+                            self.drive.0,
+                            folder,
+                            after.map(|after| &after.name),
+                            after.map(|after| &after.id),
+                            i64::try_from(limit).unwrap_or(i64::MAX),
+                        ),
+                        |row| {
+                            Ok(Subfolder {
+                                id: row.get(0)?,
+                                name: row.get(1)?,
+                                has_subfolders: row.get(2)?,
+                            })
+                        },
+                    )?
+                    .collect()
+            })
+            .map_err(|error| self.fail(error))
     }
 
     /// What the user is told about something the [`Outline`](crate::Outline) holds back.
@@ -878,6 +1024,30 @@ mod tests {
             (
                 crate::outline::HOLDERS,
                 "SEARCH remote_item USING COVERING INDEX remote_item_children (drive_key=?)"
+                    .to_owned(),
+            ),
+            (
+                QUESTIONS,
+                "SEARCH remote_item USING INDEX remote_item_unanswered (drive_key=? AND item_id>?)"
+                    .to_owned(),
+            ),
+            // Without the index: the whole base for each item of a listing.
+            (
+                crate::delta::RESPELL[2],
+                "SEARCH base_item USING PRIMARY KEY (root_key=? AND item_id=?)".to_owned(),
+            ),
+            (
+                crate::delta::RESPELL[3],
+                "SEARCH base_item USING INDEX base_item_children (root_key=? AND parent_id=?)"
+                    .to_owned(),
+            ),
+            (
+                crate::base::IN_ITSELF,
+                "SEARCH item USING PRIMARY KEY (root_key=? AND item_id=?)".to_owned(),
+            ),
+            (
+                crate::base::MOVE_CHILDREN,
+                "SEARCH base_item USING INDEX base_item_children (root_key=? AND parent_id=?)"
                     .to_owned(),
             ),
         ] {

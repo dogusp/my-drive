@@ -7,9 +7,9 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
-pub use crate::steps::{Crashed, Stop, never_stopped, stop_after};
+pub use crate::steps::{Crashed, Renames, Stop, never_stopped, rename_as, stop_after};
 use crate::{
-    AccountKey, Certainty, Contents, Cursor, DeltaItem, DeltaLink, DeltaPage, DriveId, DriveKey,
+    AccountKey, Answer, Contents, Cursor, DeltaItem, DeltaLink, DeltaPage, DriveId, DriveKey,
     Error, Failure, Fate, HashKind, HeldReason, ItemId, ItemKind, ItemState, Lookup, Outline,
     PageLink, Position, Recovery, Relisting, RemoteEntry, RemoteItem, ResyncKind, Store, Tombstone,
     Tree, UnusableItem, UnusableReason,
@@ -99,6 +99,14 @@ pub fn check_tree(tree: &Tree<'_>) {
     let by_id: HashMap<&ItemId, &RemoteItem> = items.iter().map(|item| (&item.id, item)).collect();
     #[allow(clippy::unwrap_used, reason = "a check for fuzzing and tests")]
     let outline = tree.outline().unwrap();
+    // An id is written one way everywhere.
+    for (item, parent) in items.iter().filter_map(|item| {
+        let parent = by_id.get(item.parent.as_ref()?)?;
+        Some((item, parent))
+    }) {
+        let written = item.parent.as_ref().map(ItemId::as_str);
+        assert_eq!(written, Some(parent.id.as_str()), "{}", item.id);
+    }
     let with_path = check_paths(tree, &items);
     check_held_back(&outline, &items, &by_id, &with_path);
     check_totals(tree, &outline, &items, &by_id, &with_path);
@@ -274,15 +282,7 @@ fn check_fates(
     // Everything above an item that may still be there, by a walk that also goes through what is
     // gone.
     let mut may_hold: HashSet<&ItemId> = HashSet::new();
-    let certain = |state: ItemState| {
-        matches!(
-            state,
-            ItemState::Deleted
-                | ItemState::WentWithFolder(Certainty::Confirmed)
-                | ItemState::Missing(Certainty::Confirmed)
-        )
-    };
-    for item in items.iter().filter(|item| !certain(item.state)) {
+    for item in items.iter().filter(|item| item.state != ItemState::Deleted) {
         let mut met = HashSet::new();
         let mut current = item.parent.as_ref();
         while let Some(parent) = current.and_then(|id| by_id.get(id)) {
@@ -294,19 +294,61 @@ fn check_fates(
         }
     }
     tree.settled(|settled| {
+        let mut questions = settled.questions(None, usize::MAX)?.into_iter();
         for item in items {
             let expected = if with_path.contains(&item.id) {
                 Fate::Present(item.clone())
-            } else if certain(item.state) && !may_hold.contains(&item.id) {
+            } else if item.kind == Some(ItemKind::Root) || was_root(settled, &item.id) {
+                Fate::Wait(item.clone())
+            } else if matches!(item.state, ItemState::WentWithFolder | ItemState::Missing) {
+                let question = questions.next().unwrap();
+                assert_eq!(question.item(), item);
+                Fate::Ask(question)
+            } else if item.state == ItemState::Deleted && out_of_date(settled, &item.id) {
+                let fate = settled.fate(&item.id)?;
+                assert!(matches!(&fate, Fate::Ask(question) if question.item() == item));
+                // Listed only when something hangs on it.
+                if may_hold.contains(&item.id) {
+                    assert_eq!(Fate::Ask(questions.next().unwrap()), fate);
+                }
+                fate
+            } else if item.state == ItemState::Deleted && !may_hold.contains(&item.id) {
                 Fate::Gone(item.clone())
             } else {
                 Fate::Wait(item.clone())
             };
             assert_eq!(settled.fate(&item.id)?, expected);
         }
+        assert_eq!(questions.next(), None);
         Ok(())
     })
     .unwrap();
+}
+
+/// Whether what the provider last said of the item is out of date
+/// (`drive.doubted_before`).
+#[allow(clippy::unwrap_used, reason = "a check for fuzzing and tests")]
+fn out_of_date(tree: &Tree<'_>, id: &ItemId) -> bool {
+    tree.conn
+        .query_row(
+            "SELECT seen_generation < doubted_before FROM remote_item JOIN drive USING (drive_key) \
+             WHERE drive_key = ?1 AND item_id = ?2",
+            (tree.drive.0, id),
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// Whether the item was ever listed as the drive's root.
+#[allow(clippy::unwrap_used, reason = "a check for fuzzing and tests")]
+fn was_root(tree: &Tree<'_>, id: &ItemId) -> bool {
+    tree.conn
+        .query_row(
+            "SELECT was_root FROM remote_item WHERE drive_key = ?1 AND item_id = ?2",
+            (tree.drive.0, id),
+            |row| row.get(0),
+        )
+        .unwrap()
 }
 
 /// Whether two totals of sizes are the same as far as they are exact (up to 2^53 bytes).
@@ -369,6 +411,9 @@ fn id(index: u8) -> ItemId {
     #[allow(clippy::unwrap_used, reason = "the ids are valid")]
     if usize::from(index) % IDS == 0 {
         ItemId::new("root").unwrap()
+    } else if index >= 200 {
+        // The same item, as Graph may write it too.
+        ItemId::new(&format!("ITEM{}", usize::from(index) % IDS)).unwrap()
     } else {
         ItemId::new(&format!("item{}", usize::from(index) % IDS)).unwrap()
     }
@@ -433,7 +478,8 @@ pub fn delta_sequence(bytes: &[u8]) {
                     id: id(id_index),
                     parent: (shape % 2 == 0).then(|| id(parent_index)),
                     name: (shape % 3 == 0).then(|| name.to_owned()),
-                    kind: None,
+                    // A facet of its own, now and then.
+                    kind: (shape % 5 == 0).then_some(ItemKind::Folder),
                 }));
                 continue;
             }
@@ -478,6 +524,19 @@ pub fn delta_sequence(bytes: &[u8]) {
                 assert!(matches!(store.clear_resync(drive), Err(Error::Enumerating)));
                 assert!(store.tree(drive).status().unwrap().resync.is_some());
             }
+            _ if shape % 4 == 3 => {
+                let answer = match shape / 4 % 3 {
+                    0 => Answer::NotFound,
+                    1 => Answer::Item(items.pop().unwrap_or(DeltaItem::Deleted(Tombstone {
+                        id: id(id_index),
+                        parent: None,
+                        name: None,
+                        kind: None,
+                    }))),
+                    _ => Answer::Item(present(1, id_index, parent_index, name, size % 7, size)),
+                };
+                answer_first(&mut store, drive, &id(id_index), &answer);
+            }
             _ => {
                 // Exclusions: refused unless every id is a present folder, or excluded already.
                 let wanted = [id(id_index), id(parent_index)];
@@ -493,6 +552,39 @@ pub fn delta_sequence(bytes: &[u8]) {
     }
     store.check_integrity().unwrap();
     DATABASE.set(Some(store));
+}
+
+/// Answers the first question at or after `from`, if there is one; checks that the item is what
+/// the answer says, or a question still.
+#[allow(clippy::unwrap_used, reason = "a check for fuzzing and tests")]
+fn answer_first(store: &mut Store, drive: DriveKey, from: &ItemId, answer: &Answer) {
+    let first = store.tree(drive).settled(|tree| {
+        let questions = tree.questions(None, usize::MAX)?;
+        Ok(questions.into_iter().find(|question| question.id() >= from))
+    });
+    let question = match first {
+        Err(Error::NotSettled) | Ok(None) => return,
+        first => first.unwrap().unwrap(),
+    };
+    let before = all_items(&store.tree(drive));
+    let given = [(question.clone(), answer.clone())];
+    let answered = store.record_answers(drive, &given).unwrap();
+    let after = store.tree(drive).item(question.id()).unwrap().unwrap();
+    assert_eq!(answered.outdated, 0);
+    assert_eq!(after.state == ItemState::Deleted, answered.deleted == 1);
+    assert_eq!(after.state == ItemState::Present, answered.present == 1);
+    let relisting = answered.relisting != Relisting::No;
+    assert!(!relisting || answered.present == 1);
+    let status = store.tree(drive).status().unwrap();
+    assert_eq!(status.settled(), !relisting);
+    assert_eq!(status.revision, answered.revision);
+    if !answered.refused.is_empty() {
+        assert_eq!(all_items(&store.tree(drive)), before);
+    } else if !relisting {
+        // Answered once, it is no question any more.
+        let again = store.record_answers(drive, &given).unwrap();
+        assert_eq!((again.outdated, again.revision), (1, answered.revision));
+    }
 }
 
 /// The drive's change feed failed: checks that the way out is a cursor of its own, that nothing

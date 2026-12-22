@@ -21,7 +21,7 @@ use std::{
 use common::*;
 use my_drive_state::{
     AccountKey, DatabaseId, Error, MAX_SET_ASIDE, OpenEvent, Origin, Store,
-    fuzzing::{Crashed, Stop, check_tree, never_stopped, stop_after},
+    fuzzing::{Crashed, Renames, Stop, check_tree, never_stopped, rename_as, stop_after},
 };
 
 fn mode(path: &Path) -> u32 {
@@ -218,8 +218,9 @@ fn a_log_without_its_database_is_kept_aside_not_replayed() {
     let dir = tempfile::tempdir().unwrap();
     let wal = PathBuf::from(format!("{}-wal", database(dir.path()).display()));
     fs::write(&wal, b"the log of a database that is gone").unwrap();
+    // The log says that there was a database.
     let opened = Store::open(dir.path(), &account(), None).unwrap();
-    assert_eq!(opened.event, OpenEvent::Created);
+    assert_eq!(opened.event, OpenEvent::Lost);
     opened.store.close().unwrap();
     let kept: Vec<String> = names(dir.path())
         .into_iter()
@@ -231,6 +232,34 @@ fn a_log_without_its_database_is_kept_aside_not_replayed() {
         fs::read(dir.path().join(&kept[0])).unwrap(),
         b"the log of a database that is gone"
     );
+}
+
+/// A log without its database tells of a loss whenever a crash or a full disk stops the opening
+/// that finds it, also once the log is out of the way.
+#[test]
+fn a_loss_known_only_from_the_log_is_never_silent() {
+    with_every_rename(|renames| {
+        for how in [Stop::Crash, Stop::DiskFull] {
+            let mut steps = 0;
+            loop {
+                let dir = tempfile::tempdir().unwrap();
+                let wal = format!("{}-wal", database(dir.path()).display());
+                fs::write(&wal, b"the log").unwrap();
+                let ended = stopped(steps, how, || Store::open(dir.path(), &account(), None));
+                if matches!(ended, Ended::Whole) {
+                    break;
+                }
+                let opened = Store::open(dir.path(), &account(), None).unwrap();
+                assert_eq!(
+                    opened.store.info().origin,
+                    Origin::Lost,
+                    "{renames:?} {how:?} at {steps}"
+                );
+                steps += 1;
+            }
+            assert!(steps >= 6, "only {steps} steps");
+        }
+    });
 }
 
 #[test]
@@ -384,6 +413,16 @@ fn a_locked_database_is_an_error_and_changes_nothing() {
     );
 }
 
+/// Runs `test` with each way of renaming without replacing a file, down to that of a file system
+/// that has neither the flag for it nor hard links.
+fn with_every_rename(test: impl Fn(Renames)) {
+    for renames in [Renames::Checked, Renames::Linked, Renames::Looked] {
+        rename_as(renames);
+        test(renames);
+    }
+    rename_as(Renames::Checked);
+}
+
 /// How a piece of work ended that was to be stopped at one of its steps.
 #[derive(Debug)]
 enum Ended<T> {
@@ -436,6 +475,10 @@ fn copies(dir: &Path) -> Vec<String> {
 /// the loss is never silent: the old file is there, whole, and an open says it was replaced.
 #[test]
 fn a_replacement_stopped_anywhere_is_still_reported() {
+    with_every_rename(replacement_stopped_anywhere);
+}
+
+fn replacement_stopped_anywhere(renames: Renames) {
     for with_log in [false, true] {
         for how in [Stop::Crash, Stop::DiskFull] {
             let mut steps = 0;
@@ -451,7 +494,7 @@ fn a_replacement_stopped_anywhere_is_still_reported() {
                         "{steps}: {result:?}"
                     ),
                 }
-                let context = format!("{how:?} at {steps}: {:?}", names(dir.path()));
+                let context = format!("{renames:?} {how:?} at {steps}: {:?}", names(dir.path()));
                 // Opened again: the replacement is reported now, or the new database, already in
                 // place, says so for as long as it lives.
                 let opened = Store::open(dir.path(), &account(), None).unwrap();
@@ -471,7 +514,12 @@ fn a_replacement_stopped_anywhere_is_still_reported() {
                 if with_log {
                     assert_eq!(kept("-wal"), b"its log", "{context}");
                 }
-                assert!(!names(dir.path()).iter().any(|name| name.contains(".new")));
+                assert!(
+                    !names(dir.path())
+                        .iter()
+                        .any(|name| name.contains(".new") || name.contains(".orphaned-")),
+                    "{context}"
+                );
                 steps += 1;
             }
             assert!(steps >= 8, "only {steps} steps");
@@ -519,6 +567,10 @@ fn a_caller_that_knew_the_database_always_learns_it_is_another() {
 /// The first database of an account, stopped anywhere: nothing was lost, and nothing says so.
 #[test]
 fn a_creation_stopped_anywhere_is_done_again() {
+    with_every_rename(creation_stopped_anywhere);
+}
+
+fn creation_stopped_anywhere(renames: Renames) {
     for how in [Stop::Crash, Stop::DiskFull] {
         let mut steps = 0;
         loop {
@@ -531,7 +583,13 @@ fn a_creation_stopped_anywhere_is_done_again() {
             assert_eq!(
                 opened.store.info().origin,
                 Origin::New,
-                "{how:?} at {steps}"
+                "{renames:?} {how:?} at {steps}"
+            );
+            // Opened again from here on without anything else to do.
+            drop(opened);
+            assert_eq!(
+                names(dir.path()),
+                [format!("{ACCOUNT}.lock"), format!("{ACCOUNT}.sqlite3")]
             );
             steps += 1;
         }
@@ -539,21 +597,18 @@ fn a_creation_stopped_anywhere_is_done_again() {
     }
 }
 
+/// The copy of the database the user had stays, and the newest, also when the clock went back
+/// before all of them.
 #[test]
-fn only_the_newest_copies_are_kept() {
+fn a_few_copies_are_kept_whatever_the_clock_says() {
     let dir = tempfile::tempdir().unwrap();
-    // Older ones, one with a log, and a file that only looks like a copy.
-    for time in 1..=MAX_SET_ASIDE {
-        fs::write(
-            dir.path()
-                .join(format!("{ACCOUNT}.sqlite3.unreadable-{time}")),
-            b"old",
-        )
-        .unwrap();
+    // Made by a clock far ahead, one with a log, and a file that only looks like a copy.
+    let ahead = 40_000_000_000_u64;
+    let copy = |number: usize| format!("{ACCOUNT}.sqlite3.unreadable-{ahead}-{number}");
+    for number in 1..=MAX_SET_ASIDE {
+        fs::write(dir.path().join(copy(number)), b"old").unwrap();
     }
-    let log = dir
-        .path()
-        .join(format!("{ACCOUNT}.sqlite3.unreadable-1-wal"));
+    let log = dir.path().join(format!("{}-wal", copy(2)));
     fs::write(&log, b"old").unwrap();
     let mine = dir
         .path()
@@ -564,7 +619,44 @@ fn only_the_newest_copies_are_kept() {
     let left = copies(dir.path());
     assert_eq!(left.len(), MAX_SET_ASIDE + 1, "{left:?}");
     assert!(newest.exists() && mine.exists() && !log.exists());
-    assert!(!left.contains(&format!("{ACCOUNT}.sqlite3.unreadable-1")));
+    assert_eq!(newest, dir.path().join(copy(MAX_SET_ASIDE + 1)));
+    assert!(left.contains(&copy(1)) && !left.contains(&copy(2)));
+}
+
+/// A database that can be read far enough to show the user's choices is kept rather than empty
+/// ones made after it.
+#[test]
+fn a_copy_that_shows_the_users_choices_outlives_empty_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    // Opened again and again, and found damaged each time: the second had an exclusion.
+    let mut chosen = None;
+    for round in 0..MAX_SET_ASIDE + 3 {
+        let (mut store, drive) = store_in(dir.path());
+        if round == 1 {
+            let items = vec![root(), folder("docs", "root", "Documents")];
+            apply(&mut store, drive, &last(items, "d1"));
+            store.set_exclusions(drive, &[id("docs")]).unwrap();
+        }
+        store.close().unwrap();
+        // A row that points at nothing: readable, and wrong.
+        let conn = rusqlite::Connection::open(database(dir.path())).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA journal_mode = DELETE;")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO base_item (root_key, item_id, parent_id, name, kind, local_fs_id, \
+             local_inode, local_size, local_mtime_sec, local_mtime_nsec) \
+             VALUES (7, 'a', 'b', 'c', 'file', x'0000000000000000', 1, 1, 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.close().unwrap();
+        let aside = expect_replaced(dir.path());
+        if round == 1 {
+            chosen = Some(aside);
+        }
+    }
+    assert_eq!(copies(dir.path()).len(), MAX_SET_ASIDE);
+    assert!(chosen.unwrap().exists());
 }
 
 #[test]
@@ -624,6 +716,148 @@ fn deleting_an_account_removes_every_file_of_it() {
     let dir = tempfile::tempdir().unwrap();
     Store::delete(dir.path(), &account()).unwrap();
     assert_eq!(names(dir.path()), Vec::<String>::new());
+}
+
+/// The file under the account's name is looked into before it is deleted: another account's, or
+/// another program's, stays, with everything beside it. One that cannot be read goes.
+#[test]
+fn deleting_an_account_looks_whose_the_database_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = AccountKey::new(OTHER_ACCOUNT).unwrap();
+    let opened = Store::open(dir.path(), &other, None).unwrap();
+    opened.store.close().unwrap();
+    let theirs = dir.path().join(format!("{OTHER_ACCOUNT}.sqlite3"));
+    fs::rename(&theirs, database(dir.path())).unwrap();
+    fs::write(dir.path().join(format!("{ACCOUNT}.sqlite3-wal")), b"log").unwrap();
+    let before = fs::read(database(dir.path())).unwrap();
+    let there = || -> Vec<String> {
+        let mut names = names(dir.path());
+        names.retain(|name| !name.contains(".lock"));
+        names
+    };
+    let left = there();
+    assert!(matches!(
+        Store::delete(dir.path(), &account()),
+        Err(Error::OtherAccount { .. })
+    ));
+    assert_eq!(there(), left);
+    assert_eq!(fs::read(database(dir.path())).unwrap(), before);
+
+    for mark in ["application_id = 42", "user_version = 3"] {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = rusqlite::Connection::open(database(dir.path())).unwrap();
+        conn.execute_batch(&format!("PRAGMA {mark}; CREATE TABLE theirs (x);"))
+            .unwrap();
+        conn.close().unwrap();
+        assert!(matches!(
+            Store::delete(dir.path(), &account()),
+            Err(Error::Foreign { .. })
+        ));
+        assert!(database(dir.path()).exists());
+    }
+
+    // Garbage, nothing, a newer version's, and one that has lost its record.
+    for damage in 0..4 {
+        let dir = tempfile::tempdir().unwrap();
+        filled(dir.path());
+        let sql = |sql: &str| {
+            let conn = rusqlite::Connection::open(database(dir.path())).unwrap();
+            conn.execute_batch(sql).unwrap();
+            conn.close().unwrap();
+        };
+        match damage {
+            0 => fs::write(database(dir.path()), b"no database").unwrap(),
+            1 => fs::write(database(dir.path()), b"").unwrap(),
+            2 => sql("PRAGMA user_version = 99"),
+            _ => sql("DROP TABLE store"),
+        }
+        Store::delete(dir.path(), &account()).unwrap();
+        assert_eq!(names(dir.path()), Vec::<String>::new(), "{damage}");
+    }
+}
+
+/// The whole life of a database on a real file system that is not the test machine's own: set
+/// `MY_DRIVE_STATE_FOLDER` to an empty folder on it (a mount in a namespace
+/// of its own, never in the user's session).
+#[test]
+#[ignore = "needs MY_DRIVE_STATE_FOLDER, a folder on the file system to try"]
+fn a_database_lives_on_the_file_system_given() {
+    let base = PathBuf::from(std::env::var_os("MY_DRIVE_STATE_FOLDER").unwrap());
+    let folder = base.join("state");
+    let opened = Store::open(&folder, &account(), None).unwrap();
+    assert_eq!(opened.event, OpenEvent::Created);
+    opened.store.close().unwrap();
+    filled(&folder);
+    let (mut store, drive) = store_in(&folder);
+    let reader = store.reader().unwrap();
+    assert!(matches!(
+        Store::open(&folder, &account(), None),
+        Err(Error::InUse { .. })
+    ));
+    apply(&mut store, drive, &last(vec![deleted("f1")], "d2"));
+    assert_eq!(summary(&reader.tree(drive)).files, 299);
+    drop(reader);
+    store.close().unwrap();
+    // Set aside, stopped at every step.
+    for how in [Stop::Crash, Stop::DiskFull] {
+        let mut steps = 0;
+        loop {
+            let folder = base.join(format!("{how:?}-{steps}"));
+            unreadable(&folder, true);
+            let whole = matches!(
+                stopped(steps, how, || Store::open(&folder, &account(), None)),
+                Ended::Whole
+            );
+            let opened = Store::open(&folder, &account(), None).unwrap();
+            let Origin::ReplacedUnreadable { set_aside_as } = &opened.store.info().origin else {
+                panic!("{how:?} at {steps}: {:?}", names(&folder));
+            };
+            assert_eq!(
+                fs::read(folder.join(set_aside_as)).unwrap(),
+                b"no database, but once the user's choices"
+            );
+            drop(opened);
+            if whole {
+                break;
+            }
+            steps += 1;
+        }
+        assert!(steps >= 8, "only {steps} steps");
+    }
+    Store::delete(&folder, &account()).unwrap();
+    assert_eq!(names(&folder), Vec::<String>::new());
+}
+
+/// A value that SQLite could store and this crate refuses to read is found at open, where it has
+/// the file set aside; it would fail the same way at every use otherwise.
+#[test]
+fn a_value_that_cannot_be_read_back_is_damage_at_open() {
+    for sql in [
+        "UPDATE remote_item SET item_id = 'a b' WHERE item_id = 'f1'",
+        "UPDATE remote_item SET item_id = 'a' || char(0) || 'b' WHERE item_id = 'f1'",
+        "UPDATE remote_item SET parent_id = '' WHERE item_id = 'f1'",
+        "UPDATE remote_item SET kind = 'castle' WHERE item_id = 'f1'",
+        "UPDATE remote_item SET size = -1 WHERE item_id = 'f1'",
+        "UPDATE remote_item SET name = CAST(x'ff41' AS TEXT) WHERE item_id = 'f1'",
+        "UPDATE drive SET delta_link = 'with a space'",
+        "UPDATE drive SET drive_id = ''",
+        "UPDATE store SET database_id = replace(database_id, substr(database_id, 1, 1), 'X')",
+        "INSERT INTO excluded_folder SELECT drive_key, char(233) FROM drive",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        filled(dir.path());
+        let conn = rusqlite::Connection::open(database(dir.path())).unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints = ON")
+            .unwrap();
+        assert!(conn.execute(sql, []).unwrap() > 0, "{sql}");
+        conn.close().unwrap();
+        let opened = Store::open(dir.path(), &account(), None).unwrap();
+        assert!(
+            matches!(opened.event, OpenEvent::Replaced { .. }),
+            "{sql}: {:?}",
+            opened.event
+        );
+    }
 }
 
 /// `~/.local/state` may be a link to another disk; the state folder and the database may not.

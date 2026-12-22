@@ -35,6 +35,12 @@ proptest.workspace = true
 # The corruption tests write databases this crate refuses (a newer schema, another program's).
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 tempfile.workspace = true
+# `Graph::item` against a fake Microsoft server, for `tests/onedrive_answers.rs`
+# (`OAuthClient::for_tests`: a debug-only feature, never in a program). The crate itself knows no
+# provider.
+my-drive-onedrive = { workspace = true, features = ["test-endpoints"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
+wiremock = "0.6.5"
 
 [lints]
 workspace = true

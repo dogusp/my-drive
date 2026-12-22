@@ -12,7 +12,7 @@ mod common;
 
 use common::*;
 use my_drive_state::{
-    Certainty, Contents, Cursor, DeltaItem, DeltaPage, DriveKey, Error, Failure, Fate, HeldBack,
+    Answer, Contents, Cursor, DeltaItem, DeltaPage, DriveKey, Error, Failure, Fate, HeldBack,
     HeldReason, ItemId, ItemKind, ItemState, Lookup, MAX_FAILURES, MAX_IDLE_PAGES, PageLink,
     Position, Recovery, Relisting, RemoteEntry, ResyncKind, Store, Tombstone, TreePhase,
     TreeSummary, UnusableItem, UnusableReason,
@@ -234,7 +234,7 @@ fn a_deletion_keeps_a_tombstone_and_a_restore_brings_the_item_back() {
     assert_eq!(tombstone.kind, Some(ItemKind::Folder));
     for below in ["taxes", "taxes-2024", "notes"] {
         let item = tree.item(&id(below)).unwrap().unwrap();
-        assert_eq!(item.state, WITH_FOLDER, "{below}");
+        assert_eq!(item.state, ItemState::WentWithFolder, "{below}");
         assert!(item.parent.is_some());
         assert_eq!(tree.path_of(&id(below)).unwrap(), None);
     }
@@ -399,7 +399,10 @@ fn what_was_moved_out_of_a_deleted_folder_keeps_its_contents_in_any_order() {
             tree.item(&id("taxes-2024")).unwrap().unwrap().state,
             ItemState::Present
         );
-        assert_eq!(tree.item(&id("notes")).unwrap().unwrap().state, WITH_FOLDER);
+        assert_eq!(
+            tree.item(&id("notes")).unwrap().unwrap().state,
+            ItemState::WentWithFolder
+        );
         assert_eq!(without_path(&tree), Vec::<ItemId>::new());
         check_tree(&tree);
     }
@@ -429,7 +432,10 @@ fn an_item_listed_below_a_deleted_folder_is_not_deleted_with_it() {
         assert_eq!(item.state, ItemState::Present, "{kept}");
         assert_eq!(tree.path_of(&id(kept)).unwrap(), None, "{kept}");
     }
-    assert_eq!(tree.item(&id("notes")).unwrap().unwrap().state, WITH_FOLDER);
+    assert_eq!(
+        tree.item(&id("notes")).unwrap().unwrap().state,
+        ItemState::WentWithFolder
+    );
     let mut unreachable = without_path(&tree);
     unreachable.sort();
     assert_eq!(unreachable, vec![id("taxes"), id("taxes-2024")]);
@@ -460,7 +466,7 @@ fn a_restart_does_not_count_what_the_abandoned_attempt_listed() {
     for below in ["taxes", "taxes-2024", "notes"] {
         assert_eq!(
             tree.item(&id(below)).unwrap().unwrap().state,
-            WITH_FOLDER,
+            ItemState::WentWithFolder,
             "{below}"
         );
     }
@@ -633,7 +639,7 @@ fn a_resync_marks_what_it_did_not_list_as_missing() {
     let tree = store.tree(drive);
     for gone in ["taxes", "taxes-2024", "a-jpg"] {
         let item = tree.item(&id(gone)).unwrap().unwrap();
-        assert_eq!(item.state, MISSING, "{gone}");
+        assert_eq!(item.state, ItemState::Missing, "{gone}");
         // It keeps what it was, for the engine to compare with its base.
         assert!(item.name.is_some());
     }
@@ -1219,7 +1225,7 @@ fn an_unusable_item_is_deleted_only_when_the_provider_says_so() {
     };
     assert_eq!(state(&store, "notes"), ItemState::Present);
     for gone in ["taxes", "taxes-2024"] {
-        assert_eq!(state(&store, gone), WITH_FOLDER, "{gone}");
+        assert_eq!(state(&store, gone), ItemState::WentWithFolder, "{gone}");
     }
     let tree = store.tree(drive);
     let outline = tree.outline().unwrap();
@@ -1242,7 +1248,7 @@ fn an_unusable_item_is_deleted_only_when_the_provider_says_so() {
     assert_eq!(state(&store, "a-jpg"), ItemState::Present);
     resync(&mut store, drive, ResyncKind::UploadDifferences).unwrap();
     apply(&mut store, drive, &last(vec![root()], "d7"));
-    assert_eq!(state(&store, "a-jpg"), MISSING);
+    assert_eq!(state(&store, "a-jpg"), ItemState::Missing);
     check_tree(&store.tree(drive));
 }
 
@@ -1378,10 +1384,16 @@ fn a_full_enumeration_takes_in_a_root_with_a_new_id() {
     for gone in ["root", "docs", "taxes", "taxes-2024", "photos"] {
         assert_eq!(
             tree.item(&id(gone)).unwrap().unwrap().state,
-            MISSING,
+            ItemState::Missing,
             "{gone}"
         );
     }
+    // Nobody asks about the old root: a proof that it is gone would be true, and would send the
+    // whole sync folder to the trash.
+    assert!(matches!(fate(&store, drive, "root"), Fate::Wait(_)));
+    assert!(matches!(fate(&store, drive, "docs"), Fate::Ask(_)));
+    let asked = tree.settled(|tree| tree.questions(None, 10)).unwrap();
+    assert!(asked.iter().all(|question| *question.id() != id("root")));
     // An item that kept its id is the same item.
     assert_eq!(
         tree.path_of(&id("notes")).unwrap(),
@@ -1646,76 +1658,683 @@ fn a_consistent_read_does_not_see_a_page_applied_meanwhile() {
     assert_eq!(tree.folder(&id("root")).unwrap().subfolders, []);
 }
 
-/// What a sequence did not say is no fact: what went with a folder, and what a full enumeration
-/// did not list, may be acted on only when one more sequence of changes ended without it.
+fn fate(store: &Store, drive: DriveKey, item: &str) -> Fate {
+    let tree = store.tree(drive);
+    tree.settled(|tree| tree.fate(&id(item))).unwrap()
+}
+
+/// What a sequence did not say is no fact, however many follow: what went with a folder, and what
+/// a full enumeration did not list, is gone only when the drive says so of the item itself.
 #[test]
-fn an_inferred_absence_waits_for_one_more_sequence() {
+fn an_absence_nobody_reported_is_a_question_until_the_drive_answers() {
     let dir = tempfile::tempdir().unwrap();
     let (mut store, drive) = store_in(dir.path());
     for page in first_enumeration() {
         apply(&mut store, drive, &page);
     }
-    let fate = |store: &Store, item: &str| {
-        store
-            .tree(drive)
-            .settled(|tree| tree.fate(&id(item)))
-            .unwrap()
-    };
     apply(&mut store, drive, &last(vec![deleted("docs")], "d2"));
-    // Not even the folder the provider did report: with it would go what is in it.
-    for wait in ["docs", "taxes", "taxes-2024", "notes"] {
-        assert!(matches!(fate(&store, wait), Fate::Wait(_)), "{wait}");
+    for round in 0..4 {
+        // Not even the folder the provider did report: with it would go what is in it.
+        assert!(matches!(fate(&store, drive, "docs"), Fate::Wait(_)));
+        for ask in ["taxes", "taxes-2024", "notes"] {
+            let fate = fate(&store, drive, ask);
+            assert!(
+                matches!(&fate, Fate::Ask(q) if *q.id() == id(ask)),
+                "{fate:?}"
+            );
+        }
+        // A sequence of changes says nothing of what did not change.
+        let token = format!("e{round}");
+        apply(&mut store, drive, &last(vec![], &token));
     }
-    // The next sequence lists one of them after all: it was moved out.
+    assert_eq!(fate(&store, drive, "never"), Fate::Unknown);
+    // One of them was moved out, and the provider had failed to say so.
+    let answered = answer(&mut store, drive, |item| match item {
+        "taxes-2024" => Answer::Item(file("taxes-2024", "root", "2024.pdf", 2000)),
+        _ => Answer::NotFound,
+    });
+    assert_eq!((answered.present, answered.deleted), (1, 2));
+    assert_eq!(answered.relisting, Relisting::No);
+    assert!(matches!(
+        fate(&store, drive, "taxes-2024"),
+        Fate::Present(_)
+    ));
+    for gone in ["docs", "taxes", "notes"] {
+        assert!(matches!(fate(&store, drive, gone), Fate::Gone(_)), "{gone}");
+    }
+    check_tree(&store.tree(drive));
+
+    // A full enumeration leaves out a file, by mistake, and sequence after sequence is empty.
+    resync(&mut store, drive, ResyncKind::ApplyDifferences).unwrap();
+    let listed = vec![
+        root(),
+        file("taxes-2024", "root", "2024.pdf", 2000),
+        folder("photos", "root", "Photos"),
+        file("a-jpg", "photos", "a.jpg", 500),
+    ];
+    let applied = apply(&mut store, drive, &last(listed, "d4"));
+    assert_eq!(applied.missing, 1);
+    for round in 0..3 {
+        let token = format!("f{round}");
+        apply(&mut store, drive, &last(vec![], &token));
+        assert!(matches!(fate(&store, drive, "readme"), Fate::Ask(_)));
+    }
+    let readme = file("readme", "root", "readme.md", 1);
+    answer(&mut store, drive, |_| Answer::Item(readme.clone()));
+    assert!(matches!(fate(&store, drive, "readme"), Fate::Present(_)));
+    check_tree(&store.tree(drive));
+}
+
+/// The scenario that made a confirmed absence out of a move: a folder is deleted, restored and
+/// listed alone, and what was in it is moved while the drive is listed in full.
+#[test]
+fn an_item_moved_while_the_drive_is_listed_is_never_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, drive) = store_in(dir.path());
+    for page in first_enumeration() {
+        apply(&mut store, drive, &page);
+    }
+    apply(&mut store, drive, &last(vec![deleted("photos")], "d2"));
+    let photos = folder("photos", "root", "Photos");
+    let back = apply(&mut store, drive, &last(vec![photos.clone()], "d3"));
+    assert_eq!(back.relisting, Relisting::Now);
+    // `a-jpg` is moved from a folder not listed yet to one that was listed already.
+    let mut listed = vec![root(), folder("docs", "root", "Documents")];
+    apply(&mut store, drive, &next(listed.clone(), "p1"));
+    listed = vec![
+        folder("taxes", "docs", "Taxes"),
+        file("taxes-2024", "taxes", "2024.pdf", 2000),
+        file("notes", "docs", "notes.txt", 10),
+        photos,
+        file("readme", "root", "readme.md", 1),
+    ];
+    apply(&mut store, drive, &last(listed, "d4"));
+    assert!(matches!(fate(&store, drive, "a-jpg"), Fate::Ask(_)));
+    // The change feed goes on from before the move, and lists it.
+    let moved = file("a-jpg", "docs", "a.jpg", 500);
+    apply(&mut store, drive, &last(vec![moved], "d5"));
+    assert!(matches!(fate(&store, drive, "a-jpg"), Fate::Present(_)));
+}
+
+/// A tombstone is the drive's word of its time. Once the change feed was given up and the drive
+/// listed in full, a restore in between shows only in that listing, and it can miss one.
+#[test]
+fn a_tombstone_from_before_a_full_enumeration_is_a_question() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, drive) = store_in(dir.path());
+    for page in first_enumeration() {
+        apply(&mut store, drive, &page);
+    }
+    apply(&mut store, drive, &last(vec![deleted("readme")], "d2"));
+    assert!(matches!(fate(&store, drive, "readme"), Fate::Gone(_)));
+    resync(&mut store, drive, ResyncKind::ApplyDifferences).unwrap();
+    for page in first_enumeration() {
+        let items = page.items.into_iter();
+        let items = items.filter(|item| *item.id() != id("readme")).collect();
+        apply(&mut store, drive, &DeltaPage { items, ..page });
+    }
+    let Fate::Ask(question) = fate(&store, drive, "readme") else {
+        panic!("not a question");
+    };
+    let answers = [(question, Answer::NotFound)];
+    let answered = store.record_answers(drive, &answers).unwrap();
+    assert_eq!(answered.deleted, 1);
+    assert!(matches!(fate(&store, drive, "readme"), Fate::Gone(_)));
+    // It stays gone through sequences of changes.
+    apply(&mut store, drive, &last(vec![], "d9"));
+    assert!(matches!(fate(&store, drive, "readme"), Fate::Gone(_)));
+    check_tree(&store.tree(drive));
+}
+
+/// The drive proved that a file is gone, which was in a folder nobody here ever saw: moved there,
+/// and the folder deleted. Restored, it looks like any new folder, and the file may be in it. So
+/// a new folder puts older proofs in doubt, and anything else does not.
+#[test]
+fn a_new_folder_puts_earlier_deletions_in_doubt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, drive) = store_in(dir.path());
+    for page in first_enumeration() {
+        apply(&mut store, drive, &page);
+    }
+    apply(&mut store, drive, &last(vec![deleted("readme")], "d2"));
+    // Another file, a change to a folder that is known, and nothing at all.
+    let pages = [
+        vec![file("new-file", "root", "new.txt", 1)],
+        vec![folder("docs", "root", "Papers")],
+        vec![],
+    ];
+    for (number, items) in pages.into_iter().enumerate() {
+        apply(&mut store, drive, &last(items, &format!("e{number}")));
+        assert!(matches!(fate(&store, drive, "readme"), Fate::Gone(_)));
+    }
+    // Known only from an attempt that was abandoned, the folder is new all the same.
+    let page = next(vec![folder("restored", "root", "Restored")], "n1");
+    apply(&mut store, drive, &page);
+    abandon(&mut store, drive).unwrap();
+    let items = vec![folder("restored", "root", "Restored"), deleted("new-file")];
+    let applied = apply(&mut store, drive, &last(items, "d4"));
+    assert_eq!(applied.relisting, Relisting::No);
+    // What the same sequence reports is as new as the folder.
+    assert!(matches!(fate(&store, drive, "new-file"), Fate::Gone(_)));
+    let Fate::Ask(question) = fate(&store, drive, "readme") else {
+        panic!("not a question");
+    };
+    let item = file("readme", "restored", "readme.txt", 5);
+    let answered = store
+        .record_answers(drive, &[(question, Answer::Item(item))])
+        .unwrap();
+    assert_eq!(answered.present, 1);
+    assert!(matches!(fate(&store, drive, "readme"), Fate::Present(_)));
+    check_tree(&store.tree(drive));
+}
+
+/// The drive says that a file is not there. Before that is recorded, a folder nobody knew, or one
+/// that was restored, is listed, and the file may be in it. The answer is older than the listing,
+/// so it is not used, whichever it is, and the file is asked about again.
+#[test]
+fn an_answer_from_before_a_later_listing_is_not_used() {
+    for answer in [
+        Answer::NotFound,
+        Answer::Item(file("readme", "docs", "readme.txt", 5)),
+    ] {
+        for listed in [
+            vec![folder("restored", "root", "Restored")],
+            vec![file("another", "root", "another.txt", 1)],
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut store, drive) = store_in(dir.path());
+            for page in first_enumeration() {
+                apply(&mut store, drive, &page);
+            }
+            resync(&mut store, drive, ResyncKind::ApplyDifferences).unwrap();
+            for page in first_enumeration() {
+                let items = page.items.into_iter();
+                let items = items.filter(|item| *item.id() != id("readme")).collect();
+                apply(&mut store, drive, &DeltaPage { items, ..page });
+            }
+            let Fate::Ask(question) = fate(&store, drive, "readme") else {
+                panic!("not a question");
+            };
+            let late = [(question.clone(), answer.clone())];
+            // Sequences that list nothing, and attempts that are given up, change nothing.
+            apply(&mut store, drive, &last(vec![], "e1"));
+            assert_eq!(fate(&store, drive, "readme"), Fate::Ask(question.clone()));
+            // While a sequence runs nothing is taken in, and after it this answer is too old.
+            apply(&mut store, drive, &next(listed.clone(), "n1"));
+            assert!(matches!(
+                store.record_answers(drive, &late),
+                Err(Error::NotSettled)
+            ));
+            apply(&mut store, drive, &last(vec![], "d2"));
+            let answered = store.record_answers(drive, &late).unwrap();
+            assert_eq!(
+                (answered.outdated, answered.deleted, answered.present),
+                (1, 0, 0)
+            );
+            let Fate::Ask(again) = fate(&store, drive, "readme") else {
+                panic!("{:?}", fate(&store, drive, "readme"));
+            };
+            assert_ne!(again, question);
+            // Asked again, the answer counts, and an empty sequence in between does not matter.
+            apply(&mut store, drive, &last(vec![], "e2"));
+            let answered = store
+                .record_answers(drive, &[(again, answer.clone())])
+                .unwrap();
+            assert_eq!(answered.outdated, 0);
+            check_tree(&store.tree(drive));
+        }
+    }
+}
+
+/// A file that is there after all, in a folder nobody listed: the drive is listed in full because
+/// of it, once, instead of the file waiting for ever.
+#[test]
+fn an_item_in_a_folder_nobody_listed_has_the_drive_listed_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, drive) = store_in(dir.path());
+    for page in first_enumeration() {
+        apply(&mut store, drive, &page);
+    }
+    for (round, relisting) in [Relisting::Now, Relisting::No].into_iter().enumerate() {
+        if round == 0 {
+            resync(&mut store, drive, ResyncKind::ApplyDifferences).unwrap();
+        }
+        for page in first_enumeration() {
+            let items = page.items.into_iter();
+            let items = items.filter(|item| *item.id() != id("readme")).collect();
+            apply(&mut store, drive, &DeltaPage { items, ..page });
+        }
+        let answered = answer(&mut store, drive, |_| {
+            Answer::Item(file("readme", "hidden", "readme.txt", 5))
+        });
+        assert_eq!((answered.present, answered.relisting), (1, relisting));
+        check_tree(&store.tree(drive));
+    }
+    assert!(matches!(fate(&store, drive, "readme"), Fate::Wait(_)));
+}
+
+/// A drive whose root got another id reports the old one deleted, as a folder; or lists it as
+/// something unusable first. It is still no folder to put in the trash.
+#[test]
+fn a_replaced_root_stays_one_whatever_it_is_called_later() {
+    for called in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, drive) = store_in(dir.path());
+        for page in first_enumeration() {
+            apply(&mut store, drive, &page);
+        }
+        resync(&mut store, drive, ResyncKind::UploadDifferences).unwrap();
+        apply(
+            &mut store,
+            drive,
+            &last(vec![root_with_id("new-root")], "r1"),
+        );
+        // It may be a folder that came back, so the drive is listed once more, without it.
+        let back = |store: &mut Store, item| {
+            let applied = apply(store, drive, &last(vec![item], "d2"));
+            assert_eq!(applied.relisting, Relisting::Now);
+            apply(store, drive, &last(vec![root_with_id("new-root")], "r2"));
+        };
+        let gone = DeltaItem::Deleted(Tombstone {
+            id: id("root"),
+            parent: None,
+            name: Some("root".to_owned()),
+            kind: Some(ItemKind::Folder),
+        });
+        match called {
+            0 => {}
+            1 => {
+                let unusable = DeltaItem::Unusable(UnusableItem {
+                    id: id("root"),
+                    reason: UnusableReason::NoParent,
+                    name: None,
+                    parent: None,
+                });
+                back(&mut store, unusable);
+            }
+            _ => {
+                let inside = folder("root", "new-root", "Old");
+                back(&mut store, inside);
+            }
+        }
+        let asked = |store: &Store| {
+            store
+                .tree(drive)
+                .settled(|tree| tree.questions(None, 100))
+                .unwrap()
+                .iter()
+                .any(|question| question.id() == &id("root"))
+        };
+        assert!(
+            matches!(fate(&store, drive, "root"), Fate::Wait(_)),
+            "{called}"
+        );
+        assert!(!asked(&store), "{called}");
+        apply(&mut store, drive, &last(vec![gone], "d3"));
+        assert!(
+            matches!(fate(&store, drive, "root"), Fate::Wait(_)),
+            "{called}"
+        );
+        answer(&mut store, drive, |_| Answer::NotFound);
+        assert!(matches!(fate(&store, drive, "root"), Fate::Wait(_)));
+        check_tree(&store.tree(drive));
+    }
+}
+
+/// Graph writes a personal drive's ids in either case. Each is one item, and its id is written
+/// in one way everywhere, also where a child came before its folder.
+#[test]
+fn an_id_in_other_letters_is_the_same_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, drive) = store_in(dir.path());
     apply(
         &mut store,
         drive,
         &last(
             vec![
-                file("taxes-2024", "root", "2024.pdf", 2000),
-                deleted("docs"),
+                file("notes", "DOCS", "notes.txt", 10),
+                folder("docs", "ROOT", "Documents"),
+                root(),
             ],
-            "d3",
+            "d1",
         ),
     );
-    assert!(matches!(fate(&store, "taxes-2024"), Fate::Present(_)));
-    for gone in ["docs", "taxes", "notes"] {
-        assert!(matches!(fate(&store, gone), Fate::Gone(_)), "{gone}");
-    }
+    let before = all_items(&store.tree(drive));
+    assert_eq!(before.len(), 3);
     assert_eq!(
-        store.tree(drive).item(&id("notes")).unwrap().unwrap().state,
-        ItemState::WentWithFolder(Certainty::Confirmed)
+        store.tree(drive).path_of(&id("NOTES")).unwrap(),
+        Some(path(&["Documents", "notes.txt"]))
     );
-    assert_eq!(fate(&store, "never"), Fate::Unknown);
-
-    // A full enumeration leaves out a folder and what is in it, by mistake.
-    resync(&mut store, drive, ResyncKind::ApplyDifferences).unwrap();
-    let applied = apply(
+    store.set_exclusions(drive, &[id("DOCS")]).unwrap();
+    assert_eq!(summary(&store.tree(drive)).kept_files, 0);
+    // A change to it, in other letters again, is a change to it.
+    apply(
         &mut store,
         drive,
-        &last(
-            vec![root(), file("taxes-2024", "root", "2024.pdf", 2000)],
-            "d4",
-        ),
+        &last(vec![file("NOTES", "Docs", "notes.txt", 11)], "d2"),
     );
-    assert_eq!(applied.missing, 3);
-    for wait in ["photos", "a-jpg", "readme"] {
-        assert!(matches!(fate(&store, wait), Fate::Wait(_)), "{wait}");
-    }
-    // A sequence that does not end confirms nothing, and nothing is read as settled in it.
-    apply(&mut store, drive, &next(vec![], "p"));
+    let after = all_items(&store.tree(drive));
+    assert_eq!(after.len(), 3);
+    let written: Vec<_> = after
+        .iter()
+        .map(|item| (item.id.as_str(), item.parent.as_ref().map(ItemId::as_str)))
+        .collect();
+    assert_eq!(
+        written,
+        [
+            ("docs", Some("root")),
+            ("notes", Some("docs")),
+            ("root", None)
+        ]
+    );
+    // Its own parent, only written otherwise.
+    let cursor_now = cursor(&store, drive);
     assert!(matches!(
-        store.tree(drive).settled(|_| Ok(())),
+        store.apply_delta_page(
+            drive,
+            &cursor_now,
+            &last(vec![folder("docs", "DOCS", "Documents")], "d3")
+        ),
+        Err(Error::InvalidPage(_))
+    ));
+    apply(&mut store, drive, &last(vec![deleted("DOCS")], "d3"));
+    assert!(matches!(fate(&store, drive, "Notes"), Fate::Ask(_)));
+    check_tree(&store.tree(drive));
+}
+
+#[test]
+fn a_long_level_is_read_in_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, drive) = store_in(dir.path());
+    let mut items = vec![root()];
+    for number in 0..25 {
+        // Two of each name.
+        items.push(folder(
+            &format!("f{number:02}"),
+            "root",
+            &format!("n{:02}", number / 2),
+        ));
+    }
+    items.push(folder("below", "f03", "x"));
+    apply(&mut store, drive, &last(items, "d1"));
+    let tree = store.tree(drive);
+    let whole = tree.folder(&id("root")).unwrap().subfolders;
+    assert_eq!(whole.len(), 25);
+    for size in [1, 2, 7, 25, 100] {
+        let mut read = Vec::new();
+        loop {
+            let page = tree.subfolders(&id("root"), read.last(), size).unwrap();
+            assert!(page.len() <= size);
+            if page.is_empty() {
+                break;
+            }
+            read.extend(page);
+        }
+        assert_eq!(read, whole);
+    }
+    assert_eq!(tree.subfolders(&id("nothing"), None, 9).unwrap(), []);
+}
+
+/// Another drive took its place: everything of the old one goes, but not while a folder is
+/// bound to it, and nothing still under way for it reaches the next drive.
+#[test]
+fn a_drive_is_removed_with_all_that_was_known_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, drive) = store_in(dir.path());
+    let start = cursor(&store, drive);
+    apply(
+        &mut store,
+        drive,
+        &last(vec![root(), folder("docs", "root", "Documents")], "d1"),
+    );
+    store.set_exclusions(drive, &[id("docs")]).unwrap();
+    store.remove_drive(drive).unwrap();
+    assert_eq!(store.drive(&drive_id()).unwrap(), None);
+    assert!(matches!(
+        store.remove_drive(drive),
+        Err(Error::UnknownDrive)
+    ));
+    let next_drive = store
+        .add_drive(
+            &my_drive_state::DriveId::new("next").unwrap(),
+            my_drive_state::HashKind::QuickXor,
+        )
+        .unwrap();
+    assert_ne!(next_drive, drive);
+    assert_eq!(all_items(&store.tree(next_drive)), []);
+    assert_eq!(store.tree(next_drive).exclusions().unwrap(), []);
+    assert!(
+        store
+            .apply_delta_page(next_drive, &start, &last(vec![root()], "d1"))
+            .is_err()
+    );
+    let identity = my_drive_state::LocalIdentity {
+        fs_id: 1,
+        inode: 2,
+        birth: None,
+    };
+    store
+        .add_sync_root(
+            next_drive,
+            &id("root"),
+            std::path::Path::new("/home/u/OneDrive"),
+            identity,
+            &my_drive_state::RootMark {
+                id: [1; 16],
+                disk: None,
+                round: 1,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        store.remove_drive(next_drive),
+        Err(Error::DriveHasRoots)
+    ));
+    assert_eq!(store.sync_roots(next_drive).unwrap().len(), 1);
+    store.check_integrity().unwrap();
+}
+
+/// Answers are held against what is known now, and against the question.
+#[test]
+fn answers_are_used_only_when_they_still_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, drive) = store_in(dir.path());
+    for page in first_enumeration() {
+        apply(&mut store, drive, &page);
+    }
+    apply(&mut store, drive, &last(vec![deleted("docs")], "d2"));
+    let questions = store
+        .tree(drive)
+        .settled(|tree| tree.questions(None, 10))
+        .unwrap();
+    let ids: Vec<&str> = questions.iter().map(|q| q.id().as_str()).collect();
+    assert_eq!(ids, ["notes", "taxes", "taxes-2024"]);
+    let paged = store
+        .tree(drive)
+        .settled(|tree| tree.questions(Some(&id("notes")), 1))
+        .unwrap();
+    assert_eq!(paged, questions[1..2]);
+
+    // While a sequence runs nothing is recorded: its end may answer.
+    let notes = |answer: Answer| [(questions[0].clone(), answer)];
+    apply(&mut store, drive, &next(vec![], "p1"));
+    assert!(matches!(
+        store.record_answers(drive, &notes(Answer::NotFound)),
         Err(Error::NotSettled)
     ));
-    // The one that ends lists one of them after all, and confirms the others.
-    let one = file("readme", "root", "readme.md", 1);
-    apply(&mut store, drive, &last(vec![one], "d5"));
-    assert!(matches!(fate(&store, "readme"), Fate::Present(_)));
-    for gone in ["photos", "a-jpg"] {
-        assert!(matches!(fate(&store, gone), Fate::Gone(_)), "{gone}");
+    // It lists the item, which is then deleted with another folder: a new question, which the
+    // old answer does not answer.
+    let moved = file("notes", "photos", "notes.txt", 10);
+    apply(&mut store, drive, &last(vec![moved], "d3"));
+    let gone = last(vec![deleted("photos")], "d4");
+    apply(&mut store, drive, &gone);
+    let late = store
+        .record_answers(drive, &notes(Answer::NotFound))
+        .unwrap();
+    assert_eq!((late.outdated, late.deleted), (1, 0));
+    assert!(matches!(fate(&store, drive, "notes"), Fate::Ask(_)));
+
+    // So is one about an item none of them listed: it may have come back all the same.
+    let old = [(questions[2].clone(), Answer::NotFound)];
+    assert_eq!(store.record_answers(drive, &old).unwrap().outdated, 1);
+    let questions = store
+        .tree(drive)
+        .settled(|tree| tree.questions(Some(&id("notes")), 10))
+        .unwrap();
+    let [taxes, taxes_2024] = questions.as_slice() else {
+        panic!("{questions:?}");
+    };
+
+    // Answers about another item, or that break the tree's rules, change nothing, and do not
+    // stop a good one beside them.
+    let mut too_large = file("taxes-2024", "root", "x", 1);
+    if let DeltaItem::Present(entry) = &mut too_large {
+        entry.size = Some(u64::MAX);
     }
+    let mut a_root = root();
+    if let DeltaItem::Present(entry) = &mut a_root {
+        entry.id = id("taxes-2024");
+    }
+    for bad in [
+        file("readme", "root", "readme.md", 1),
+        deleted("readme"),
+        file("taxes-2024", "taxes-2024", "x", 1),
+        too_large,
+        a_root,
+    ] {
+        let answers = [(taxes_2024.clone(), Answer::Item(bad))];
+        let answered = store.record_answers(drive, &answers).unwrap();
+        assert_eq!(answered.refused, [id("taxes-2024")]);
+        assert!(matches!(fate(&store, drive, "taxes-2024"), Fate::Ask(_)));
+    }
+    let answers = [
+        (taxes_2024.clone(), Answer::Item(deleted("readme"))),
+        (taxes.clone(), Answer::Item(deleted("taxes"))),
+    ];
+    let answered = store.record_answers(drive, &answers).unwrap();
+    assert_eq!((answered.refused.len(), answered.deleted), (1, 1));
+    // The folder waits for what was in it.
+    assert!(matches!(fate(&store, drive, "taxes"), Fate::Wait(_)));
     check_tree(&store.tree(drive));
+}
+
+/// The drive says that a folder it did not list is gone, though it listed what is in it: that went
+/// too, or was moved out in between, and is asked about in turn. Nobody would say so otherwise.
+#[test]
+fn a_folder_that_is_gone_when_asked_makes_questions_of_what_was_in_it() {
+    for moved in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, drive) = store_in(dir.path());
+        // Known only from a tombstone that does not say where it was.
+        apply(
+            &mut store,
+            drive,
+            &last(vec![root(), deleted("missed"), deleted("other")], "d1"),
+        );
+        resync(&mut store, drive, ResyncKind::UploadDifferences).unwrap();
+        let items = vec![
+            root(),
+            folder("inner", "missed", "Inner"),
+            file("f", "inner", "f.txt", 1),
+        ];
+        apply(&mut store, drive, &last(items, "d2"));
+        // Both deletions are out of date, but nothing hangs on the other one.
+        assert!(matches!(fate(&store, drive, "other"), Fate::Ask(_)));
+        assert!(matches!(fate(&store, drive, "f"), Fate::Wait(_)));
+        let first = answer(&mut store, drive, |_| Answer::NotFound);
+        assert_eq!((first.deleted, first.questions), (1, 2));
+        for item in ["inner", "f"] {
+            assert!(matches!(fate(&store, drive, item), Fate::Ask(_)), "{item}");
+        }
+        let second = answer(&mut store, drive, |item| {
+            if moved && item == "f" {
+                Answer::Item(file("f", "root", "f.txt", 1))
+            } else {
+                Answer::NotFound
+            }
+        });
+        assert_eq!((second.questions, second.relisting), (0, Relisting::No));
+        assert!(matches!(fate(&store, drive, "inner"), Fate::Gone(_)));
+        match fate(&store, drive, "f") {
+            Fate::Present(item) if moved => assert_eq!(item.parent, Some(id("root"))),
+            Fate::Gone(_) if !moved => {}
+            other => panic!("{other:?}"),
+        }
+        check_tree(&store.tree(drive));
+    }
+}
+
+/// A full enumeration missed a folder and listed the file in it, and before anyone asked, the folder
+/// above both is deleted, which is all the drive says: the file went too, and is asked about.
+#[test]
+fn a_deletion_reaches_through_a_folder_that_was_missed() {
+    for asked in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, drive) = store_in(dir.path());
+        let missed = folder("missed", "top", "Missed");
+        let others = || {
+            vec![
+                root(),
+                folder("top", "root", "Top"),
+                file("f", "missed", "f.txt", 1),
+            ]
+        };
+        let mut all = others();
+        all.push(missed);
+        apply(&mut store, drive, &last(all, "d1"));
+        resync(&mut store, drive, ResyncKind::UploadDifferences).unwrap();
+        apply(&mut store, drive, &last(others(), "d2"));
+        assert!(matches!(fate(&store, drive, "missed"), Fate::Ask(_)));
+        if asked {
+            // Deleted by then, and the change feed has not said so yet.
+            answer(&mut store, drive, |_| Answer::NotFound);
+        }
+        apply(&mut store, drive, &last(vec![deleted("top")], "d3"));
+        // Only a question: the drive never said that the file is gone.
+        assert!(matches!(fate(&store, drive, "f"), Fate::Ask(_)), "{asked}");
+        assert!(!matches!(fate(&store, drive, "top"), Fate::Gone(_)));
+        answer(&mut store, drive, |_| Answer::NotFound);
+        for item in ["f", "missed", "top"] {
+            assert!(matches!(fate(&store, drive, item), Fate::Gone(_)), "{item}");
+        }
+        check_tree(&store.tree(drive));
+    }
+}
+
+/// A folder the drive says is there, though it did not list it, may hold more than is known: the
+/// drive is listed in full because of it, once, and not for as long as it is left out.
+#[test]
+fn a_folder_that_is_there_after_all_has_the_drive_listed_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, drive) = store_in(dir.path());
+    for page in first_enumeration() {
+        apply(&mut store, drive, &page);
+    }
+    // The provider lists all but `photos` and what is in it, every time.
+    let all_but_photos = || {
+        let items = first_enumeration()
+            .into_iter()
+            .flat_map(|page| page.items)
+            .filter(|item| !["photos", "a-jpg"].contains(&item.id().as_str()))
+            .collect();
+        last(items, "all")
+    };
+    let truth = |item: &str| match item {
+        "photos" => Answer::Item(folder("photos", "root", "Photos")),
+        _ => Answer::Item(file("a-jpg", "photos", "a.jpg", 500)),
+    };
+    resync(&mut store, drive, ResyncKind::ApplyDifferences).unwrap();
+    for relisting in [Relisting::Now, Relisting::No, Relisting::No] {
+        apply(&mut store, drive, &all_but_photos());
+        assert!(matches!(fate(&store, drive, "a-jpg"), Fate::Ask(_)));
+        let answered = answer(&mut store, drive, truth);
+        assert_eq!((answered.present, answered.relisting), (2, relisting));
+        if relisting == Relisting::No {
+            assert!(matches!(fate(&store, drive, "a-jpg"), Fate::Present(_)));
+            resync(&mut store, drive, ResyncKind::ApplyDifferences).unwrap();
+        }
+        check_tree(&store.tree(drive));
+    }
 }
 
 /// A folder restored from the recycle bin and listed alone: what is in it is not known, so the
@@ -1863,9 +2482,10 @@ fn present_items_in_a_folder_that_is_gone_hold_it_back() {
         let token = format!("e{round}");
         apply(&mut store, drive, &last(vec![], &token));
     }
-    // The item is deleted too: now all of it is gone.
+    // The item is deleted too, and the drive says the same of what went with the folder: now all
+    // of it is gone.
     apply(&mut store, drive, &last(vec![deleted("taxes-2024")], "d3"));
-    apply(&mut store, drive, &last(vec![], "d4"));
+    answer(&mut store, drive, |_| Answer::NotFound);
     for gone in ["docs", "taxes", "taxes-2024", "notes"] {
         assert!(
             matches!(

@@ -1,6 +1,7 @@
 //! The state folder and the files in it, handled through the folder's descriptor: nothing in
 //! it is followed through a symbolic link, new files are 0600 and the folder 0700 whatever the
-//! umask, and renames never replace a file.
+//! umask, and renames never replace a file, on file systems that cannot promise it themselves
+//! too.
 //!
 //! The way to the folder may hold symbolic links (`~/.local/state` moved to another disk is
 //! common): it is resolved once, when the folder is opened, and only the resolved path is used
@@ -17,7 +18,10 @@ use rustix::{
     io::Errno,
 };
 
-use crate::error::Error;
+use crate::{
+    error::Error,
+    steps::{may_check, may_link, step},
+};
 
 /// `statfs`'s types of the file systems that live on another machine, or in another program that
 /// may reach one (FUSE: sshfs, rclone): `linux/magic.h` and the file systems' own headers.
@@ -309,37 +313,110 @@ impl Folder {
         }
     }
 
-    /// Renames `from` to `to`, never replacing anything: `Ok(false)` when `to` exists, and
-    /// `Ok(true)` only when `from` was renamed.
+    /// Renames `from` to `to`, never replacing anything: `Ok(false)` when `to` exists as another
+    /// file, and `Ok(true)` only when `from` was renamed.
+    ///
+    /// The kernel does this in one call (`RENAME_NOREPLACE`), but NFS, Ceph, 9p, eCryptfs and
+    /// FUSE refuse the flag (`EINVAL`). There the file gets `to` as a second name by a hard link,
+    /// which never replaces either, and then loses `from`. A crash between the two leaves both
+    /// names on one file; renaming again finishes it. Without hard links it is looked whether
+    /// `to` is free, and then renamed: nobody can take the name in between, since the folder is the
+    /// user's alone and the account is locked.
     pub(crate) fn rename_new(&self, from: &str, to: &str) -> Result<bool, Error> {
-        match rustix::fs::renameat_with(&self.fd, from, &self.fd, to, RenameFlags::NOREPLACE) {
-            Ok(()) => Ok(true),
-            Err(Errno::EXIST) => Ok(false),
-            Err(error) => Err(self.io_error("rename", from, error)),
+        let fail = |error| self.io_error("rename", from, error);
+        if may_check() {
+            match rustix::fs::renameat_with(&self.fd, from, &self.fd, to, RenameFlags::NOREPLACE) {
+                Ok(()) => return Ok(true),
+                Err(Errno::EXIST) => return self.finish_rename(from, to),
+                Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {}
+                Err(error) => return Err(fail(error)),
+            }
         }
+        if may_link() {
+            match rustix::fs::linkat(&self.fd, from, &self.fd, to, AtFlags::empty()) {
+                Ok(()) => {
+                    step("remove the old name")?;
+                    self.remove_ours(from)?;
+                    return Ok(true);
+                }
+                Err(Errno::EXIST) => return self.finish_rename(from, to),
+                // The ways a file system says that it has no hard links, or no more for this
+                // file.
+                Err(
+                    Errno::PERM
+                    | Errno::INVAL
+                    | Errno::NOSYS
+                    | Errno::OPNOTSUPP
+                    | Errno::NOTTY
+                    | Errno::MLINK,
+                ) => {}
+                Err(error) => return Err(fail(error)),
+            }
+        }
+        if self.is_taken(to, &[])? {
+            return self.finish_rename(from, to);
+        }
+        rustix::fs::renameat(&self.fd, from, &self.fd, to).map_err(fail)?;
+        Ok(true)
     }
 
-    /// The first of `to`, `to-1`, `to-2`… that nothing has, neither itself nor with one of
-    /// `suffixes`.
-    pub(crate) fn free_name(&self, to: &str, suffixes: &[&str]) -> Result<String, Error> {
-        'names: for attempt in 0..1000_u32 {
-            let name = if attempt == 0 {
+    /// `to` exists: whether it is `from` itself, linked by a rename that was cut short, which is
+    /// then finished.
+    fn finish_rename(&self, from: &str, to: &str) -> Result<bool, Error> {
+        if !self.is_one_file(from, to)? {
+            return Ok(false);
+        }
+        self.remove_ours(from)?;
+        Ok(true)
+    }
+
+    /// Whether `a` and `b` are two names of one file. A file system that numbers files by their
+    /// path (some FUSE ones) hides it, and then the answer is no.
+    pub(crate) fn is_one_file(&self, a: &str, b: &str) -> Result<bool, Error> {
+        let mut files = [None, None];
+        for (file, name) in files.iter_mut().zip([a, b]) {
+            match rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                // Without a number, or with only one name, it cannot be shown.
+                Ok(stat) if stat.st_ino != 0 && stat.st_nlink >= 2 => {
+                    *file = Some((stat.st_dev, stat.st_ino));
+                }
+                Ok(_) | Err(Errno::NOENT) => return Ok(false),
+                Err(error) => return Err(self.io_error("read", name, error)),
+            }
+        }
+        Ok(files[0] == files[1])
+    }
+
+    /// Whether there is a `name`, or one with one of `suffixes` after it.
+    pub(crate) fn is_taken(&self, name: &str, suffixes: &[&str]) -> Result<bool, Error> {
+        for suffix in std::iter::once(&"").chain(suffixes) {
+            let name = format!("{name}{suffix}");
+            match rustix::fs::statat(&self.fd, &name, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(Errno::NOENT) => {}
+                Ok(_) => return Ok(true),
+                Err(error) => return Err(self.io_error("read", &name, error)),
+            }
+        }
+        Ok(false)
+    }
+
+    /// The first of `to`, `to-1`, `to-2`… (from number `first`) that nothing has, neither itself
+    /// nor with one of `suffixes`.
+    pub(crate) fn free_name(
+        &self,
+        to: &str,
+        first: u32,
+        suffixes: &[&str],
+    ) -> Result<String, Error> {
+        for number in (first..=u32::MAX).take(1000) {
+            let name = if number == 0 {
                 to.to_owned()
             } else {
-                format!("{to}-{attempt}")
+                format!("{to}-{number}")
             };
-            for suffix in std::iter::once(&"").chain(suffixes) {
-                match rustix::fs::statat(
-                    &self.fd,
-                    format!("{name}{suffix}"),
-                    AtFlags::SYMLINK_NOFOLLOW,
-                ) {
-                    Err(Errno::NOENT) => {}
-                    Ok(_) => continue 'names,
-                    Err(error) => return Err(self.io_error("read", &name, error)),
-                }
+            if !self.is_taken(&name, suffixes)? {
+                return Ok(name);
             }
-            return Ok(name);
         }
         Err(self.io_error("rename", to, Errno::EXIST))
     }
@@ -359,6 +436,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+    use crate::steps::{Renames, rename_as};
 
     #[test]
     fn the_way_to_the_folder_may_be_a_link_but_not_the_folder() {
@@ -500,12 +578,27 @@ mod tests {
         folder.create_new("b").unwrap();
         assert!(!folder.rename_new("a", "b").unwrap());
         assert!(folder.create_new("a").is_err());
-        assert_eq!(folder.free_name("c", &["-wal"]).unwrap(), "c");
-        assert_eq!(folder.free_name("b", &["-wal"]).unwrap(), "b-1");
+        for renames in [Renames::Checked, Renames::Linked, Renames::Looked] {
+            rename_as(renames);
+            std::fs::write(folder.file("a"), "a").unwrap();
+            assert!(!folder.rename_new("a", "b").unwrap(), "{renames:?}");
+            assert_eq!(std::fs::read(folder.file("b")).unwrap(), b"");
+            assert!(folder.rename_new("a", "d").unwrap(), "{renames:?}");
+            assert!(folder.rename_new("a", "e").is_err(), "{renames:?}");
+            assert_eq!(std::fs::read(folder.file("d")).unwrap(), b"a");
+            // Cut short after the link: the same rename again finishes it.
+            std::fs::hard_link(folder.file("d"), folder.file("a")).unwrap();
+            assert!(folder.rename_new("d", "a").unwrap(), "{renames:?}");
+            assert_eq!(folder.entry("d").unwrap(), Entry::Absent);
+            assert_eq!(std::fs::read(folder.file("a")).unwrap(), b"a");
+        }
+        rename_as(Renames::Checked);
+        assert_eq!(folder.free_name("c", 0, &["-wal"]).unwrap(), "c");
+        assert_eq!(folder.free_name("b", 0, &["-wal"]).unwrap(), "b-1");
         // A name is taken as well when only a file beside it is there.
         folder.create_new("b-1-wal").unwrap();
-        assert_eq!(folder.free_name("b", &["-wal"]).unwrap(), "b-2");
-        assert_eq!(folder.free_name("b", &[]).unwrap(), "b-1");
+        assert_eq!(folder.free_name("b", 0, &["-wal"]).unwrap(), "b-2");
+        assert_eq!(folder.free_name("b", 0, &[]).unwrap(), "b-1");
         let mut names = folder.names("b").unwrap();
         names.sort();
         assert_eq!(names, ["b", "b-1-wal"]);

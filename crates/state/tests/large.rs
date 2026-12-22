@@ -17,7 +17,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::*;
-use my_drive_state::{DeltaItem, Fate, Lookup, ResyncKind, fuzzing::resync};
+use my_drive_state::{Answer, DeltaItem, Fate, Lookup, ResyncKind, fuzzing::resync};
 
 /// Files in each folder; ten subfolders in each until the drive is full.
 const FILES: usize = 9;
@@ -114,8 +114,9 @@ fn a_large_drive_is_read_by_what_is_asked_not_by_its_size() {
         let applied = apply(&mut store, drive, &last(vec![deleted("d1")], "c3"));
         assert!(applied.went_with_folder > size / 100, "{applied:?}");
     });
-    timed("and is confirmed gone", &mut || {
-        apply(&mut store, drive, &last(vec![], "c4"));
+    timed("and the drive answers for each of them", &mut || {
+        let answered = answer(&mut store, drive, |_| Answer::NotFound);
+        assert!(answered.deleted > size / 100, "{answered:?}");
         store
             .tree(drive)
             .settled(|tree| {

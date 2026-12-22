@@ -64,7 +64,8 @@ pub enum Error {
         /// The newest this version reads.
         supported: i64,
     },
-    /// SQLite found the database damaged while it was in use. Stop using it: the next
+    /// The database was found damaged while it was in use, by SQLite or because a value in it
+    /// cannot be one this crate wrote. Stop using it: the next
     /// [`crate::Store::open`] checks it and sets it aside if it is.
     #[error("the state database {path} is damaged: {detail}")]
     Corrupt {
@@ -140,6 +141,10 @@ pub enum Error {
     /// that is already a root.
     #[error("that folder is already a sync root")]
     RootTaken,
+    /// The drive still has a sync root here, so it cannot be removed: the root's base would go with
+    /// it.
+    #[error("the drive still has a sync root")]
+    DriveHasRoots,
     /// The sync root is not in this database.
     #[error("the sync root is not in this state database")]
     UnknownRoot,
@@ -156,6 +161,11 @@ pub(crate) fn is_corruption(error: &rusqlite::Error) -> bool {
         error.sqlite_error_code(),
         Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
     )
+}
+
+/// Whether a statement broke a rule of the schema, and so wrote nothing.
+pub(crate) fn is_constraint(error: &rusqlite::Error) -> bool {
+    error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
 }
 
 /// `error` as this crate's error for the database at `path`. A value read back that breaks its

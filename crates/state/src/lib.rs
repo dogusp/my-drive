@@ -23,6 +23,7 @@
 //!
 //! Every call is blocking; the daemon runs them on a thread of its own or in `spawn_blocking`.
 
+mod answers;
 mod base;
 mod delta;
 mod error;
@@ -38,20 +39,24 @@ mod tree;
 #[cfg(feature = "fuzzing")]
 pub mod fuzzing;
 
-pub use base::{BaseItem, BaseKind, LocalIdentity, LocalState, RootKey, SyncRoot, Timestamp};
+pub use answers::{Answer, Answered};
+pub use base::{
+    BaseFacts, BaseItem, BaseKind, BaseUpdate, Deleted, Interim, LocalIdentity, LocalState,
+    RootKey, RootMark, Side, SyncRoot, Timestamp,
+};
 pub use delta::{MAX_FAILURES, MAX_IDLE_PAGES};
 pub use error::Error;
 pub use ids::{
     AccountKey, DatabaseId, DeltaLink, DriveId, InvalidValue, ItemId, MAX_ID_LEN, MAX_LINK_LEN,
 };
 pub use model::{
-    Applied, Certainty, Cursor, DeltaItem, DeltaPage, Failure, HashKind, ItemKind, ItemState,
-    PageLink, Position, Recovery, Relisting, RemoteEntry, RemoteItem, ResyncKind, Tombstone,
-    UnusableItem, UnusableReason,
+    Applied, Cursor, DeltaItem, DeltaPage, Failure, HashKind, ItemKind, ItemState, PageLink,
+    Position, Recovery, Relisting, RemoteEntry, RemoteItem, ResyncKind, Tombstone, UnusableItem,
+    UnusableReason,
 };
 pub use outline::{Contents, HeldBack, HeldReason, Outline, TreeSummary};
 pub use store::{DriveKey, MAX_SET_ASIDE, OpenEvent, Opened, Origin, Reader, Store, StoreInfo};
 pub use tree::{
-    Fate, FolderListing, HeldBackItem, Lookup, MAX_DEPTH, SettledTree, Subfolder, Tree, TreePhase,
-    TreeStatus,
+    Fate, FolderListing, HeldBackItem, Lookup, MAX_DEPTH, Question, SettledTree, Subfolder, Tree,
+    TreePhase, TreeStatus,
 };

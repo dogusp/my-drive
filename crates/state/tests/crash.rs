@@ -13,6 +13,7 @@
 mod common;
 
 use std::{
+    io::{BufRead as _, BufReader, Write as _},
     path::Path,
     process::{Command, Stdio},
     time::Duration,
@@ -26,6 +27,12 @@ use my_drive_state::{
 
 /// Set in this test binary's environment when it runs itself as the writer that is killed.
 const WRITER: &str = "MY_DRIVE_STATE_TEST_WRITER";
+
+/// What the writer says on its standard error after each page it applied.
+const APPLIED: &str = "applied";
+
+/// The first attempts, killed while the writer starts, opens the database and applies a page.
+const WHILE_STARTING: u64 = 8;
 
 /// Items the pages move between.
 const IDS: u64 = 400;
@@ -85,15 +92,18 @@ fn applied_pages(cursor: &Cursor) -> u64 {
     }
 }
 
-/// The writer: applies page after page until it is killed.
+/// The writer: applies page after page, saying so each time, until it is killed.
 fn write_forever(folder: &Path) -> ! {
     let (mut store, drive) = store_in(folder);
+    // Not `eprintln!`, which the test harness keeps to itself.
+    let mut told = std::io::stderr();
     loop {
         let cursor = store.cursor(drive).unwrap();
         let number = applied_pages(&cursor) + 1;
         store
             .apply_delta_page(drive, &cursor, &page(number))
             .unwrap();
+        writeln!(told, "{APPLIED}").unwrap();
     }
 }
 
@@ -150,10 +160,21 @@ fn a_writer_killed_at_any_moment_leaves_a_page_and_its_link_together() {
             ])
             .env(WRITER, dir.path())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        // Spread over start-up, the first enumeration and later pages.
+        // Spread over start-up, the first enumeration and later pages. However slow the machine is,
+        // the later attempts get past a page: they count from the first one, not from the start.
+        let mut said = BufReader::new(child.stderr.take().unwrap());
+        if attempt >= WHILE_STARTING {
+            let mut line = String::new();
+            said.read_line(&mut line).unwrap();
+            assert_eq!(
+                line.trim_end(),
+                APPLIED,
+                "attempt {attempt}: the writer failed"
+            );
+        }
         std::thread::sleep(Duration::from_millis(15 + (attempt * 37) % 250));
         child.kill().unwrap();
         child.wait().unwrap();
@@ -186,7 +207,7 @@ fn a_writer_killed_at_any_moment_leaves_a_page_and_its_link_together() {
         store.close().unwrap();
     }
     // The kills landed at different places, and the writer resumed each time.
-    assert!(seen.len() >= 3, "{seen:?}");
+    assert!(seen.len() as u64 >= 24 - WHILE_STARTING, "{seen:?}");
 }
 
 #[test]

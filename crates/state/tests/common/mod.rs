@@ -7,8 +7,8 @@
 )]
 
 use my_drive_state::{
-    AccountKey, Certainty, Cursor, DeltaItem, DeltaLink, DeltaPage, DriveId, DriveKey, HashKind,
-    ItemId, ItemKind, ItemState, PageLink, Position, RemoteEntry, Store, Tombstone, Tree,
+    AccountKey, Answer, Answered, Cursor, DeltaItem, DeltaLink, DeltaPage, DriveId, DriveKey,
+    HashKind, ItemId, ItemKind, ItemState, PageLink, Position, RemoteEntry, Store, Tombstone, Tree,
     TreeSummary, fuzzing::all_items,
 };
 
@@ -137,10 +137,21 @@ pub fn summary(tree: &Tree<'_>) -> TreeSummary {
     tree.outline().unwrap().summary()
 }
 
-/// Gone with its folder, not confirmed yet.
-pub const WITH_FOLDER: ItemState = ItemState::WentWithFolder(Certainty::Presumed);
-/// Not listed by a full enumeration, not confirmed yet.
-pub const MISSING: ItemState = ItemState::Missing(Certainty::Presumed);
+/// Answers every question of the drive with `answer`, the drive's.
+pub fn answer(store: &mut Store, drive: DriveKey, answer: impl Fn(&str) -> Answer) -> Answered {
+    let questions = store
+        .tree(drive)
+        .settled(|tree| tree.questions(None, usize::MAX))
+        .unwrap();
+    let answers: Vec<_> = questions
+        .into_iter()
+        .map(|question| {
+            let answer = answer(question.id().as_str());
+            (question, answer)
+        })
+        .collect();
+    store.record_answers(drive, &answers).unwrap()
+}
 
 /// A path written as text, for comparisons.
 pub fn path(parts: &[&str]) -> Vec<String> {
