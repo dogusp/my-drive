@@ -56,6 +56,18 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   against the test accounts when they exist, and running the app on GNOME and KDE Plasma. Before every
   commit: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`. The `testing` skill has the details. Report real results only.
+- **Check what changed, once** (the owner's rule, 2026-12-22). Nothing is checked again from start to
+  end each time; every agent brief says so:
+  - while writing: only the tests of the crates or pages being changed;
+  - when a part is finished: one full review, then one look at the fixes only, no further rounds.
+    Data loss, security and crash findings are fixed at once; small ones are listed in ROADMAP and
+    closed together before the first release;
+  - before a commit: the whole-workspace checks above, once, by whoever commits;
+  - at the end of a milestone, once: the long runs (10,000 property cases, long fuzzing) and the
+    GNOME, KDE and X11 runs.
+
+  This never drops a test: every change still comes with its own, and code that deletes or
+  overwrites the user's files keeps its full review.
 - **Work as a team of agents.** Plan the milestone, then hand independent parts to the agents in
   `.claude/agents/` in parallel: `rust-core`, `provider-api`, `sync-engine`, `platform-integration`
   for the core, `qml-ui` for the interface after `ux-designer` has decided how it works,
