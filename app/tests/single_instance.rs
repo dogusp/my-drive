@@ -464,7 +464,18 @@ async fn a_signal_closes_the_window_and_its_size_is_remembered() {
             window.seen
         );
         assert!(window.said("asked to quit: closing the window"));
-        assert!(window.said("window closed"));
+        // The name is given up right after the event loop ends, before anything else is done:
+        // a start that finds it taken would otherwise wait for a window that is gone.
+        let at = |text: &str| {
+            window
+                .seen
+                .iter()
+                .position(|line| line.contains(text))
+                .unwrap_or_else(|| panic!("no line with {text:?}: {:#?}", window.seen))
+        };
+        let released = at("the window gave its application id up");
+        assert!(released < at("window closed"));
+        assert!(released < at("the window's size was remembered"));
         my_drive_test_bus::wait_until_unowned(&client, APP_ID, TIMEOUT)
             .await
             .unwrap();
@@ -476,10 +487,24 @@ async fn a_signal_closes_the_window_and_its_size_is_remembered() {
     }
 }
 
-/// Once the window is closing, `Activate` never reports success: from the first refusal on,
-/// every call is refused, and nothing is shown for them.
+/// Once the window is closing, `Activate` answers an error at once: from the first refusal on,
+/// every call is refused, and nothing is shown for them. A closing window lives only for some
+/// tens of milliseconds, so on a busy machine every call may miss it: the test closes windows
+/// until one was asked while it closed, which without the refusal never happens.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_closing_window_never_accepts_a_request() {
+async fn a_closing_window_refuses_requests() {
+    const WINDOWS: usize = 20;
+    for _ in 0..WINDOWS {
+        if refusals_of_a_closing_window().await > 0 {
+            return;
+        }
+    }
+    panic!("none of {WINDOWS} closing windows refused a request");
+}
+
+/// Closes a window with `SIGTERM` while asking it to show itself again and again; how many of
+/// the requests it refused.
+async fn refusals_of_a_closing_window() -> usize {
     let bus = TestBus::builder().start_or_fail();
     let state = tempfile::tempdir().unwrap();
     let client = bus.connect().await.unwrap();
@@ -533,6 +558,7 @@ async fn a_closing_window_never_accepts_a_request() {
             .iter()
             .any(|line| line.contains("shown for another start"))
     );
+    results.len() - accepted
 }
 
 /// A start while the window closes ends with a window: either the closing window showed itself

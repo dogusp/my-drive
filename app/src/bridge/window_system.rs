@@ -175,8 +175,20 @@ pub fn window_screen_available_size() -> Option<(i32, i32)> {
 
 #[cfg(test)]
 mod tests {
-    /// The hash `build.rs` checks the vendored protocol against is the one its README records, so
-    /// the two never drift apart.
+    use super::*;
+
+    /// The user closed the window: from then on every start is refused, and so opens its own.
+    #[test]
+    fn a_start_is_refused_once_the_user_closed_the_window() {
+        assert!(deliver(LaunchIds::default()).is_ok());
+        window_closed();
+        assert!(matches!(deliver(LaunchIds::default()), Err(Closing)));
+        // Nothing runs that a signal could ask to quit.
+        assert!(!post_quit());
+    }
+
+    /// The vendored protocol is the file its README records, byte for byte, and `build.rs`
+    /// checks it against that same hash before it generates anything from it.
     #[test]
     fn the_protocol_hash_checked_is_the_one_recorded() {
         let readme = include_str!("../../cpp/protocols/README.md");
@@ -186,5 +198,10 @@ mod tests {
             readme.contains(&format!("| `xdg-activation-v1.xml` | `{checked}` |")),
             "{checked}"
         );
+        let file = include_bytes!("../../cpp/protocols/xdg-activation-v1.xml");
+        let actual = <sha2::Sha256 as sha2::Digest>::digest(file)
+            .iter()
+            .fold(String::new(), |hex, byte| format!("{hex}{byte:02x}"));
+        assert_eq!(actual, checked);
     }
 }

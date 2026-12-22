@@ -17,12 +17,15 @@ window (`QT_QPA_PLATFORM=xcb`) and checks, over the X protocol:
    within 5 seconds, the window is shown again (`WM_STATE` normal), and the second start's
    sequence is ended with its own `remove` message; the window is then active, or, where the
    window manager's focus rules say no, marked as demanding attention (both are recorded); a
-   third start without an id exits 0 too;
+   third start without an id exits 0 too, and a start whose id carries a time far in the future
+   does not lend the window that time (its `_NET_WM_USER_TIME` stays the X server's);
 3. size memory: a size the window manager gives the window (as when the user drags its edge) is
    written to `window.toml` when the window closes, and the next start opens at it; a window
    maximised and closed opens maximised, keeps the normal size, and returns to it when
    un-maximised. On X11 Qt can report the maximised size before the state, the order the
-   window's tracker has to see through.
+   window's tracker has to see through;
+4. the owner check: the same program holding the name from another user namespace, as from a
+   container, is sent nothing, and the start opens its own window.
 
 Exit status: 0 every check passed, 1 a check failed, 2 the harness itself could not run.
 """
@@ -140,7 +143,10 @@ class Session:
         try:
             while True:
                 event = self.x.next_event()
-                if event.type == X.PropertyNotify and event.window == window:
+                # Destroying the window of an earlier call sent a "deleted" event for the same
+                # property, with an older time and, as ids are reused, perhaps the same window.
+                if (event.type == X.PropertyNotify and event.window == window
+                        and event.state == X.PropertyNewValue):
                     return event.time
         finally:
             window.destroy()
@@ -171,6 +177,16 @@ class Session:
     def net_wm_state(self, window) -> set[str]:
         atoms = self.property(window, "_NET_WM_STATE") or []
         return {self.x.get_atom_name(atom) for atom in atoms}
+
+    def user_time(self, window) -> int | None:
+        """The time of the last user action the window tells the window manager."""
+        value = self.property(window, "_NET_WM_USER_TIME")
+        if not value:
+            other = self.property(window, "_NET_WM_USER_TIME_WINDOW")
+            if other:
+                value = self.property(
+                    self.x.create_resource_object("window", int(other[0])), "_NET_WM_USER_TIME")
+        return None if not value else int(value[0])
 
     def size(self, window) -> tuple[int, int]:
         geometry = window.get_geometry()
@@ -287,7 +303,7 @@ class Window:
     count = 0
     every: list[Window] = []
 
-    def __init__(self, startup_id: str | None = None) -> None:
+    def __init__(self, startup_id: str | None = None, prefix: list[str] | None = None) -> None:
         Window.count += 1
         self.log_path = OUT / f"window-{Window.count}.log"
         environment = {key: value for key, value in os.environ.items()
@@ -302,7 +318,7 @@ class Window:
             environment["DESKTOP_STARTUP_ID"] = startup_id
         self.log = open(self.log_path, "w")  # noqa: SIM115 - closed in wait/stop
         self.started = time.monotonic()
-        self.process = subprocess.Popen([WINDOW], env=environment, stdout=self.log,
+        self.process = subprocess.Popen([*(prefix or []), WINDOW], env=environment, stdout=self.log,
                                         stderr=subprocess.STDOUT)
         Window.every.append(self)
 
@@ -350,6 +366,9 @@ def started(session: Session, startup_id: str | None = None) -> tuple[Window, ob
         raise CheckFailed(f"the window exited with {window.process.returncode}: "
                           f"{window.text()[-2000:]}")
     managed = wait_for(lambda: session.windows_of(window.process.pid), "the window to be mapped")
+    # What happens before the first frame is the window system's doing, not the user's, and is
+    # not remembered (DESIGN §4.1): the checks act as a user, so after it.
+    wait_for(lambda: window.said("the window's first frame is shown"), "the first frame")
     return window, managed[0]
 
 
@@ -369,8 +388,13 @@ def remembered() -> str:
 # --- the checks -----------------------------------------------------------------------------------
 
 def startup_and_single_instance(session: Session, messages: StartupMessages) -> None:
-    first_id = f"my-drive-x11-first_TIME{session.server_time()}"
+    launched = session.server_time()
+    first_id = f"my-drive-x11-first_TIME{launched}"
     window, managed = started(session, first_id)
+    user_time = session.user_time(managed)
+    check("the window's user time is its own launch's",
+          user_time is not None and launched <= user_time <= session.server_time(),
+          f"_NET_WM_USER_TIME {user_time}, launched at {launched}")
     leader = session.property(managed, "WM_CLIENT_LEADER")
     carriers = {managed.id} | ({int(leader[0])} if leader else set())
     seen_on = messages.windows_with_id(first_id)
@@ -428,8 +452,50 @@ def startup_and_single_instance(session: Session, messages: StartupMessages) -> 
     status = third.wait(timeout=10)
     check("a start without a launch id exits 0 too", status == 0, f"status {status}")
     third.stop()
+
+    # A start whose id claims a time far in the future: it comes from another program, so the
+    # window never uses it, or any start could take the focus whenever it likes.
+    session.client_message(managed, "WM_CHANGE_STATE", [ICONIC_STATE])
+    wait_for(lambda: session.wm_state(managed) == ICONIC_STATE,
+             "the window to be minimised again")
+    before = session.user_time(managed)
+    future = session.server_time() + 100_000_000
+    future_id = f"my-drive-x11-future_TIME{future}"
+    fourth = Window(future_id)
+    status = fourth.wait(timeout=10)
+    fourth.stop()
+    wait_for(lambda: messages.find(future_id), "the fourth start's remove message", timeout=10)
+    wait_for(lambda: session.wm_state(managed) == NORMAL_STATE,
+             "the window to be shown for the fourth start")
+    time.sleep(0.5)
+    after, now = session.user_time(managed), session.server_time()
+    check("a later start's own time is never used to take the focus",
+          status == 0 and after is not None and after <= now,
+          f"_NET_WM_USER_TIME {before} before and {after} after, the start's {future}, "
+          f"the X server's {now}")
     closed(session, window, managed)
     window.stop()
+
+
+def owner_in_a_container(session: Session) -> None:
+    """The same program holding the name from another user namespace, as from a container, is not
+    handed over to: the start sends it nothing and opens its own window."""
+    inside = Window(prefix=["unshare", "--user", "--map-current-user"])
+    wait_for(lambda: inside.said("the window holds its application id")
+             or inside.process.poll() is not None, "the window in a user namespace to hold the name")
+    check("a window in another user namespace holds the application id",
+          inside.process.poll() is None, inside.text()[-300:] if inside.process.poll() is not None
+          else "started with unshare --user")
+    wait_for(lambda: inside.said("window started"), "the window in a user namespace to start")
+    window, managed = started(session, "my-drive-x11-secret_TIME1")
+    refused = window.said("is not my-drive's window; nothing is sent to it")
+    line = window.line("nothing is sent to it") if refused else window.text()[-500:]
+    check("a start refuses it, says why and opens its own window",
+          refused and "user namespace" in line, line)
+    check("nothing was sent to it", not inside.said("another start asked to show the window"))
+    closed(session, window, managed)
+    window.stop()
+    inside.stop()
 
 
 def size_memory(session: Session) -> None:
@@ -508,10 +574,14 @@ def main() -> int:
         }))
         messages = StartupMessages()
         for scenario in (lambda: startup_and_single_instance(session, messages),
-                         lambda: size_memory(session)):
+                         lambda: size_memory(session),
+                         lambda: owner_in_a_container(session)):
             try:
                 scenario()
             except CheckFailed as failure:
+                if RESULTS[-1]["passed"] is not False:
+                    # A wait ran out: a failure too, not only a line in the output.
+                    check("scenario", False, str(failure), fatal=False)
                 print(f"scenario stopped: {failure}", flush=True)
             finally:
                 Window.stop_all()

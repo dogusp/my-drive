@@ -15,8 +15,8 @@
 //   APP_ID: 1 to 255 bytes of printable ASCII, the app id the token is asked for.
 //
 // Exit status: the program's own (kwin-launch replaces itself with it); 1 KWin, the protocol or
-// the token is missing, KWin gave no token within TOKEN_TIMEOUT_MS, memory ran out, or the
-// program cannot be run (the error is printed); 2 wrong command line (nothing is run).
+// the token is missing, KWin did not answer within TOKEN_TIMEOUT_MS in all, memory ran out, or
+// the program cannot be run (the error is printed); 2 wrong command line (nothing is run).
 
 #define _POSIX_C_SOURCE 200809L
 
@@ -33,12 +33,14 @@
 
 #define APP_ID_LIMIT 255
 
-// How long KWin may take to answer the token request.
+// How long KWin may take in all, from the first request to the token.
 #define TOKEN_TIMEOUT_MS 5000
 
 static struct xdg_activation_v1 *activation;
 static char *token;
-// strdup failed in the token callback.
+// KWin has announced all its globals.
+static int announced;
+// Memory ran out in a callback.
 static int out_of_memory;
 
 static void registry_global(void *data, struct wl_registry *registry, uint32_t name,
@@ -47,6 +49,9 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
     (void)version;
     if (strcmp(interface, xdg_activation_v1_interface.name) == 0 && activation == NULL) {
         activation = wl_registry_bind(registry, name, &xdg_activation_v1_interface, 1);
+        if (activation == NULL) {
+            out_of_memory = 1;
+        }
     }
 }
 
@@ -59,6 +64,17 @@ static void registry_global_remove(void *data, struct wl_registry *registry, uin
 static const struct wl_registry_listener REGISTRY_LISTENER = {
     .global = registry_global,
     .global_remove = registry_global_remove,
+};
+
+static void sync_done(void *data, struct wl_callback *callback, uint32_t serial) {
+    (void)data;
+    (void)serial;
+    wl_callback_destroy(callback);
+    announced = 1;
+}
+
+static const struct wl_callback_listener SYNC_LISTENER = {
+    .done = sync_done,
 };
 
 static void token_done(void *data, struct xdg_activation_token_v1 *object, const char *value) {
@@ -81,18 +97,25 @@ static long long now_ms(void) {
     return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
-// Reads and dispatches events until the token came, KWin failed, or the time ran out. 0 when the
-// token came.
-static int wait_for_token(struct wl_display *display) {
-    const long long deadline = now_ms() + TOKEN_TIMEOUT_MS;
-    while (token == NULL && !out_of_memory) {
+static int globals_announced(void) {
+    return announced;
+}
+
+static int token_came(void) {
+    return token != NULL;
+}
+
+// Reads and dispatches events until `done` says so, KWin failed, memory ran out, or `deadline`
+// passed. 0 when `done`.
+static int wait_until(struct wl_display *display, int (*done)(void), long long deadline) {
+    while (!done() && !out_of_memory) {
         while (wl_display_prepare_read(display) != 0) {
             if (wl_display_dispatch_pending(display) < 0) {
                 fprintf(stderr, "kwin-launch: the Wayland connection failed: %s\n", strerror(errno));
                 return 1;
             }
         }
-        if (token != NULL || out_of_memory) {
+        if (done() || out_of_memory) {
             wl_display_cancel_read(display);
             break;
         }
@@ -104,7 +127,7 @@ static int wait_for_token(struct wl_display *display) {
         const long long left = deadline - now_ms();
         if (left <= 0) {
             wl_display_cancel_read(display);
-            fprintf(stderr, "kwin-launch: KWin gave no token within %d ms\n", TOKEN_TIMEOUT_MS);
+            fprintf(stderr, "kwin-launch: KWin did not answer within %d ms\n", TOKEN_TIMEOUT_MS);
             return 1;
         }
         struct pollfd wanted = { .fd = wl_display_get_fd(display), .events = POLLIN };
@@ -134,6 +157,15 @@ static int wait_for_token(struct wl_display *display) {
     return 0;
 }
 
+// `object`, or the end of the program when libwayland could not make it (memory ran out).
+static void *made(void *object) {
+    if (object == NULL) {
+        fprintf(stderr, "kwin-launch: out of memory\n");
+        exit(1);
+    }
+    return object;
+}
+
 static int valid_app_id(const char *app_id) {
     size_t length = strlen(app_id);
     if (length == 0 || length > APP_ID_LIMIT) {
@@ -157,21 +189,24 @@ int main(int argc, char **argv) {
         fprintf(stderr, "kwin-launch: cannot connect to the Wayland display\n");
         return 1;
     }
-    struct wl_registry *registry = wl_display_get_registry(display);
+    const long long deadline = now_ms() + TOKEN_TIMEOUT_MS;
+    struct wl_registry *registry = made(wl_display_get_registry(display));
     wl_registry_add_listener(registry, &REGISTRY_LISTENER, NULL);
-    if (wl_display_roundtrip(display) < 0) {
-        fprintf(stderr, "kwin-launch: the Wayland connection failed: %s\n", strerror(errno));
+    struct wl_callback *sync = made(wl_display_sync(display));
+    wl_callback_add_listener(sync, &SYNC_LISTENER, NULL);
+    if (wait_until(display, globals_announced, deadline) != 0) {
         return 1;
     }
     if (activation == NULL) {
         fprintf(stderr, "kwin-launch: the compositor offers no xdg_activation_v1\n");
         return 1;
     }
-    struct xdg_activation_token_v1 *request = xdg_activation_v1_get_activation_token(activation);
+    struct xdg_activation_token_v1 *request =
+        made(xdg_activation_v1_get_activation_token(activation));
     xdg_activation_token_v1_add_listener(request, &TOKEN_LISTENER, NULL);
     xdg_activation_token_v1_set_app_id(request, argv[1]);
     xdg_activation_token_v1_commit(request);
-    if (wait_for_token(display) != 0) {
+    if (wait_until(display, token_came, deadline) != 0) {
         return 1;
     }
     xdg_activation_token_v1_destroy(request);

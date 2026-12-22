@@ -23,8 +23,10 @@ import re
 import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from dataclasses import dataclass, field
@@ -1368,6 +1370,27 @@ class Run:
             # The other scenarios open the window at its default size.
             state_file.unlink(missing_ok=True)
 
+    def launcher_timeout(self) -> None:
+        """`kwin-launch` against a compositor that takes the connection and never answers: it
+        gives up after its 5 seconds, says so, and does not run the program."""
+        path = Path(tempfile.mkdtemp()) / "silent"
+        with socket.socket(socket.AF_UNIX) as silent:
+            silent.bind(str(path))
+            silent.listen(1)
+            started = time.monotonic()
+            try:
+                result = subprocess.run(
+                    ["kwin-launch", APP_ID, "echo", "the program ran"], capture_output=True,
+                    text=True, timeout=20, env=dict(os.environ, WAYLAND_DISPLAY=str(path)))
+                status, output = result.returncode, result.stdout + result.stderr
+            except subprocess.TimeoutExpired:
+                status, output = None, "still waiting after 20 s"
+            took = time.monotonic() - started
+        self.check("kwin-launch gives up on a compositor that never answers",
+                   status == 1 and 4.5 <= took < 8 and "did not answer within" in output
+                   and "the program ran" not in output,
+                   f"exit status {status} after {took:.1f} s: {output.strip()}", fatal=False)
+
     def compositor_restart(self, tag: str) -> None:
         """DESIGN §4.1: the window binds xdg-activation for each activation and keeps no Wayland
         object between activations, so after the compositor crashes and its wrapper starts it
@@ -1582,6 +1605,7 @@ def main() -> int:
                 status = 1
                 run.cleanup()
         if args.desktop == "kde":
+            run.launcher_timeout()
             try:
                 run.compositor_restart(schemes[-1])
             except CheckFailed as failure:

@@ -2,14 +2,21 @@
 //! `Version` answers as the test says, which the real daemon never would: never, with any
 //! text, with an error of its own carrying any message, or with an error named as the bus's.
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 use futures_util::StreamExt as _;
 use my_drive_ipc::{BUS_NAME, OBJECT_PATH};
+use tokio::sync::watch;
 use zbus::{Connection, MessageStream, fdo, interface, message::Type};
+
+/// The interface of the signal [`FakeDaemon::calls`] sends itself.
+const BARRIER: &str = "io.github.dogusp.MyDrive.Test.Barrier";
 
 /// How `Version` answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +43,8 @@ pub struct FakeDaemon {
     /// object: counted from the connection's own stream of incoming messages, set up before the
     /// fake takes the daemon's name.
     calls: Arc<AtomicUsize>,
+    /// How many barriers the counter has passed.
+    barriers: watch::Receiver<usize>,
     counter: tokio::task::JoinHandle<()>,
 }
 
@@ -82,12 +91,17 @@ impl FakeDaemon {
             .build()
             .await?;
         let mut incoming = MessageStream::from(&connection);
+        let (passed, barriers) = watch::channel(0);
         let counter = tokio::spawn({
             let calls = Arc::clone(&calls);
             async move {
                 while let Some(message) = incoming.next().await {
-                    if message.is_ok_and(|message| message.message_type() == Type::MethodCall) {
+                    let Ok(message) = message else { continue };
+                    let header = message.header();
+                    if message.message_type() == Type::MethodCall {
                         calls.fetch_add(1, Ordering::SeqCst);
+                    } else if header.interface().is_some_and(|name| name == BARRIER) {
+                        passed.send_modify(|count| *count += 1);
                     }
                 }
             }
@@ -97,13 +111,37 @@ impl FakeDaemon {
             connection,
             answer,
             calls,
+            barriers,
             counter,
         })
     }
 
     /// How many method calls reached the fake's connection, to any object or interface: a
     /// window that sends an unchecked owner nothing leaves this at 0.
-    pub fn calls(&self) -> usize {
+    ///
+    /// The object server answers a call independently of the counter, so a caller may have its
+    /// answer before the call is counted. This first sends the fake a signal of its own through
+    /// the bus and waits until the counter has read it: the bus keeps the order, so every call
+    /// that reached the fake before this one was asked is counted.
+    ///
+    /// # Panics
+    ///
+    /// When the bus does not bring the signal back in time.
+    pub async fn calls(&self) -> usize {
+        let mut barriers = self.barriers.clone();
+        let before = *barriers.borrow_and_update();
+        let own = self.connection.unique_name().expect("the fake has a name");
+        self.connection
+            .emit_signal(Some(own.as_ref()), OBJECT_PATH, BARRIER, "Reached", &())
+            .await
+            .expect("cannot send the fake its own signal");
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            barriers.wait_for(|passed| *passed > before),
+        )
+        .await
+        .expect("the bus did not bring the fake's own signal back")
+        .expect("the counter stopped");
         self.calls.load(Ordering::SeqCst)
     }
 

@@ -695,7 +695,7 @@ async fn an_owner_outside_the_unit_is_not_our_service_and_is_sent_nothing() {
     for status in &statuses.seen[..statuses.seen.len() - 1] {
         assert_eq!(status.phase, Phase::Connecting, "{:#?}", statuses.seen);
     }
-    assert_eq!(fake.calls(), 0);
+    assert_eq!(fake.calls().await, 0);
     assert_eq!(systemd.fake.asked().len(), 1);
 
     // Try again while it still fails: checked again, still nothing sent.
@@ -708,7 +708,7 @@ async fn an_owner_outside_the_unit_is_not_our_service_and_is_sent_nothing() {
         .await;
     assert_eq!(again.phase, Phase::NotOurService);
     assert_eq!(systemd.fake.asked().len(), 2);
-    assert_eq!(fake.calls(), 0);
+    assert_eq!(fake.calls().await, 0);
 
     // The owner is in its unit now (as after the unit file was fixed): Try again checks it, it
     // passes, and only then is it read, once.
@@ -717,7 +717,7 @@ async fn an_owner_outside_the_unit_is_not_our_service_and_is_sent_nothing() {
     let running = statuses.until(Phase::Running).await;
     assert_eq!(running.daemon_version.as_deref(), Some("6.6.6"));
     assert_eq!(systemd.fake.asked().len(), 3);
-    assert_eq!(fake.calls(), 1);
+    assert_eq!(fake.calls().await, 1);
 }
 
 /// A program of ours that owns `org.freedesktop.systemd1` on the session bus, which the system
@@ -741,7 +741,7 @@ async fn a_user_manager_the_system_does_not_vouch_for_is_not_believed() {
         Some(Problem::NotOurs(Distrust::ManagerNotVouched))
     );
     assert_eq!(systemd.fake.asked(), Vec::<i32>::new());
-    assert_eq!(fake.calls(), 0);
+    assert_eq!(fake.calls().await, 0);
 }
 
 /// Each reason the check fails for reads as DESIGN §4.5's detail line.
@@ -794,7 +794,7 @@ async fn every_failed_check_says_why() {
             "{answer:?}"
         );
     }
-    assert_eq!(fake.calls(), 0);
+    assert_eq!(fake.calls().await, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -809,7 +809,7 @@ async fn a_systemd_that_does_not_answer_is_told_in_time() {
     let (_link, mut statuses) = Statuses::link(address(&bus), check);
     let refused = statuses.until(Phase::NotOurService).await;
     assert_eq!(refused.problem, Some(Problem::NotOurs(Distrust::TimedOut)));
-    assert_eq!(fake.calls(), 0);
+    assert_eq!(fake.calls().await, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -826,7 +826,7 @@ async fn a_session_without_systemd_is_not_our_service() {
     );
     let refused = statuses.until(Phase::NotOurService).await;
     assert_eq!(refused.problem, Some(Problem::NotOurs(Distrust::NoSystemd)));
-    assert_eq!(fake.calls(), 0);
+    assert_eq!(fake.calls().await, 0);
 }
 
 /// A new owner is checked again, and Connecting shows until it passes: our daemon stops, a

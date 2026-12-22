@@ -763,6 +763,7 @@ mod tests {
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
+    use futures_util::StreamExt as _;
     use proptest::prelude::*;
 
     use super::*;
@@ -1168,6 +1169,35 @@ mod tests {
             assert!(matches!(claim, Claim::HandedOver), "{claim:?}");
             assert_eq!(received.lock().unwrap().pop(), Some(expected));
         }
+    }
+
+    /// `Activate` is addressed to the unique name that was checked, not to the application id,
+    /// which another program could own by the time the call arrives.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_request_goes_to_the_checked_connection_by_its_unique_name() {
+        let bus = my_drive_test_bus::TestBus::builder().start_or_fail();
+        let (owner, _) = owner(&bus, Owner::Answers).await;
+        let mut incoming = zbus::MessageStream::from(&owner);
+        let handed = claim(
+            &address(&bus),
+            &LaunchIds::default(),
+            ANSWER_TIMEOUT,
+            |_| Ok(Answer::now()),
+        )
+        .await;
+        assert!(matches!(handed, Claim::HandedOver), "{handed:?}");
+        let sent_to = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let message = incoming.next().await.unwrap().unwrap();
+                let header = message.header();
+                if header.member().is_some_and(|member| member == "Activate") {
+                    return header.destination().unwrap().to_string();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(sent_to, owner.unique_name().unwrap().to_string());
     }
 
     #[tokio::test(flavor = "multi_thread")]

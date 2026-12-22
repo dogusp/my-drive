@@ -4,9 +4,10 @@
 //! the Flatpak, the sandbox's own state folder).
 //!
 //! - **Reading** ([`load`]): a missing or unreadable file, one that is not a regular file of its
-//!   own, or one larger than [`FILE_LIMIT`] gives the defaults; so does a folder that is a
-//!   symbolic link or another user's. A key that is missing, of the wrong type or out of range
-//!   gives that key's default; unknown keys are ignored ([`parse`]).
+//!   own, another user's, or one larger than [`FILE_LIMIT`] gives the defaults; so does a folder
+//!   that is a symbolic link, another user's, or one its group or others may write in. A key that
+//!   is missing, of the wrong type or out of range gives that key's default; unknown keys are
+//!   ignored ([`parse`]).
 //! - **Fitting** ([`fit`]): the size is shrunk to the available area of the screen the window
 //!   opens on, never below the minimum.
 //! - **Following** ([`Tracker`]): the window reports its size and visibility as they change;
@@ -15,10 +16,12 @@
 //! - **Writing** ([`save`]): when the window closes, the whole file is written to a temporary
 //!   file in the same private folder (0700), opened without following links and created 0600,
 //!   flushed to disk, and renamed over the old one. A failure is returned for the caller to log;
-//!   nothing else happens.
+//!   nothing else happens. Once the new file is in place, a failure to flush the folder is only
+//!   logged.
 
 use std::{
     io::{self, Read as _, Write as _},
+    os::fd::OwnedFd,
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
 };
@@ -269,6 +272,17 @@ fn refusal(file_type: FileType, owner: u32, uid: u32) -> Option<String> {
 /// its place included), [`Error::Write`] when the file cannot be written; the old file, if any,
 /// is then left as it was.
 pub fn save(home: &Path, state: &WindowState) -> Result<(), Error> {
+    save_with(home, state, |folder| {
+        rustix::fs::fsync(folder).map_err(Into::into)
+    })
+}
+
+/// [`save`], flushing the folder after the rename with `flush`.
+fn save_with(
+    home: &Path,
+    state: &WindowState,
+    flush: impl FnOnce(&OwnedFd) -> io::Result<()>,
+) -> Result<(), Error> {
     let (path, folder) = private_folder::make(home)?;
     let target = path.join(FILE);
     let write_error = |source: io::Error| Error::Write {
@@ -303,7 +317,7 @@ pub fn save(home: &Path, state: &WindowState) -> Result<(), Error> {
     }
     // The new file is in place: a failure to flush the folder only means the rename may not
     // survive a crash of the system, and the old file would then be read. Said, not failed.
-    if let Err(error) = rustix::fs::fsync(&folder) {
+    if let Err(error) = flush(&folder) {
         warn!(%error, "cannot flush the window's state folder after writing its size");
     }
     debug!("the window's size was remembered");
@@ -946,6 +960,25 @@ mod tests {
         assert!(matches!(refused, Err(Error::Write { .. })), "{refused:?}");
         assert_eq!(load(home.path()), state);
         assert!(temporary.join("keep").exists());
+    }
+
+    /// The new file is in place before the folder is flushed, so a failure to flush it is not a
+    /// failed write.
+    #[test]
+    fn a_folder_that_cannot_be_flushed_does_not_fail_the_write() {
+        let home = tempfile::tempdir().unwrap();
+        let state = WindowState {
+            size: size(1000, 700),
+            ..WindowState::default()
+        };
+        let mut in_place = false;
+        let saved = save_with(home.path(), &state, |_| {
+            in_place = load(home.path()) == state;
+            Err(io::Error::other("no space left on device"))
+        });
+        assert!(saved.is_ok(), "{saved:?}");
+        assert!(in_place, "flushed before the file was in place");
+        assert_eq!(load(home.path()), state);
     }
 
     #[test]

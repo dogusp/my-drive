@@ -17,6 +17,11 @@ path = "src/lib.rs"
 name = "my-drive"
 path = "src/main.rs"
 
+# A program of its own: it needs a process with one thread, which the test harness never is.
+[[test]]
+name = "launch_environment"
+harness = false
+
 [features]
 # A development build that may use a daemon started by hand: with this feature, in a debug build
 # only, MY_DRIVE_DEV_UNCHECKED_DAEMON=1 skips the owner check (docs/DEVELOPMENT.md). Not a
@@ -52,6 +57,7 @@ my-drive-ipc = { workspace = true, features = ["test-support", "dev-unchecked-da
 my-drive-test-bus.workspace = true
 proptest.workspace = true
 rustix = { workspace = true, features = ["process"] }
+sha2 = { version = "0.11.3", default-features = false }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 tracing.workspace = true

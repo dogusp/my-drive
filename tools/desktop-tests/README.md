@@ -189,7 +189,8 @@ holds the Wayland socket as in a Plasma session, starts it again; the window rec
 there at the same size (it is not fitted to the empty placeholder screen Qt uses meanwhile), and,
 minimised, a start from the launcher still makes it activate itself with the launcher's token,
 raised and focused. The window binds xdg-activation anew for each activation, so nothing it kept
-from the first KWin is used.
+from the first KWin is used. Before that, `kwin-launch` itself is run against a socket that
+accepts and never answers: it gives up after 5 seconds without running the program.
 
 ### The X11 checks (`--desktop x11`, DESIGN §4.1)
 
@@ -207,12 +208,16 @@ Xvfb on `:1` (1280×800) with Openbox, a session bus from `dbus-run-session`, th
    `remove: ID="…"` in 20-byte format-8 `_NET_STARTUP_INFO_BEGIN`/`_NET_STARTUP_INFO` client
    messages, and is then active (`_NET_ACTIVE_WINDOW`) or marked
    `_NET_WM_STATE_DEMANDS_ATTENTION` (the window manager's focus rules; which one is recorded). A
-   third start without an id exits 0 too.
+   third start without an id exits 0 too. A start whose id claims a time far in the future is
+   taken like any other, and the window's `_NET_WM_USER_TIME` never becomes that time.
 3. Size memory: Openbox resizes the window to 900×640 (`_NET_MOVERESIZE_WINDOW`, as a drag of the
    frame's edge does); closed through the window manager (`_NET_CLOSE_WINDOW`), `window.toml`
    holds 900×640 and the next start opens at it; maximised (`_NET_WM_STATE`) and closed, the file
    keeps 900×640 with `maximized = true`, the next start opens maximised and un-maximised returns
    to 900×640.
+4. The owner check (DESIGN §4.1): the same `my-drive` holding the application id from another user
+   namespace (`unshare --user`, as from a container) is sent nothing; the start logs why and opens
+   its own window.
 
 The output folder has each window's log, the Xvfb and Openbox logs, `startup-messages.txt`
 (every startup message and `_NET_STARTUP_ID` seen) and two screenshots as binary PPM files.
