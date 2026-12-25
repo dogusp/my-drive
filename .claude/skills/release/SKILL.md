@@ -75,7 +75,8 @@ description: How my-drive is versioned, built in CI and released: GitHub Actions
   version and SHA-256.
 - Cache: cargo registry and `target/` per job (`Swatinem/rust-cache`), written only from `main`.
   Qt comes from the distribution's packages, so there is no Qt download to cache.
-- CI must be green; a red CI is fixed before anything else. Check workflow changes locally with
+- CI must be green; a red CI is fixed before anything else. The main session checks workflow changes
+  locally (agents run nothing) with
   `actionlint` (with `shellcheck` on the path) and
   `python3 -I .github/scripts/shellcheck_workflows.py` before pushing. actionlint runs shellcheck
   only on steps whose shell it recognises (`shell: bash`); it skips the steps that run under the

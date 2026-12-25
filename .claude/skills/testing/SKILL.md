@@ -1,11 +1,15 @@
 ---
 name: testing
-description: How my-drive is tested: unit, integration with recorded fixtures, property and fuzz tests, live tests against test accounts, and running the app. Read before claiming anything works and before every commit.
+description: How my-drive is tested: unit, integration with recorded fixtures, property and fuzz tests, live tests against test accounts, and running the app. Read before writing tests, before the build and before claiming anything works.
 ---
 
 # Testing
 
 Nothing is "done" until it ran. Report real results, with output when something fails.
+
+**Write first, build once** (`CLAUDE.md`, "How to work"): agents write tests and never run them. The
+commands below are the main session's, in the build that starts when the owner says so. Until it was
+green, the state is "not built".
 
 ## Layers
 | Layer | What | Command |
@@ -17,8 +21,18 @@ Nothing is "done" until it ran. Report real results, with output when something 
 | Live | real provider, test accounts only | `MY_DRIVE_LIVE=1 MY_DRIVE_LIVE_ACCOUNT=personal cargo test --workspace -- --ignored --skip live_browser_sign_in --test-threads=1`, then the same with `work` (below) |
 | App | the daemon and the window, run and used | `cargo run -p my-drived`, `cargo run -p my-drive` on GNOME and KDE Plasma |
 
-Before every commit: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test --workspace`. When `.claude/hooks/` changed:
+The build, in this order, never two cargo runs in one target folder at once:
+1. `cargo check --workspace --all-targets --keep-going --locked`: mend all errors in bulk, repeat until
+   there are none. Crates that depend on a broken one are only checked in the next round.
+2. `cargo clippy --workspace --all-targets --keep-going --locked -- -D warnings`: mend in bulk.
+3. `cargo test --workspace --locked --no-fail-fast`, once. After a mend, only what failed and what the
+   mend touched.
+4. Run the program itself ("Running the app").
+
+Before a commit of code also `cargo fmt --all --check` and
+`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`; one green build serves all the
+commits made from it. At the end of a milestone, once: `PROPTEST_CASES=10000`, long fuzzing and the
+GNOME, KDE and X11 runs. When `.claude/hooks/` changed:
 `python3 -I -m unittest discover -s .claude/hooks -p 'test_*.py'`. When a test account is configured, the live tests too.
 
 ## Live tests
@@ -56,8 +70,7 @@ the repository.
 
 `tools/desktop-tests/run.sh` (its README says how) runs the window on GNOME Shell and KWin in
 rootless containers with real key events, light and dark, and checks the systemd unit and D-Bus
-activation under dbus-broker; run it for every milestone and whenever the window, its link to the
-daemon, the daemon's start-up or `packaging/` changes, and report its counts. It does not replace a
+activation under dbus-broker; run it at the end of every milestone, and report its counts. It does not replace a
 run on the owner's own session for what a container cannot show (a live portal change, a screen
 reader).
 

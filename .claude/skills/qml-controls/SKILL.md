@@ -32,4 +32,5 @@ The app must look and behave the same on every Linux desktop, so it draws its ow
   the same everywhere. Icons are our own SVG set in `app/resources/icons`, tinted from `Theme`.
 
 ## Checking
-Run the app; go through the changed controls in light and dark, with mouse and with keyboard only.
+The main session, after the build (`CLAUDE.md`, "Write first, build once"): run the app; go through the
+changed controls in light and dark, with mouse and with keyboard only. Agents list what changed.

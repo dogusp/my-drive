@@ -52,43 +52,64 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
 - **End to end, industry standard.** A milestone is built through every layer (core, bridge,
   interface, tests, docs, CI) to production quality, not as a prototype: typed errors, no panics in
   library code, documented public APIs, accessible and keyboard-operable interface, light and dark.
-- **Tests always run.** Unit, integration (recorded fixtures), property and fuzz tests, live tests
-  against the test accounts when they exist, and running the app on GNOME and KDE Plasma. Before every
-  commit: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
-  `cargo test --workspace`. The `testing` skill has the details. Report real results only.
-- **Check what changed, once** (the owner's rule, 2026-12-22). Nothing is checked again from start to
-  end each time; every agent brief says so:
-  - while writing: only the tests of the crates or pages being changed;
-  - when a part is finished: one full review, then one look at the fixes only, no further rounds.
-    Data loss, security and crash findings are fixed at once; small ones are listed in ROADMAP and
-    closed together before the first release;
-  - before a commit: the whole-workspace checks above, once, by whoever commits;
-  - at the end of a milestone, once: the long runs (10,000 property cases, long fuzzing) and the
-    GNOME, KDE and X11 runs.
-
-  This never drops a test: every change still comes with its own, and code that deletes or
-  overwrites the user's files keeps its full review.
-- **Work as a team of agents.** Plan the milestone, then hand independent parts to the agents in
-  `.claude/agents/` in parallel: `rust-core`, `provider-api`, `sync-engine`, `platform-integration`
-  for the core, `qml-ui` for the interface after `ux-designer` has decided how it works,
-  `test-engineer` after every change, `code-reviewer` and `security-reviewer` on every diff before
-  it is committed, `release-engineer` for CI and packages. Fix what the reviewers find before
-  committing.
-- **At most five agents, and the main session merges** (the owner's rule, 2026-12-25). Never more
-  than five agents run at once, reviewers included, and an agent starts no agents of its own.
-  Agents write code with its tests, and review. Putting the parts together is the main session's
-  own work and is never handed to an agent: fitting the parts to each other, the lines in shared
-  files (`Cargo.toml`, `Cargo.lock`, CI, `docs/`) that belong to several parts, the whole-workspace
-  checks, staging, commits, pushes and following CI. An agent reports its files, and its lines in
-  shared files, so that this can be done.
+- **Write first, build once** (the owner's rule, 2026-12-25). The permanent way of working; it
+  replaces the earlier rules on when and by whom things are built, tested and checked.
+  1. **Agents only write.** Each writes its whole part: code, docs and complete tests. No agent
+     compiles or runs anything: no `cargo build`, `check`, `clippy`, `test` or `run`. `cargo fmt` is
+     fine. As no compiler tells them, they read the types and signatures they use at their source,
+     and their own diff from start to end.
+  2. **Agents review every part by reading**, also without building. The writer mends what the review
+     finds.
+  3. **Everybody works in the repository itself:** no copies of the code, no patches to join, no
+     second target folder. Each agent has its own area; two parts that need the same file come one
+     after the other. Agents never stage, commit, push, stash, reset or check out, and start no
+     agents of their own. The main session looks through everything and fits the parts together.
+  4. **At most five agents at the same time**, reviewers included. The rest waits in a queue.
+  5. **The build starts only when the owner says so.** When all the code is written and reviewed, the
+     main session says that it is ready and waits for the owner's word.
+  6. **The main session builds, once for everything,** in this order:
+     - `cargo check --workspace --all-targets --keep-going --locked`, so that all errors that can be
+       found come in one round. They are mended in bulk, and it is repeated until there are none.
+       Crates that depend on a broken one are only checked in the next round, so new errors there
+       are normal.
+     - `cargo clippy --workspace --all-targets --keep-going --locked -- -D warnings`; the warnings
+       are mended in bulk.
+     - All tests once: `cargo test --workspace --locked --no-fail-fast`. After a mend, only what
+       failed and what the mend touched runs again.
+     - The program itself is run.
+  7. **The main session mends everything that falls in the build itself**, never an agent.
+  8. **Never two cargo runs in the same target folder at once:** the second only waits for the first.
+  9. **Nothing is left out for speed:** no test skipped, weakened or made smaller, no warning
+     silenced without a reason. A cause is mended, not its symptom.
+  10. **"Not built" is said plainly** until the build was green, and "works" never before it ran. When
+      the owner asks how far it is, the log is looked at first, and the answer gives the round, the
+      number of errors and what is left.
+  11. **Cleaning up afterwards:** scratch files and build output that is no longer needed are deleted.
+      Anything we didn't create is looked at first, and the owner is asked if it holds something
+      unexpected.
+- **What the tests are.** Unit, integration (recorded fixtures), property and fuzz tests, live tests
+  against the test accounts when they exist, and running the app on GNOME and KDE Plasma. The
+  `testing` skill has the details. The long runs (10,000 property cases, long fuzzing) and the GNOME,
+  KDE and X11 runs come once, at the end of a milestone. Report real results only.
+- **What a review covers.** One full review of each part, then one look at the fixes only, no further
+  rounds. Data loss, security and crash findings are mended at once; small ones are listed in ROADMAP
+  and closed together before the first release. Code that deletes or overwrites the user's files
+  always gets its full review.
+- **Checks before a commit of code:** `cargo fmt --all --check`, the clippy and test runs of the
+  build above, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`. One green
+  build serves all the commits made from it.
+- **The agents** are in `.claude/agents/`; independent parts go to them in parallel: `rust-core`,
+  `provider-api`, `sync-engine`, `platform-integration` for the core, `qml-ui` for the interface after
+  `ux-designer` has decided how it works, `test-engineer` for tests that cross the parts,
+  `code-reviewer` for every part and `security-reviewer` where its area is touched,
+  `release-engineer` for CI and packages.
 - **Skills** in `.claude/skills/`: `cxx-qt-bridge`, `qml-controls`, `testing`, `release`,
   `graph-drive`, `sync-safety`. Read the relevant one before working in its area.
 - **Everything is developed on `main`** (the owner's rule, 2026-12-15): no feature branches, no
-  worktrees, no agent isolation (`worktree.bgIsolation` is `none` in `.claude/settings.json`). So
-  agents share one working tree:
-  - an agent never stages, commits or pushes;
-  - the main session stages by path, one part at a time; never `git add -A`, `git add .` or
-    `git commit -a`; and reads `git diff --cached` before every commit;
+  worktrees, no agent isolation (`worktree.bgIsolation` is `none` in `.claude/settings.json`). All
+  share one working tree:
+  - only the main session stages, by path, one part at a time; never `git add -A`, `git add .` or
+    `git commit -a`; and it reads `git diff --cached` before every commit;
   - nobody runs `git stash`, `reset --hard`, `checkout -- .` or `clean` in the shared tree.
 - **`.claude/settings.json` and `.claude/hooks/` run code** on the machine of anyone who opens the
   repository in Claude Code: changes to them are reviewed like executable code.

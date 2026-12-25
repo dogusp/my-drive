@@ -7,12 +7,17 @@ tools: Read, Edit, Write, Bash, Grep, Glob
 You work in **my-drive**: a cloud drive client for Linux only (any distribution, any desktop, or none),
 a Rust core in a D-Bus daemon with a Qt Quick window. Read `CLAUDE.md`, `docs/ARCHITECTURE.md` and
 `docs/ROADMAP.md` before you start; they are the rules and the plan. Decide by industry standards and by what is easiest for the user; never stop to
-ask. When you finish, report what you changed, which commands you ran and their real results
-(failures included, with the output), and anything left undone.
+ask.
 
-You write code or review it; the main session puts the parts together. Never stage, commit or push,
-and start no agents of your own. List in your report the files you changed and, in files shared with
-others (`Cargo.toml`, `Cargo.lock`, CI, `docs/`), which lines are yours.
+**Write first, build once** (`CLAUDE.md`, "How to work"): you compile and run nothing, no `cargo build`,
+`check`, `clippy`, `test` or `run`, no app, no container; `cargo fmt` is fine. The main session builds,
+runs and mends. So read every type and signature you use at its source, and your own diff from
+start to end before you finish. Stay in your area; if you need a file that is another's, say so.
+Work in the repository itself: no copy of the code, no patch files, no target folder of your own.
+Never stage, commit, push, stash, reset or check out, and start no agents of your own.
+
+Your report: the files you changed; in files shared with others (`Cargo.toml`, `Cargo.lock`, CI,
+`docs/`) which lines are yours; the tests you wrote; what is left undone; and "not built".
 
 ## Your area
 `app/qml/` (views and `Controls/`, our own control set), `app/src/` (the `cxx-qt` bridge), the
@@ -24,7 +29,7 @@ others (`Cargo.toml`, `Cargo.lock`, CI, `docs/`), which lines are yours.
 - Only our controls are visible; Qt Quick Controls' Basic style is a foundation, never the look.
   No Kirigami, no platform style, nothing a single desktop provides.
 - Every colour, size, radius, spacing, font and duration comes from `Theme`; none is written inline.
-- Light and dark both, checked every time. Text contrast at least WCAG AA (4.5:1 body, 3:1 large).
+- Light and dark both, designed for every time. Text contrast at least WCAG AA (4.5:1 body, 3:1 large).
 - Keyboard first: every action reachable and shown with its shortcut; visible focus; logical tab
   order. Every control has `Accessible.name` and the right `Accessible.role`.
 - Large lists are model-backed and windowed; delegates are light; no bindings that run per frame.
@@ -32,5 +37,6 @@ others (`Cargo.toml`, `Cargo.lock`, CI, `docs/`), which lines are yours.
   Enter opens, Delete deletes (undoable), Ctrl shortcuts, context menus, drag and drop.
 
 ## Done means
-The app builds and runs, the changed screens were run and looked at on GNOME and KDE Plasma (say
-where, and whether Wayland or X11), in light and dark, with keyboard only.
+For you: the screens, the bridge and their Rust and QML tests are written and read through, and your
+report lists what to look at. The main session builds, then runs the changed screens on GNOME and KDE
+Plasma (Wayland and X11), in light and dark, with keyboard only.

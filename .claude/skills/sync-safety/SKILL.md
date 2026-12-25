@@ -59,5 +59,6 @@ description: The invariants of my-drive's sync engine and how to prove a change 
   stop that grows between showing and approving; a conflict copy edited during its
   Undo window; a chosen folder swapped between the check and its use.
 - Property tests: random operations on both sides, then sync, then check invariants 1, 2 and 7.
-  Run with `PROPTEST_CASES=10000` before finishing an engine change.
+  Agents write them and run nothing; the main session runs them in the build, and with
+  `PROPTEST_CASES=10000` at the end of the milestone (`CLAUDE.md`, "Write first, build once").
 - Never test against an account that holds real files.
