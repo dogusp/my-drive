@@ -74,14 +74,22 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   `test-engineer` after every change, `code-reviewer` and `security-reviewer` on every diff before
   it is committed, `release-engineer` for CI and packages. Fix what the reviewers find before
   committing.
+- **At most five agents, and the main session merges** (the owner's rule, 2026-12-25). Never more
+  than five agents run at once, reviewers included, and an agent starts no agents of its own.
+  Agents write code with its tests, and review. Putting the parts together is the main session's
+  own work and is never handed to an agent: fitting the parts to each other, the lines in shared
+  files (`Cargo.toml`, `Cargo.lock`, CI, `docs/`) that belong to several parts, the whole-workspace
+  checks, staging, commits, pushes and following CI. An agent reports its files, and its lines in
+  shared files, so that this can be done.
 - **Skills** in `.claude/skills/`: `cxx-qt-bridge`, `qml-controls`, `testing`, `release`,
   `graph-drive`, `sync-safety`. Read the relevant one before working in its area.
 - **Everything is developed on `main`** (the owner's rule, 2026-12-15): no feature branches, no
   worktrees, no agent isolation (`worktree.bgIsolation` is `none` in `.claude/settings.json`). So
-  agents share one working tree, and each one:
-  - stages only its own files, by path; never `git add -A`, `git add .` or `git commit -a`;
-  - reads `git diff --cached` before every commit;
-  - never runs `git stash`, `reset --hard`, `checkout -- .` or `clean` in the shared tree.
+  agents share one working tree:
+  - an agent never stages, commits or pushes;
+  - the main session stages by path, one part at a time; never `git add -A`, `git add .` or
+    `git commit -a`; and reads `git diff --cached` before every commit;
+  - nobody runs `git stash`, `reset --hard`, `checkout -- .` or `clean` in the shared tree.
 - **`.claude/settings.json` and `.claude/hooks/` run code** on the machine of anyone who opens the
   repository in Claude Code: changes to them are reviewed like executable code.
 - **Never wait idle on an agent.** Agents run in the background while independent work goes on.

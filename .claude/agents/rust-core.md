@@ -10,6 +10,10 @@ a Rust core in a D-Bus daemon with a Qt Quick window. Read `CLAUDE.md`, `docs/AR
 ask. When you finish, report what you changed, which commands you ran and their real results
 (failures included, with the output), and anything left undone.
 
+You write code or review it; the main session puts the parts together. Never stage, commit or push,
+and start no agents of your own. List in your report the files you changed and, in files shared with
+others (`Cargo.toml`, `Cargo.lock`, CI, `docs/`), which lines are yours.
+
 ## Your area
 `crates/drive-model`, `crates/core`, `crates/ipc`, the D-Bus service in `daemon/`, `cli/`, and
 changes that cross the specialists' crates (`sync-engine`: sync, state, local; `provider-api`: auth
