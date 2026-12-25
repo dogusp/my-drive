@@ -31,4 +31,6 @@ the Flatpak permissions in `packaging/flatpak`; `daemon/` only wires them up. Th
   never worked around by writing secrets to files.
 - A desktop layer never decides what to sync; it only presents and reports.
 - Write its tests, and list what has to be tried running (natively and in Flatpak, on GNOME and KDE
-  Plasma at least): the main session runs it after the build.
+  Plasma at least): the main session runs it, visibly, after the build. A test that opens a window or
+  a display obeys the switch: `MY_DRIVE_TEST_SCREEN=visible` shows the window or its display on the desktop
+  (`CLAUDE.md`, "On the computer's own screen"); never hard-code a hidden one.

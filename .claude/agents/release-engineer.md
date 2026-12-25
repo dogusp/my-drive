@@ -30,7 +30,8 @@ the build on real accounts and said to release. Prepare releases; do not cut the
 - CI on every push and pull request, Linux only: fmt, clippy `-D warnings` and tests with the
   minimum Qt (6.8) and in a current Fedora container with its own Qt; `cargo deny`; a Flatpak
   build. CI must be green before a release. You write the workflows and packages; the main session
-  builds and tries them.
+  builds and tries them. CI has no screen and stays hidden; package checks that open the window obey
+  `MY_DRIVE_TEST_SCREEN` (`CLAUDE.md`, "On the computer's own screen").
 - Semantic Versioning; Keep a Changelog; a tag `vX.Y.Z` per release with notes from the changelog.
 - Reproducible packages; checksums published with every artifact.
 - Flatpak: app id from ARCHITECTURE, the narrowest permissions that work, Flathub's requirements.

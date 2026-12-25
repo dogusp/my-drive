@@ -11,7 +11,8 @@ description: How my-drive is versioned, built in CI and released: GitHub Actions
 - Linux only. Two build jobs, each running `cargo fmt --all --check`,
   `cargo clippy --locked --workspace --all-targets -- -D warnings`,
   `RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps` and
-  `cargo test --locked --workspace` with `QT_QPA_PLATFORM=offscreen`. Packages are installed as
+  `cargo test --locked --workspace` with `QT_QPA_PLATFORM=offscreen` (CI has
+  no screen; on the owner's machine these tests are visible, `CLAUDE.md`). Packages are installed as
   root; everything after that runs as an unprivileged user `ci` (the job's default shell is
   `setpriv … {0}`, root steps say `shell: bash`), because tests of process and file ownership
   (PR_SET_DUMPABLE, /proc) prove nothing as root. Both jobs install `dbus-daemon`: the bus tests

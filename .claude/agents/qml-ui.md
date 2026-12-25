@@ -38,5 +38,6 @@ Your report: the files you changed; in files shared with others (`Cargo.toml`, `
 
 ## Done means
 For you: the screens, the bridge and their Rust and QML tests are written and read through, and your
-report lists what to look at. The main session builds, then runs the changed screens on GNOME and KDE
+report lists what to look at. Tests that open a window obey `MY_DRIVE_TEST_SCREEN` (`CLAUDE.md`, "On the
+computer's own screen"). The main session builds, then runs the changed screens, visibly, on GNOME and KDE
 Plasma (Wayland and X11), in light and dark, with keyboard only.

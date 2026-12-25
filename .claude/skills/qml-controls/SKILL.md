@@ -33,4 +33,4 @@ The app must look and behave the same on every Linux desktop, so it draws its ow
 
 ## Checking
 The main session, after the build (`CLAUDE.md`, "Write first, build once"): run the app; go through the
-changed controls in light and dark, with mouse and with keyboard only. Agents list what changed.
+changed controls on the real screen, in light and dark, with mouse and with keyboard only. Agents list what changed.

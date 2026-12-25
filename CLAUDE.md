@@ -91,6 +91,29 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   against the test accounts when they exist, and running the app on GNOME and KDE Plasma. The
   `testing` skill has the details. The long runs (10,000 property cases, long fuzzing) and the GNOME,
   KDE and X11 runs come once, at the end of a milestone. Report real results only.
+- **On the computer's own screen** (the owner's rule, 2026-12-25). Permanent; it replaces the hidden
+  displays of the earlier test runs on this machine.
+  1. Every test that opens the application, and every run to look at it, happens on this computer's
+     real screen, where the owner can watch. No hidden display: no Xvfb, no virtual compositor, no
+     headless browser, no `offscreen` platform.
+  2. Tests that start a display of their own stay isolated but visible: the display is a window on
+     the owner's desktop (`kwin_wayland --wayland-display …` instead of `--virtual`, a browser in
+     headed mode). The switch is the environment variable `MY_DRIVE_TEST_SCREEN=visible`; it is always
+     set here. CI has no screen, leaves it unset and stays hidden.
+  3. Simulated keys and clicks go only into the test's own window or display, never into the owner's
+     other windows. If that can't be guaranteed for a test, the owner is told and asked before it runs.
+  4. Tests and trial runs use made-up data and folders of their own, never the owner's real accounts,
+     files, passwords or settings.
+  5. Before a run that opens many windows, the owner is told about how many there will be and how long
+     it takes. If they disturb each other or the owner, fewer run at the same time; no test is
+     skipped for it.
+  6. Looking at it is part of the work: the changed screens are opened and used with mouse and
+     keyboard, light and dark, and the owner is told what was seen and where it ran. What was opened
+     is closed afterwards.
+  7. Tests without a window (unit tests, parsers, database) stay as they are.
+
+  The runs are the main session's ("Write first, build once"); agents write the tests so that they
+  obey the switch.
 - **What a review covers.** One full review of each part, then one look at the fixes only, no further
   rounds. Data loss, security and crash findings are mended at once; small ones are listed in ROADMAP
   and closed together before the first release. Code that deletes or overwrites the user's files

@@ -29,6 +29,9 @@ Find what the change could break and write the tests that would show it. Read th
   or the sync engine, and without test accounts the change is "waiting for live tests".
 - The main session runs them: the whole suite, the live tests when a test account is configured, and
   the app when the interface changed. Say in your report which screens and commands to try.
+- A test that opens a window or a display obeys the switch: `MY_DRIVE_TEST_SCREEN=visible` shows the window or its display on the desktop
+  (`CLAUDE.md`, "On the computer's own screen"); never hard-code a hidden one.
+  Keys and clicks go only into the test's own window or display; data and folders are made up.
 - Never weaken a test or mark it ignored so that it passes; the cause is mended.
 - Coverage does not go down in the crates that changed: every new branch has a test.
 

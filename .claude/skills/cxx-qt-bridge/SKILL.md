@@ -38,4 +38,4 @@ version in `Cargo.toml` and check every pattern below against **the book of that
 - No logic in the bridge beyond translating types: decisions live in `crates/core`, in the daemon.
 - Rust strings cross as `QString`, ids as plain integers or strings, never pointers.
 - A bridge change needs the app to be run once, and the QML that uses it exercised: by the main
-  session, after the build (`CLAUDE.md`, "Write first, build once"). Agents say what to exercise.
+  session, on the real screen, after the build (`CLAUDE.md`, "Write first, build once"). Agents say what to exercise.

@@ -282,6 +282,20 @@ involved.
   Nautilus, Dolphin and others need one plug-in per file manager, which the "no desktop
   dependencies" rule forbids today. A decision for the owner if users ask for it.
 
+## A visible screen for the tests
+
+To do before the next build (the owner's rule, 2026-12-25; `CLAUDE.md`, "On the computer's own screen").
+With `MY_DRIVE_TEST_SCREEN=visible` every test that opens the window shows it on the desktop, isolated as
+before; without it, as in CI, all stays hidden. Hidden today, each to obey the switch:
+
+- `app/qml-tests/tests/qml.rs` (`-platform offscreen`), `app/tests/window.rs`, `qt_messages.rs` and
+  `single_instance.rs` (`QT_QPA_PLATFORM=offscreen`): one nested compositor as a window on the desktop, so
+  that their focus, keys and sizes don't depend on the owner's other windows.
+- `tools/desktop-tests`: KWin (`--virtual`), GNOME Shell (`--headless`), X11 (Xvfb) and the systemd
+  checks (`offscreen`) in containers. They need the desktop's Wayland socket and nothing else of the
+  session. How GNOME Shell and the X server are shown nested is to be checked at their source.
+- `packaging/tests/installed_checks.py` and `flatpak_checks.py` (`offscreen`).
+
 ## Small points to close before the first release
 
 Findings of the reviews that lose no file, leak nothing and crash nothing (CLAUDE.md, "Check what

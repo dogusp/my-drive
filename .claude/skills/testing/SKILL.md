@@ -57,6 +57,24 @@ accounts the work is "waiting for live tests", never "done".
 - They clean up what they create (folders and files) and tolerate leftovers from a crashed run.
 - When no test account is available yet, say so in the report and keep going with fixtures.
 
+## On the computer's own screen
+The owner's rule (`CLAUDE.md`, "On the computer's own screen"). On this machine every test that opens a
+window, and every trial run, is visible to the owner; `MY_DRIVE_TEST_SCREEN=visible` is always set:
+`MY_DRIVE_TEST_SCREEN=visible cargo test --workspace --locked --no-fail-fast`. CI leaves it unset and
+stays hidden (`offscreen`, `--virtual`, `--headless`, Xvfb).
+
+- **The switch is not built yet** (2026-12-25; ROADMAP, "A visible screen for the tests"). Until it is, the
+  tests that open a window are not run on this machine; say so, never run them hidden instead.
+- A test that starts a window or a display reads the switch, through one helper; it never sets
+  `offscreen`, `--virtual`, `--headless` or Xvfb on its own.
+- Keys and clicks go to the test's own window or nested display only. If that is not certain, the
+  owner is asked before the run.
+- Made-up data only: a private bus, temporary `HOME` and `XDG_*` folders, fake accounts. Live tests use the
+  test accounts.
+- Before many windows open, say about how many and for how long; lower the number at the same time
+  (`--test-threads`) rather than skip any.
+- Afterwards close everything, and report what was seen and where it ran.
+
 ## Recording fixtures
 Capture a real response once from a test account, then scrub it: tokens, tenant and user ids, names,
 addresses, file names and content become placeholders. Commit only scrubbed fixtures.
@@ -64,12 +82,13 @@ addresses, file names and content become placeholders. Commit only scrubbed fixt
 ## Running the app
 Build and run it on the owner's Fedora machine, on GNOME and KDE Plasma (Wayland first, X11 when
 the change touches windows or input), natively and, for packaging or portal changes, in Flatpak.
-Exercise the changed screens with mouse and keyboard, in light and dark, and say where it ran.
-Daemon changes are also run headless (no window, no tray). Screenshots go to a scratch folder, not
+Exercise the changed screens with mouse and keyboard, in light and dark, on the real screen, and say
+what you saw and where it ran. Daemon changes are also run without a window and tray. Screenshots go to a scratch folder, not
 the repository.
 
 `tools/desktop-tests/run.sh` (its README says how) runs the window on GNOME Shell and KWin in
-rootless containers with real key events, light and dark, and checks the systemd unit and D-Bus
+rootless containers with real key events, light and dark (their displays as windows on the desktop here,
+see above), and checks the systemd unit and D-Bus
 activation under dbus-broker; run it at the end of every milestone, and report its counts. It does not replace a
 run on the owner's own session for what a container cannot show (a live portal change, a screen
 reader).
